@@ -851,6 +851,150 @@ fn decode_upload_meta_header(raw_header: &str) -> Result<UploadBookBinaryMeta, S
         .map_err(|e| format!("Invalid x-linden-upload-meta JSON payload: {e}"))
 }
 
+fn sanitize_webdav_content_type(content_type: Option<&str>) -> Result<String, String> {
+    let raw = content_type.unwrap_or("text/plain; charset=utf-8").trim();
+    if raw.is_empty() {
+        return Ok("text/plain; charset=utf-8".to_string());
+    }
+    if raw.len() > 128
+        || !raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '+' | '.' | '-' | ';' | '=' | ' '))
+    {
+        return Err("Invalid WebDAV Content-Type header".to_string());
+    }
+    Ok(raw.to_string())
+}
+
+#[tauri::command]
+pub async fn sync_webdav_read_text_file(
+    app_handle: tauri::AppHandle,
+    config: SyncConfig,
+    file_name: String,
+) -> Result<serde_json::Value, String> {
+    const MAX_WEBDAV_TEXT_BYTES: usize = 20 * 1024 * 1024;
+    let safe_file_name = validate_book_filename(&file_name)?;
+    let url = get_sync_url(&config, &safe_file_name)?;
+    let (user, pass) = get_credentials(Some(&app_handle), &config)?;
+    let client = create_http_client(30)?;
+
+    let res = client
+        .get(url.as_str())
+        .basic_auth(&user, Some(&pass))
+        .send()
+        .await
+        .map_err(|e| format!("Network error reading remote file '{}': {}", safe_file_name, e))?;
+
+    let status = res.status().as_u16();
+    if status == 404 || status == 410 {
+        return Ok(serde_json::json!({
+            "exists": false,
+            "content": "",
+            "etag": serde_json::Value::Null
+        }));
+    }
+    if status == 401 || status == 403 {
+        return Ok(serde_json::json!({
+            "error": format!("WebDAV authentication failed ({})", status)
+        }));
+    }
+    if !res.status().is_success() {
+        return Ok(serde_json::json!({
+            "error": format!("WebDAV HTTP error ({})", status)
+        }));
+    }
+
+    let etag = res
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let bytes = read_response_body_limited(res, MAX_WEBDAV_TEXT_BYTES).await?;
+    let content = String::from_utf8(bytes)
+        .map_err(|e| format!("Remote file '{}' is not valid UTF-8 text: {}", safe_file_name, e))?;
+
+    Ok(serde_json::json!({
+        "exists": true,
+        "content": content,
+        "etag": etag
+    }))
+}
+
+#[tauri::command]
+pub async fn sync_webdav_write_text_file(
+    app_handle: tauri::AppHandle,
+    config: SyncConfig,
+    file_name: String,
+    content: String,
+    content_type: Option<String>,
+    etag: Option<String>,
+) -> Result<serde_json::Value, String> {
+    const MAX_WEBDAV_TEXT_BYTES: usize = 20 * 1024 * 1024;
+    let safe_file_name = validate_book_filename(&file_name)?;
+    if content.len() > MAX_WEBDAV_TEXT_BYTES {
+        return Err(format!(
+            "Text payload exceeds maximum permitted limit of {} bytes",
+            MAX_WEBDAV_TEXT_BYTES
+        ));
+    }
+    let ct = sanitize_webdav_content_type(content_type.as_deref())?;
+    let url = get_sync_url(&config, &safe_file_name)?;
+    let dir_url = get_sync_url(&config, "")?;
+    let (user, pass) = get_credentials(Some(&app_handle), &config)?;
+    let client = create_http_client(30)?;
+
+    ensure_remote_dir(&client, &dir_url, &user, &pass).await;
+
+    let mut req = client
+        .put(url.as_str())
+        .basic_auth(&user, Some(&pass))
+        .header("Content-Type", ct);
+
+    if let Some(tag) = etag.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        if tag.contains('\r') || tag.contains('\n') || tag.contains('\0') {
+            return Err("Invalid If-Match ETag header".to_string());
+        }
+        req = req.header("If-Match", tag);
+    }
+
+    let res = req
+        .body(content)
+        .send()
+        .await
+        .map_err(|e| format!("Network error writing remote file '{}': {}", safe_file_name, e))?;
+
+    let status = res.status().as_u16();
+    if status == 412 {
+        return Ok(serde_json::json!({
+            "success": false,
+            "isConflict": true
+        }));
+    }
+    if status == 401 || status == 403 {
+        return Ok(serde_json::json!({
+            "success": false,
+            "error": format!("WebDAV authentication failed ({})", status)
+        }));
+    }
+    if !res.status().is_success() {
+        return Ok(serde_json::json!({
+            "success": false,
+            "error": format!("WebDAV write failed ({})", status)
+        }));
+    }
+
+    let new_etag = res
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+
+    Ok(serde_json::json!({
+        "success": true,
+        "etag": new_etag
+    }))
+}
+
 fn decode_base64_payload(b64: &str) -> Result<Vec<u8>, String> {
     use base64::Engine as _;
     let trimmed = b64.trim();
@@ -1341,13 +1485,18 @@ pub async fn sync_write_file(
                 .map_err(|e| format!("Cannot acquire exclusive sync lock: {e}"))?
         };
         #[cfg(not(windows))]
-        let _lock_file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(|e| format!("Cannot open lock file: {e}"))?;
+        let _lock_file = {
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)
+                .map_err(|e| format!("Cannot open lock file: {e}"))?;
+            f.lock()
+                .map_err(|e| format!("Cannot acquire exclusive sync lock: {e}"))?;
+            f
+        };
 
         let cas_conflict: Option<(Option<String>, String)> = if path.exists() {
             let current = std::fs::read_to_string(path).map_err(|e| format!("Cannot read sync file: {e}"))?;
@@ -1473,6 +1622,8 @@ pub async fn sync_write_file(
             let _ = std::fs::remove_file(&raw_tmp_path);
         }
         write_res?;
+        drop(_lock_file);
+        #[cfg(windows)]
         let _ = std::fs::remove_file(&lock_path);
 
         if let Some((conf_etag, conf_err)) = cas_conflict {
@@ -1815,5 +1966,23 @@ mod tests {
         let b64 = base64::engine::general_purpose::STANDARD.encode(&sample);
         assert_eq!(decode_base64_payload(&b64).expect("valid base64 payload"), sample);
         assert!(decode_base64_payload("***invalid***").is_err());
+    }
+
+    #[test]
+    fn test_sanitize_webdav_content_type_and_notes_filename() {
+        assert_eq!(
+            validate_book_filename("LindenLeaf_Reading_Notes_and_Stats.md").unwrap(),
+            "LindenLeaf_Reading_Notes_and_Stats.md"
+        );
+        assert_eq!(
+            sanitize_webdav_content_type(None).unwrap(),
+            "text/plain; charset=utf-8"
+        );
+        assert_eq!(
+            sanitize_webdav_content_type(Some("text/markdown; charset=utf-8")).unwrap(),
+            "text/markdown; charset=utf-8"
+        );
+        assert!(sanitize_webdav_content_type(Some("text/plain\r\nX-Injected: bad")).is_err());
+        assert!(sanitize_webdav_content_type(Some("text/plain\0bad")).is_err());
     }
 }

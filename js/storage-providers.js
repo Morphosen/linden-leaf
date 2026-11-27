@@ -98,12 +98,23 @@ export class WebDavStorageProvider extends StorageProvider {
     async readFile(fileName = 'linden_sync_data.json') {
         const auth = await this.authenticate();
         if (!auth.success) throw new Error(auth.error);
-        if (typeof window !== 'undefined' && window.platformBridge?.fetchRemoteSyncState) {
-            const res = await window.platformBridge.fetchRemoteSyncState(this.config);
-            if (res.error) throw new Error(res.error);
-            if (!res.exists) return { content: '', etag: null, status: 'missing', missing: true };
-            const content = typeof res.data === 'string' ? res.data : JSON.stringify(res.data);
-            return { content, etag: res.etag };
+        if (typeof window !== 'undefined' && window.platformBridge) {
+            if (fileName === 'linden_sync_data.json' && window.platformBridge.fetchRemoteSyncState) {
+                const res = await window.platformBridge.fetchRemoteSyncState(this.config);
+                if (res.error) throw new Error(res.error);
+                if (!res.exists) return { content: '', etag: null, status: 'missing', missing: true };
+                const content = typeof res.data === 'string' ? res.data : JSON.stringify(res.data);
+                return { content, etag: res.etag };
+            }
+            if (window.platformBridge.isTauri !== false && window.platformBridge.webdavReadTextFile) {
+                const res = await window.platformBridge.webdavReadTextFile(this.config, fileName);
+                if (res.error) throw new Error(res.error);
+                if (!res.exists) return { content: '', etag: null, status: 'missing', missing: true };
+                return { content: res.content || '', etag: res.etag || null };
+            }
+            if (window.platformBridge.isTauri !== false && fileName !== 'linden_sync_data.json' && window.platformBridge.fetchRemoteSyncState) {
+                throw new Error(`WebDAV bridge cannot read arbitrary file '${fileName}' without webdavReadTextFile`);
+            }
         }
         const url = `${this.config.serverUrl.replace(/\/+$/, '')}/${this.config.remoteDir || 'LindenLeaf'}/${fileName}`;
         const headers = {};
@@ -122,13 +133,30 @@ export class WebDavStorageProvider extends StorageProvider {
     async writeFile(fileName = 'linden_sync_data.json', content, options = {}) {
         const auth = await this.authenticate();
         if (!auth.success) throw new Error(auth.error);
-        if (typeof window !== 'undefined' && window.platformBridge?.saveRemoteSyncState) {
-            let data = content;
-            try { if (typeof content === 'string') data = JSON.parse(content); } catch (_) {}
-            const res = await window.platformBridge.saveRemoteSyncState(this.config, data, options.ifMatch);
-            if (res.isConflict) return { success: false, conflict: true };
-            if (!res.success) throw new Error(res.error || t('provider.webdav.writeFailed'));
-            return { success: true, etag: res.etag || `dav_${Date.now()}` };
+        if (typeof window !== 'undefined' && window.platformBridge) {
+            if (fileName === 'linden_sync_data.json' && window.platformBridge.saveRemoteSyncState) {
+                let data = content;
+                try { if (typeof content === 'string') data = JSON.parse(content); } catch (_) {}
+                const res = await window.platformBridge.saveRemoteSyncState(this.config, data, options.ifMatch);
+                if (res.isConflict) return { success: false, conflict: true };
+                if (!res.success) throw new Error(res.error || t('provider.webdav.writeFailed'));
+                return { success: true, etag: res.etag || `dav_${Date.now()}` };
+            }
+            if (window.platformBridge.isTauri !== false && window.platformBridge.webdavWriteTextFile) {
+                const payload = typeof content === 'string' ? content : JSON.stringify(content);
+                const res = await window.platformBridge.webdavWriteTextFile(
+                    this.config,
+                    fileName,
+                    payload,
+                    { contentType: options.contentType || 'text/plain; charset=utf-8', etag: options.ifMatch }
+                );
+                if (res.isConflict) return { success: false, conflict: true };
+                if (!res.success) throw new Error(res.error || t('provider.webdav.writeFailed'));
+                return { success: true, etag: res.etag || `dav_${Date.now()}` };
+            }
+            if (window.platformBridge.isTauri !== false && fileName !== 'linden_sync_data.json' && window.platformBridge.saveRemoteSyncState) {
+                throw new Error(`WebDAV bridge cannot write arbitrary file '${fileName}' without webdavWriteTextFile`);
+            }
         }
         const url = `${this.config.serverUrl.replace(/\/+$/, '')}/${this.config.remoteDir || 'LindenLeaf'}/${fileName}`;
         const headers = { 'Content-Type': 'application/json' };

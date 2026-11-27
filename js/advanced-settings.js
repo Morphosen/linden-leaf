@@ -342,6 +342,18 @@ export class AdvancedSettingsManager {
         const sidecarLabel = document.getElementById('label-sidecar-dir')
         const savedSidecarDir = typeof localStorage !== 'undefined' ? (localStorage.getItem('linden_markdown_sidecar_dir') || '').trim() : ''
         if (sidecarLabel) sidecarLabel.textContent = savedSidecarDir || t('settings.sidecarDirNotSet')
+        if (platformBridge.isTauri && typeof platformBridge.getSidecarDir === 'function') {
+            platformBridge.getSidecarDir().then(rustDir => {
+                const resolved = (rustDir || '').trim()
+                if (resolved) {
+                    try { localStorage.setItem('linden_markdown_sidecar_dir', resolved) } catch {}
+                    if (sidecarLabel) sidecarLabel.textContent = resolved
+                } else {
+                    try { localStorage.removeItem('linden_markdown_sidecar_dir') } catch {}
+                    if (sidecarLabel) sidecarLabel.textContent = t('settings.sidecarDirNotSet')
+                }
+            }).catch(() => {})
+        }
         const sidecarAuto = document.getElementById('setting-sidecar-autosync')
         if (sidecarAuto) sidecarAuto.checked = typeof localStorage !== 'undefined' && localStorage.getItem('linden_markdown_sidecar_autosync') === 'true'
         const bgIndexIdle = document.getElementById('setting-bg-index-idle-only')
@@ -1134,9 +1146,8 @@ export class AdvancedSettingsManager {
                 return
             }
             try {
-                const dir = await platformBridge.pickSidecarFolder?.()
-                if (!dir) return
-                const authorized = (await platformBridge.registerSidecarDir(dir)) || dir
+                const authorized = await platformBridge.pickSidecarFolder?.()
+                if (!authorized) return
                 try { localStorage.setItem('linden_markdown_sidecar_dir', authorized) } catch {}
                 const lbl = document.getElementById('label-sidecar-dir')
                 if (lbl) lbl.textContent = authorized

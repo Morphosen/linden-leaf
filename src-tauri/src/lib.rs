@@ -172,6 +172,7 @@ pub fn run() {
                 app.path().app_config_dir().ok(),
                 app.path().app_cache_dir().ok(),
             );
+            crate::commands::fs::init_authorized_sidecar_dir();
             if let Ok(exe_path) = std::env::current_exe() {
                 eprintln!("[TAURI SETUP] EXE Path: {}", exe_path.display());
             }
@@ -318,7 +319,8 @@ pub fn run() {
             fs_open_in_explorer,
             fs_read_buffer,
             fs_read_text_file,
-            fs_register_sidecar_dir,
+            fs_get_sidecar_dir,
+            fs_clear_sidecar_dir,
             fs_stage_epub_snapshot,
             fs_write_file,
             fs_write_binary_file,
@@ -347,6 +349,8 @@ pub fn run() {
             sync_test_connection,
             sync_fetch_remote,
             sync_save_remote,
+            sync_webdav_read_text_file,
+            sync_webdav_write_text_file,
             sync_read_file,
             sync_write_file,
             sync_upload_book_binary,

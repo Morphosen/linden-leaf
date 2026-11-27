@@ -24,6 +24,7 @@ const steps = [
   { name: 'UX & Polish Modules Suite', args: ['--test', 'scripts/test-ux-polish-modules.mjs'] },
   { name: 'Roadmap Upgrades Suite', args: ['--test', 'scripts/test-roadmap-upgrades.mjs'] },
   { name: 'PP-OCRv6 Engine & Layout Suite', args: ['--test', 'scripts/test-ppocr-engine.mjs'] },
+  { name: 'Phase 0 Security & Data Hardening', args: ['--test', 'scripts/test-phase0-hardening.mjs'] },
 ];
 
 const results = [];

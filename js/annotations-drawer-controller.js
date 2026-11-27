@@ -1903,12 +1903,16 @@ export class AnnotationsDrawerController {
         }
 
         host.hidden = false
+        const truncatedNotice = items.truncated
+            ? `<div class="pdf-embedded-annot-truncated" style="font-size:12px;color:var(--text-muted);padding:4px 8px;">${escapeHTML(t('annotations.embeddedPdfTruncated', { limit: items.limit || 20000 }))}</div>`
+            : ''
         host.innerHTML = `
             <details class="pdf-embedded-annots-details">
                 <summary class="pdf-embedded-annots-summary">
                     <span>${escapeHTML(t('annotations.embeddedPdfHeading', { count: items.length }))}</span>
                     <button type="button" id="btn-import-pdf-embedded" class="btn-tool pdf-embedded-import-btn">${escapeHTML(t('annotations.embeddedPdfImportBtn'))}</button>
                 </summary>
+                ${truncatedNotice}
                 <div class="pdf-embedded-annots-list">
                     ${items.slice(0, 120).map((it, idx) => {
                         const pageLabel = `P.${(Number(it.page) || 0) + 1}`
@@ -2004,8 +2008,7 @@ export class AnnotationsDrawerController {
     scheduleMarkdownSidecarSync(bookId = this.app.currentBookId) {
         if (!platformBridge.isTauri || !bookId) return
         const autoEnabled = typeof localStorage !== 'undefined' && localStorage.getItem('linden_markdown_sidecar_autosync') === 'true'
-        const sidecarDir = typeof localStorage !== 'undefined' ? (localStorage.getItem('linden_markdown_sidecar_dir') || '').trim() : ''
-        if (!autoEnabled || !sidecarDir) return
+        if (!autoEnabled) return
         clearTimeout(this._sidecarDebounceTimer)
         this._sidecarDebounceTimer = setTimeout(() => {
             this.syncBookMarkdownSidecar(bookId, { silent: true }).catch(err => {
@@ -2023,11 +2026,13 @@ export class AnnotationsDrawerController {
             if (!silent) this.app.dialogs.showToast(t('annotations.export.openBookFirst'), 'info')
             return null
         }
-        let dir = typeof localStorage !== 'undefined' ? (localStorage.getItem('linden_markdown_sidecar_dir') || '').trim() : ''
+        let dir = typeof platformBridge.getSidecarDir === 'function'
+            ? ((await platformBridge.getSidecarDir()) || '').trim()
+            : (typeof localStorage !== 'undefined' ? (localStorage.getItem('linden_markdown_sidecar_dir') || '').trim() : '')
         if (!dir && !silent) {
             const picked = await platformBridge.pickSidecarFolder?.()
             if (picked) {
-                dir = picked
+                dir = picked.trim()
                 try { localStorage.setItem('linden_markdown_sidecar_dir', dir) } catch {}
             }
         }
@@ -2036,8 +2041,7 @@ export class AnnotationsDrawerController {
             return null
         }
         try {
-            const authorizedDir = await platformBridge.registerSidecarDir(dir)
-            const resolvedDir = authorizedDir || dir
+            const resolvedDir = dir
             const bookData = (String(this.app.currentBookId) === String(bookId) && this.app.currentBookData)
                 ? this.app.currentBookData
                 : await db.getBook(bookId)

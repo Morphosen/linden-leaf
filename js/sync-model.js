@@ -16,12 +16,33 @@ const canonicalSerialize = (value) => {
 
 // Strict total order on equal timestamps: writerId/clientId -> canonical content digest.
 // Guarantees commutativity: pickWinner(A, B) === pickWinner(B, A) regardless of merge direction.
+const stripWriterProvenance = val => {
+    if (!val || typeof val !== 'object' || Array.isArray(val)) return val
+    if (
+        !Object.prototype.hasOwnProperty.call(val, 'writerId')
+        && !Object.prototype.hasOwnProperty.call(val, 'isLocal')
+        && !Object.prototype.hasOwnProperty.call(val, 'isRemoteOnly')
+    ) return val
+    const clone = { ...val }
+    delete clone.writerId
+    delete clone.isLocal
+    delete clone.isRemoteOnly
+    return clone
+}
+
+const stampWriter = (val, clientId) => {
+    const w = String(val?.writerId || val?.clientId || clientId || '').trim()
+    if (!w || !val || typeof val !== 'object' || Array.isArray(val)) return val
+    if (val.writerId === w) return val
+    return { ...val, writerId: w }
+}
+
 const compareCanonicalTieBreak = (a, b, aClient = '', bClient = '') => {
     const aWriter = String(a?.writerId || a?.clientId || aClient || '')
     const bWriter = String(b?.writerId || b?.clientId || bClient || '')
     if (aWriter !== bWriter) return aWriter > bWriter ? 1 : -1
-    const aCanon = canonicalSerialize(a)
-    const bCanon = canonicalSerialize(b)
+    const aCanon = canonicalSerialize(stripWriterProvenance(a))
+    const bCanon = canonicalSerialize(stripWriterProvenance(b))
     if (aCanon !== bCanon) return aCanon > bCanon ? 1 : -1
     return 0
 }
@@ -32,10 +53,10 @@ export const reconcileBookSyncMeta = (localBook = {}, incomingMeta = {}, localCl
         const iT = inTime || 0
         const lT = locTime || 0
         if (iT !== lT) return iT > lT
-        const inId = String(incomingClientId || '')
-        const locId = String(localClientId || '')
+        const inId = String(incomingMeta?.writerId || incomingClientId || '')
+        const locId = String(localBook?.writerId || localClientId || '')
         if (inId !== locId) return inId > locId
-        return canonicalSerialize(inVal) > canonicalSerialize(locVal)
+        return canonicalSerialize(stripWriterProvenance(inVal)) > canonicalSerialize(stripWriterProvenance(locVal))
     }
 
     // 1. Tags: LWW based on explicit tagsUpdatedAt. Missing incoming tags never deletes local tags.
@@ -223,6 +244,9 @@ export const mergeSyncData = (localPayload = {}, remotePayload = null, options =
         ?? localPayload?.clientId
         ?? (typeof localStorage !== 'undefined' ? localStorage.getItem('linden_sync_client_id') : '')
         ?? ''
+    // Preserve the local payload's origin clientId for record-level tie-breaking so intermediate
+    // merges with an explicit localClientId option do not overwrite original writer provenance.
+    const localSourceClientId = localPayload?.clientId ?? effectiveLocalClientId
 
     if (!remotePayload || typeof remotePayload !== 'object') {
         return {
@@ -277,9 +301,6 @@ export const mergeSyncData = (localPayload = {}, remotePayload = null, options =
         if (!tombstoneMap.has(key) || delTime >= (tombstoneMap.get(key).deletedAt || 0)) {
             tombstoneMap.set(key, { ...t, id: tId, type: normType, deletedAt: delTime })
         }
-        if (!tombstoneMap.has(tId) || delTime >= (tombstoneMap.get(tId).deletedAt || 0)) {
-            tombstoneMap.set(tId, { ...t, id: tId, type: normType, deletedAt: delTime })
-        }
         if (normType === 'book') {
             if (identityHashes(t).length) {
                 for (const hash of identityHashes(t)) {
@@ -300,7 +321,7 @@ export const mergeSyncData = (localPayload = {}, remotePayload = null, options =
     ;(remotePayload.deletedRecords || []).forEach(t => {
         if (t && (t.id || t.recordId)) {
             const delTime = clampTime(t.deletedAt)
-            if (delTime >= minTombstoneTime) {
+            if (delTime > 0) {
                 registerTomb(t, delTime)
             }
         }
@@ -308,26 +329,27 @@ export const mergeSyncData = (localPayload = {}, remotePayload = null, options =
     ;(localPayload.deletedRecords || []).forEach(t => {
         if (!t || !(t.id || t.recordId)) return
         const localDel = clampTime(t.deletedAt)
-        if (localDel < minTombstoneTime) return
+        if (localDel <= 0) return
         registerTomb(t, localDel)
     })
 
     // B. Merge Custom Lists (Union by ID with Tombstone filtering)
     const listMap = new Map()
     ;(remotePayload.customLists || []).forEach(l => {
-        if (l && l.id) listMap.set(l.id, { ...l, updatedAt: clampTime(l.updatedAt), createdAt: clampTime(l.createdAt) })
+        if (l && l.id) listMap.set(l.id, stampWriter({ ...l, updatedAt: clampTime(l.updatedAt), createdAt: clampTime(l.createdAt) }, remotePayload.clientId))
     })
     ;(localPayload.customLists || []).forEach(l => {
         if (!l || !l.id) return
         const localUpdated = clampTime(l.updatedAt) || clampTime(l.createdAt) || 0
+        const localRec = stampWriter({ ...l, updatedAt: localUpdated }, localSourceClientId)
         if (!listMap.has(l.id)) {
-            listMap.set(l.id, { ...l, updatedAt: localUpdated })
+            listMap.set(l.id, localRec)
             stats.listsAdded++
         } else {
             const remoteL = listMap.get(l.id)
             const remoteUpdated = (remoteL.updatedAt || remoteL.createdAt || 0)
-            const isLocalNewer = localUpdated > remoteUpdated || (localUpdated === remoteUpdated && (localPayload.clientId || '') >= (remotePayload.clientId || ''))
-            const newer = isLocalNewer ? { ...l, updatedAt: localUpdated } : remoteL
+            const isLocalNewer = localUpdated > remoteUpdated || (localUpdated === remoteUpdated && compareCanonicalTieBreak(localRec, remoteL, localSourceClientId, remotePayload.clientId) > 0)
+            const newer = isLocalNewer ? localRec : remoteL
             listMap.set(l.id, newer)
         }
     })
@@ -345,7 +367,7 @@ export const mergeSyncData = (localPayload = {}, remotePayload = null, options =
     const bookIdRemap = new Map()
     ;(localPayload.booksMeta || []).forEach(b => {
         if (b && b.id) {
-            bookMap.set(b.id, {
+            bookMap.set(b.id, stampWriter({
                 ...b,
                 lastReadAt: clampTime(b.lastReadAt),
                 favoriteUpdatedAt: clampTime(b.favoriteUpdatedAt),
@@ -356,7 +378,7 @@ export const mergeSyncData = (localPayload = {}, remotePayload = null, options =
                 ratingUpdatedAt: clampTime(b.ratingUpdatedAt),
                 updatedAt: clampTime(b.updatedAt),
                 isLocal: true
-            })
+            }, localSourceClientId))
         }
     })
 
@@ -424,7 +446,7 @@ export const mergeSyncData = (localPayload = {}, remotePayload = null, options =
                 targetId = `${cleanRemoteBook.id}_remote_${suffix}`
                 bookIdRemap.set(cleanRemoteBook.id, targetId)
             }
-            bookMap.set(targetId, {
+            bookMap.set(targetId, stampWriter({
                 ...cleanRemoteBook,
                 id: targetId,
                 tags: Array.isArray(cleanRemoteBook.tags) ? cleanRemoteBook.tags : [],
@@ -439,14 +461,14 @@ export const mergeSyncData = (localPayload = {}, remotePayload = null, options =
                 favoriteUpdatedAt: rFavUpdated,
                 listsUpdatedAt: rListsUpdated,
                 isRemoteOnly: true
-            })
+            }, remotePayload.clientId))
             stats.booksUpdated++
         } else {
             const localReadTime = localBook.lastReadAt || 0
             const remoteReadTime = rLastRead || 0
-            const reconciled = reconcileBookSyncMeta(localBook, cleanRemoteBook, effectiveLocalClientId, remotePayload.clientId, { nowMs })
+            const reconciled = reconcileBookSyncMeta(localBook, cleanRemoteBook, localSourceClientId, remotePayload.clientId, { nowMs })
 
-            if (effectiveLocalClientId && remotePayload.clientId && effectiveLocalClientId !== remotePayload.clientId && localBook.progress && cleanRemoteBook.progress) {
+            if (localSourceClientId && remotePayload.clientId && localSourceClientId !== remotePayload.clientId && localBook.progress && cleanRemoteBook.progress) {
                 const toFrac = (p) => Number.isFinite(Number(p?.fraction)) ? Number(p.fraction) : (Number.isFinite(Number(p?.percentage)) ? Number(p.percentage) / 100 : 0)
                 const locFrac = toFrac(localBook.progress)
                 const remFrac = toFrac(cleanRemoteBook.progress)
@@ -477,10 +499,15 @@ export const mergeSyncData = (localPayload = {}, remotePayload = null, options =
                 stats.booksUpdated++
             }
 
-            bookMap.set(localBook.id, {
-                ...localBook,
-                format: sanitizeSyncFormat(localBook.format || cleanRemoteBook.format),
-                stableKey: localBook.stableKey || cleanRemoteBook.stableKey,
+            const locBookUp = localBook.updatedAt || 0
+            const remBookUp = rUpdated || 0
+            const isRemoteBookBase = remBookUp > locBookUp || (remBookUp === locBookUp && compareCanonicalTieBreak(cleanRemoteBook, localBook, remotePayload.clientId, localSourceClientId) > 0)
+            const baseBook = isRemoteBookBase ? cleanRemoteBook : localBook
+            const mergedBook = stampWriter({
+                ...baseBook,
+                id: localBook.id,
+                format: sanitizeSyncFormat(baseBook.format || localBook.format || cleanRemoteBook.format),
+                stableKey: baseBook.stableKey || localBook.stableKey || cleanRemoteBook.stableKey,
                 documentHash: localBook.documentHash || cleanRemoteBook.documentHash || null,
                 documentHashAliases: identityAliases(localBook.documentHash || cleanRemoteBook.documentHash, localBook, cleanRemoteBook),
                 cloudBackup: reconciled.cloudBackup,
@@ -505,7 +532,10 @@ export const mergeSyncData = (localPayload = {}, remotePayload = null, options =
                 favoriteUpdatedAt: reconciled.favoriteUpdatedAt,
                 listsUpdatedAt: reconciled.listsUpdatedAt,
                 updatedAt: Math.max(localBook.updatedAt || 0, rUpdated)
-            })
+            }, isRemoteBookBase ? remotePayload.clientId : localSourceClientId)
+            delete mergedBook.isLocal
+            delete mergedBook.isRemoteOnly
+            bookMap.set(localBook.id, mergedBook)
         }
     })
     
@@ -528,6 +558,12 @@ export const mergeSyncData = (localPayload = {}, remotePayload = null, options =
             if ((tomb.deletedAt || 0) >= (b.updatedAt || b.addedAt || 0)) return false
         }
         return true
+    }).map(b => {
+        if (!b || (!b.isLocal && !b.isRemoteOnly)) return b
+        const clean = { ...b }
+        delete clean.isLocal
+        delete clean.isRemoteOnly
+        return clean
     })
     const validBookIdSet = new Set(mergedBooksMeta.map(b => b.id))
 
@@ -536,20 +572,20 @@ export const mergeSyncData = (localPayload = {}, remotePayload = null, options =
     ;(remotePayload.highlights || []).forEach(h => {
         if (h && h.id) {
             const targetBookId = (h.bookId && bookIdRemap.has(h.bookId)) ? bookIdRemap.get(h.bookId) : h.bookId
-            hlMap.set(h.id, { ...h, bookId: targetBookId, updatedAt: clampTime(h.updatedAt), createdAt: clampTime(h.createdAt) })
+            hlMap.set(h.id, stampWriter({ ...h, bookId: targetBookId, updatedAt: clampTime(h.updatedAt), createdAt: clampTime(h.createdAt) }, remotePayload.clientId))
         }
     })
     ;(localPayload.highlights || []).forEach(h => {
         if (!h || !h.id) return
         const localUpdated = clampTime(h.updatedAt) || clampTime(h.createdAt) || 0
-        const localRec = { ...h, updatedAt: localUpdated, createdAt: clampTime(h.createdAt) }
+        const localRec = stampWriter({ ...h, updatedAt: localUpdated, createdAt: clampTime(h.createdAt) }, localSourceClientId)
         if (!hlMap.has(h.id)) {
             hlMap.set(h.id, localRec)
             stats.highlightsAdded++
         } else {
             const remoteH = hlMap.get(h.id)
             const remoteUpdated = (remoteH.updatedAt || remoteH.createdAt || 0)
-            const isLocalNewer = localUpdated > remoteUpdated || (localUpdated === remoteUpdated && compareCanonicalTieBreak(localRec, remoteH, effectiveLocalClientId, remotePayload.clientId) > 0)
+            const isLocalNewer = localUpdated > remoteUpdated || (localUpdated === remoteUpdated && compareCanonicalTieBreak(localRec, remoteH, localSourceClientId, remotePayload.clientId) > 0)
             const newer = isLocalNewer ? localRec : remoteH
             hlMap.set(h.id, newer)
         }
@@ -560,8 +596,8 @@ export const mergeSyncData = (localPayload = {}, remotePayload = null, options =
             const tomb = tombstoneMap.get(tombKey)
             if ((tomb.deletedAt || 0) >= (h.updatedAt || h.createdAt || 0)) return false
         }
-        // Filter out orphaned highlights if parent book was deleted
-        if (h.bookId && (tombstoneMap.has(`book:${h.bookId}`) || !validBookIdSet.has(h.bookId))) {
+        // Filter out orphaned highlights only when parent book did not survive into mergedBooksMeta
+        if (h.bookId && !validBookIdSet.has(h.bookId)) {
             return false
         }
         return !h.deleted
@@ -572,19 +608,19 @@ export const mergeSyncData = (localPayload = {}, remotePayload = null, options =
     ;(remotePayload.bookmarks || []).forEach(b => {
         if (b && b.id) {
             const targetBookId = (b.bookId && bookIdRemap.has(b.bookId)) ? bookIdRemap.get(b.bookId) : b.bookId
-            bmMap.set(b.id, { ...b, bookId: targetBookId, createdAt: clampTime(b.createdAt) })
+            bmMap.set(b.id, stampWriter({ ...b, bookId: targetBookId, createdAt: clampTime(b.createdAt) }, remotePayload.clientId))
         }
     })
     ;(localPayload.bookmarks || []).forEach(b => {
         if (!b || !b.id) return
         const localCreated = clampTime(b.createdAt) || 0
-        const localRec = { ...b, createdAt: localCreated }
+        const localRec = stampWriter({ ...b, createdAt: localCreated }, localSourceClientId)
         if (!bmMap.has(b.id)) {
             bmMap.set(b.id, localRec)
         } else {
             const remoteB = bmMap.get(b.id)
             const remoteCreated = remoteB.createdAt || 0
-            const isLocalNewer = localCreated > remoteCreated || (localCreated === remoteCreated && compareCanonicalTieBreak(localRec, remoteB, effectiveLocalClientId, remotePayload.clientId) > 0)
+            const isLocalNewer = localCreated > remoteCreated || (localCreated === remoteCreated && compareCanonicalTieBreak(localRec, remoteB, localSourceClientId, remotePayload.clientId) > 0)
             const newer = isLocalNewer ? localRec : remoteB
             bmMap.set(b.id, newer)
         }
@@ -595,8 +631,8 @@ export const mergeSyncData = (localPayload = {}, remotePayload = null, options =
             const tomb = tombstoneMap.get(tombKey)
             if ((tomb.deletedAt || 0) >= (b.createdAt || 0)) return false
         }
-        // Filter out orphaned bookmarks if parent book was deleted
-        if (b.bookId && (tombstoneMap.has(`book:${b.bookId}`) || !validBookIdSet.has(b.bookId))) {
+        // Filter out orphaned bookmarks only when parent book did not survive into mergedBooksMeta
+        if (b.bookId && !validBookIdSet.has(b.bookId)) {
             return false
         }
         return !b.deleted
@@ -659,32 +695,36 @@ export const mergeSyncData = (localPayload = {}, remotePayload = null, options =
     const remoteSetTime = clampTime(remotePayload.settings?.updatedAt)
     let mergedSettings = localPayload.settings
     if (!localPayload.settings) {
-        mergedSettings = remotePayload.settings
+        mergedSettings = remotePayload.settings ? stampWriter(remotePayload.settings, remotePayload.clientId) : remotePayload.settings
     } else if (remotePayload.settings) {
         if (remoteSetTime > localSetTime) {
-            mergedSettings = remotePayload.settings
+            mergedSettings = stampWriter(remotePayload.settings, remotePayload.clientId)
         } else if (remoteSetTime === localSetTime) {
-            mergedSettings = compareCanonicalTieBreak(remotePayload.settings, localPayload.settings, remotePayload.clientId, effectiveLocalClientId) > 0
-                ? remotePayload.settings
-                : localPayload.settings
+            mergedSettings = compareCanonicalTieBreak(remotePayload.settings, localPayload.settings, remotePayload.clientId, localSourceClientId) > 0
+                ? stampWriter(remotePayload.settings, remotePayload.clientId)
+                : stampWriter(localPayload.settings, localSourceClientId)
+        } else {
+            mergedSettings = stampWriter(localPayload.settings, localSourceClientId)
         }
+    } else {
+        mergedSettings = stampWriter(localPayload.settings, localSourceClientId)
     }
 
     // G2. Merge Reading Presets (Deterministic LWW union by ID, stable sort BEFORE 10-item cap)
     const presetMap = new Map()
     ;(remotePayload.readingPresets || []).forEach(p => {
-        if (p && p.id) presetMap.set(p.id, { ...p, updatedAt: clampTime(p.updatedAt) || clampTime(p.createdAt) })
+        if (p && p.id) presetMap.set(p.id, stampWriter({ ...p, updatedAt: clampTime(p.updatedAt) || clampTime(p.createdAt) }, remotePayload.clientId))
     })
     ;(localPayload.readingPresets || []).forEach(p => {
         if (!p || !p.id) return
         const localUpdated = clampTime(p.updatedAt) || clampTime(p.createdAt) || 0
-        const localRec = { ...p, updatedAt: localUpdated }
+        const localRec = stampWriter({ ...p, updatedAt: localUpdated }, localSourceClientId)
         if (!presetMap.has(p.id)) {
             presetMap.set(p.id, localRec)
         } else {
             const remP = presetMap.get(p.id)
             const remUpdated = remP.updatedAt || remP.createdAt || 0
-            if (localUpdated > remUpdated || (localUpdated === remUpdated && compareCanonicalTieBreak(localRec, remP, effectiveLocalClientId, remotePayload.clientId) > 0)) {
+            if (localUpdated > remUpdated || (localUpdated === remUpdated && compareCanonicalTieBreak(localRec, remP, localSourceClientId, remotePayload.clientId) > 0)) {
                 presetMap.set(p.id, localRec)
             }
         }
@@ -698,15 +738,16 @@ export const mergeSyncData = (localPayload = {}, remotePayload = null, options =
         .slice(0, 10)
 
     // G3. Merge Custom Semantic Palette (Deterministic LWW)
-    let mergedCustomPalette = localPayload.customPalette || null
+    let mergedCustomPalette = localPayload.customPalette ? stampWriter(localPayload.customPalette, localSourceClientId) : null
     if (remotePayload.customPalette) {
+        const stampedRemotePalette = stampWriter(remotePayload.customPalette, remotePayload.clientId)
         if (!mergedCustomPalette) {
-            mergedCustomPalette = remotePayload.customPalette
+            mergedCustomPalette = stampedRemotePalette
         } else {
-            const remPalTime = clampTime(remotePayload.customPalette.updatedAt)
+            const remPalTime = clampTime(stampedRemotePalette.updatedAt)
             const locPalTime = clampTime(mergedCustomPalette.updatedAt)
-            if (remPalTime > locPalTime || (remPalTime === locPalTime && compareCanonicalTieBreak(remotePayload.customPalette, mergedCustomPalette, remotePayload.clientId, effectiveLocalClientId) > 0)) {
-                mergedCustomPalette = remotePayload.customPalette
+            if (remPalTime > locPalTime || (remPalTime === locPalTime && compareCanonicalTieBreak(stampedRemotePalette, mergedCustomPalette, remotePayload.clientId, localSourceClientId) > 0)) {
+                mergedCustomPalette = stampedRemotePalette
             }
         }
     }
@@ -721,29 +762,93 @@ export const mergeSyncData = (localPayload = {}, remotePayload = null, options =
         if (remPayTime > locPayTime) {
             mergedUserName = remUserName
         } else if (remPayTime === locPayTime) {
-            mergedUserName = compareCanonicalTieBreak(remUserName, locUserName, remotePayload.clientId, effectiveLocalClientId) > 0 ? remUserName : locUserName
+            mergedUserName = compareCanonicalTieBreak(remUserName, locUserName, remotePayload.clientId, localSourceClientId) > 0 ? remUserName : locUserName
         }
     }
 
-    // G5. Merge Book Settings Overrides (Remap bookIds, LWW)
+    // G5 & G6 Commutative/Associative LWW Object Merger
+    const isPlainObj = v => Boolean(v && typeof v === 'object' && !Array.isArray(v))
+    const mergeObjectCommutative = (locObj, remObj, locTime, remTime, locClient, remClient) => {
+        if (!isPlainObj(locObj) && !isPlainObj(remObj)) return {}
+        if (!isPlainObj(locObj)) return structuredClone(remObj)
+        if (!isPlainObj(remObj)) return structuredClone(locObj)
+        const keys = Array.from(new Set([...Object.keys(locObj), ...Object.keys(remObj)])).sort()
+        const out = {}
+        const locObjTime = clampTime(locObj.updatedAt) || locTime || 0
+        const remObjTime = clampTime(remObj.updatedAt) || remTime || 0
+        for (const k of keys) {
+            const hasL = Object.prototype.hasOwnProperty.call(locObj, k)
+            const hasR = Object.prototype.hasOwnProperty.call(remObj, k)
+            if (!hasL) {
+                out[k] = structuredClone(remObj[k])
+                continue
+            }
+            if (!hasR) {
+                out[k] = structuredClone(locObj[k])
+                continue
+            }
+            const lVal = locObj[k]
+            const rVal = remObj[k]
+            if (isPlainObj(lVal) && isPlainObj(rVal)) {
+                out[k] = mergeObjectCommutative(lVal, rVal, locObjTime, remObjTime, locClient, remClient)
+                continue
+            }
+            if (canonicalSerialize(lVal) === canonicalSerialize(rVal)) {
+                out[k] = structuredClone(lVal)
+                continue
+            }
+            if (locObjTime !== remObjTime) {
+                out[k] = structuredClone(locObjTime > remObjTime ? lVal : rVal)
+                continue
+            }
+            const winner = compareCanonicalTieBreak(lVal, rVal, locClient, remClient) > 0 ? lVal : rVal
+            out[k] = structuredClone(winner)
+        }
+        return out
+    }
+
+    // G5. Merge Book Settings Overrides (Remap bookIds, Commutative LWW)
     const mergedBookSettingsOverrides = {}
-    if (remotePayload.bookSettingsOverrides && typeof remotePayload.bookSettingsOverrides === 'object') {
+    const localOverridesByTarget = {}
+    const remoteOverridesByTarget = {}
+    if (isPlainObj(remotePayload.bookSettingsOverrides)) {
         for (const [bId, ov] of Object.entries(remotePayload.bookSettingsOverrides)) {
             const targetId = bookIdRemap.get(bId) || bId
-            mergedBookSettingsOverrides[targetId] = { ...ov }
+            remoteOverridesByTarget[targetId] = remoteOverridesByTarget[targetId]
+                ? mergeObjectCommutative(remoteOverridesByTarget[targetId], ov, 0, 0, remotePayload.clientId, remotePayload.clientId)
+                : structuredClone(ov)
         }
     }
-    if (localPayload.bookSettingsOverrides && typeof localPayload.bookSettingsOverrides === 'object') {
+    if (isPlainObj(localPayload.bookSettingsOverrides)) {
         for (const [bId, ov] of Object.entries(localPayload.bookSettingsOverrides)) {
-            mergedBookSettingsOverrides[bId] = { ...(mergedBookSettingsOverrides[bId] || {}), ...ov }
+            const targetId = bookIdRemap.get(bId) || bId
+            localOverridesByTarget[targetId] = localOverridesByTarget[targetId]
+                ? mergeObjectCommutative(localOverridesByTarget[targetId], ov, 0, 0, localSourceClientId, localSourceClientId)
+                : structuredClone(ov)
+        }
+    }
+    const allOverrideBookIds = Array.from(new Set([...Object.keys(remoteOverridesByTarget), ...Object.keys(localOverridesByTarget)])).sort()
+    for (const targetId of allOverrideBookIds) {
+        const lOv = localOverridesByTarget[targetId]
+        const rOv = remoteOverridesByTarget[targetId]
+        if (lOv && rOv) {
+            mergedBookSettingsOverrides[targetId] = mergeObjectCommutative(
+                lOv, rOv, clampTime(lOv?.updatedAt), clampTime(rOv?.updatedAt), localSourceClientId, remotePayload.clientId
+            )
+        } else {
+            mergedBookSettingsOverrides[targetId] = structuredClone(lOv || rOv)
         }
     }
 
-    // G6. Merge Safe Advanced Settings (Non-sensitive, LWW)
-    const mergedAdvancedSettings = {
-        ...(remotePayload.advancedSettings || {}),
-        ...(localPayload.advancedSettings || {})
-    }
+    // G6. Merge Safe Advanced Settings (Non-sensitive, Commutative LWW)
+    const mergedAdvancedSettings = mergeObjectCommutative(
+        localPayload.advancedSettings,
+        remotePayload.advancedSettings,
+        clampTime(localPayload.advancedSettings?.updatedAt) || localSetTime,
+        clampTime(remotePayload.advancedSettings?.updatedAt) || remoteSetTime,
+        localSourceClientId,
+        remotePayload.clientId
+    )
 
     // H. Merge PDF Drawings (Stroke-level merge by identity, filtered by book tombstones and BookId Remapping)
     const drawingMap = new Map()
@@ -769,7 +874,7 @@ export const mergeSyncData = (localPayload = {}, remotePayload = null, options =
             const remoteD = drawingMap.get(localId)
             const mergedStrokes = mergeDrawingStrokes(remoteD.strokes || [], localRecord.strokes || [])
             const remUp = remoteD.updatedAt || 0
-            const isLocalNewer = localUpdated > remUp || (localUpdated === remUp && compareCanonicalTieBreak(localRecord, remoteD, effectiveLocalClientId, remotePayload.clientId) > 0)
+            const isLocalNewer = localUpdated > remUp || (localUpdated === remUp && compareCanonicalTieBreak(localRecord, remoteD, localSourceClientId, remotePayload.clientId) > 0)
             const baseRecord = isLocalNewer ? localRecord : remoteD
             drawingMap.set(localId, {
                 ...baseRecord,
@@ -781,7 +886,7 @@ export const mergeSyncData = (localPayload = {}, remotePayload = null, options =
     const mergedPdfDrawings = Array.from(drawingMap.values()).filter(d => {
         if (!d || !d.bookId) return false
         const bookTombKey = `book:${d.bookId}`
-        if (tombstoneMap.has(bookTombKey)) return false
+        if (tombstoneMap.has(bookTombKey) && !validBookIdSet.has(d.bookId)) return false
         const drawingTombKey = `pdfDrawing:${d.id}`
         if (tombstoneMap.has(drawingTombKey)) {
             const tomb = tombstoneMap.get(drawingTombKey)
@@ -836,7 +941,7 @@ export const mergeSyncData = (localPayload = {}, remotePayload = null, options =
             const isLocalCtNewer =
                 locCtUp > remCtUp ||
                 (locCtUp === remCtUp &&
-                    compareCanonicalTieBreak(ct, remoteCt, localPayload.clientId, remotePayload.clientId) >= 0)
+                    compareCanonicalTieBreak(ct, remoteCt, localSourceClientId, remotePayload.clientId) > 0)
 
             if (!isCompatible) {
                 // Incompatible versions MUST NOT be mixed. Retain both as conflict revisions.
@@ -870,27 +975,30 @@ export const mergeSyncData = (localPayload = {}, remotePayload = null, options =
                 primary.conflictRevisions.sort((a, b) => String(a?.revisionId || '').localeCompare(String(b?.revisionId || '')))
                 ctMap.set(key, primary)
             } else if (Array.isArray(ct.paragraphs) && Array.isArray(remoteCt.paragraphs)) {
+                const remCtClient = remoteCt.writerId || remoteCt.clientId || remotePayload.clientId
+                const locCtClient = ct.writerId || ct.clientId || localSourceClientId
                 const paraMap = new Map()
-                remoteCt.paragraphs.forEach(p => { if (p && p.id) paraMap.set(p.id, structuredClone(p)) })
+                remoteCt.paragraphs.forEach(p => { if (p && p.id) paraMap.set(p.id, stampWriter(structuredClone(p), remCtClient)) })
                 ct.paragraphs.forEach(p => {
                     if (!p || !p.id) return
+                    const stampedP = stampWriter(structuredClone(p), locCtClient)
                     if (!paraMap.has(p.id)) {
-                        paraMap.set(p.id, structuredClone(p))
+                        paraMap.set(p.id, stampedP)
                     } else {
                         const remP = paraMap.get(p.id)
                         const pCompleted = p.status === 'completed' && typeof p.translation === 'string' && p.translation.trim().length > 0
                         const remPCompleted = remP.status === 'completed' && typeof remP.translation === 'string' && remP.translation.trim().length > 0
 
                         if (pCompleted && !remPCompleted) {
-                            paraMap.set(p.id, structuredClone(p))
+                            paraMap.set(p.id, stampedP)
                         } else if (!pCompleted && remPCompleted) {
                             // keep remote completed paragraph
                         } else if (
                             locCtUp > remCtUp ||
                             (locCtUp === remCtUp &&
-                                compareCanonicalTieBreak(p, remP, localPayload.clientId, remotePayload.clientId) >= 0)
+                                compareCanonicalTieBreak(stampedP, remP, locCtClient, remCtClient) > 0)
                         ) {
-                            paraMap.set(p.id, structuredClone(p))
+                            paraMap.set(p.id, stampedP)
                         }
                     }
                 })
@@ -924,14 +1032,10 @@ export const mergeSyncData = (localPayload = {}, remotePayload = null, options =
     const mergedChapterTranslations = Array.from(ctMap.values()).filter(ct => {
         if (!ct || !ct.bookId) return false
         const bookTombKey = `book:${ct.bookId}`
-        if (tombstoneMap.has(bookTombKey)) return false
+        if (tombstoneMap.has(bookTombKey) && !validBookIdSet.has(ct.bookId)) return false
         const ctTombKey = ct.id ? `chapter_translation:${ct.id}` : null
         if (ctTombKey && tombstoneMap.has(ctTombKey)) {
             const tomb = tombstoneMap.get(ctTombKey)
-            if ((tomb.deletedAt || 0) >= (ct.updatedAt || 0)) return false
-        }
-        if (ct.id && tombstoneMap.has(ct.id)) {
-            const tomb = tombstoneMap.get(ct.id)
             if ((tomb.deletedAt || 0) >= (ct.updatedAt || 0)) return false
         }
         return true
@@ -943,23 +1047,23 @@ export const mergeSyncData = (localPayload = {}, remotePayload = null, options =
         if (!p || !p.id) return
         const sId = bookIdRemap.get(p.sourceBookId) || p.sourceBookId
         const tId = bookIdRemap.get(p.targetBookId) || p.targetBookId
-        portalMap.set(p.id, {
+        portalMap.set(p.id, stampWriter({
             ...structuredClone(p),
             sourceBookId: sId,
             targetBookId: tId,
             updatedAt: clampTime(p.updatedAt) || clampTime(p.createdAt) || 0,
-        })
+        }, remotePayload.clientId))
     })
     ;(localPayload.portals || []).forEach(p => {
         if (!p || !p.id) return
         const locUp = clampTime(p.updatedAt) || clampTime(p.createdAt) || 0
-        const locRec = { ...structuredClone(p), updatedAt: locUp }
+        const locRec = stampWriter({ ...structuredClone(p), updatedAt: locUp }, localSourceClientId)
         if (!portalMap.has(p.id)) {
             portalMap.set(p.id, locRec)
         } else {
             const remP = portalMap.get(p.id)
             const remUp = remP.updatedAt || remP.createdAt || 0
-            if (locUp > remUp || (locUp === remUp && compareCanonicalTieBreak(locRec, remP, effectiveLocalClientId, remotePayload.clientId) > 0)) {
+            if (locUp > remUp || (locUp === remUp && compareCanonicalTieBreak(locRec, remP, localSourceClientId, remotePayload.clientId) > 0)) {
                 portalMap.set(p.id, locRec)
             }
         }
@@ -971,26 +1075,45 @@ export const mergeSyncData = (localPayload = {}, remotePayload = null, options =
             const tomb = tombstoneMap.get(tombKey)
             if ((tomb.deletedAt || 0) >= (p.updatedAt || p.createdAt || 0)) return false
         }
-        if ((p.sourceBookId && tombstoneMap.has(`book:${p.sourceBookId}`)) ||
-            (p.targetBookId && tombstoneMap.has(`book:${p.targetBookId}`))) {
+        if ((p.sourceBookId && tombstoneMap.has(`book:${p.sourceBookId}`) && !validBookIdSet.has(p.sourceBookId)) ||
+            (p.targetBookId && tombstoneMap.has(`book:${p.targetBookId}`) && !validBookIdSet.has(p.targetBookId))) {
             return false
         }
         return true
     })
 
-    // Retain unknown top-level schema properties from remotePayload to prevent clobbering future schema extensions
-    const unknownRemoteFields = {}
-    if (remotePayload && typeof remotePayload === 'object') {
-        const knownKeys = new Set([
-            'version', 'clientId', 'deviceName', 'updatedAt', 'lastSyncedAt', 'tombstoneHorizonAt', 'settings',
-            'customLists', 'booksMeta', 'highlights', 'bookmarks',
-            'readingSessions', 'pdfDrawings', 'chapterTranslations', 'portals', 'deletedRecords',
-            'readingPresets', 'customPalette', 'userName', 'bookSettingsOverrides', 'advancedSettings'
-        ])
-        for (const [k, v] of Object.entries(remotePayload)) {
-            if (!knownKeys.has(k)) {
-                unknownRemoteFields[k] = structuredClone(v)
+    // Retain unknown top-level schema properties from both remotePayload and localPayload symmetrically
+    const unknownFields = {}
+    const knownKeys = new Set([
+        'version', 'clientId', 'deviceName', 'updatedAt', 'lastSyncedAt', 'tombstoneHorizonAt', 'settings',
+        'customLists', 'booksMeta', 'highlights', 'bookmarks',
+        'readingSessions', 'pdfDrawings', 'chapterTranslations', 'portals', 'deletedRecords',
+        'readingPresets', 'customPalette', 'userName', 'bookSettingsOverrides', 'advancedSettings'
+    ])
+    const remoteUnknownKeys = isPlainObj(remotePayload) ? Object.keys(remotePayload).filter(k => !knownKeys.has(k)) : []
+    const localUnknownKeys = isPlainObj(localPayload) ? Object.keys(localPayload).filter(k => !knownKeys.has(k)) : []
+    for (const k of Array.from(new Set([...remoteUnknownKeys, ...localUnknownKeys])).sort()) {
+        const hasR = isPlainObj(remotePayload) && Object.prototype.hasOwnProperty.call(remotePayload, k)
+        const hasL = isPlainObj(localPayload) && Object.prototype.hasOwnProperty.call(localPayload, k)
+        if (hasR && hasL) {
+            const rVal = remotePayload[k]
+            const lVal = localPayload[k]
+            if (isPlainObj(lVal) && isPlainObj(rVal)) {
+                unknownFields[k] = mergeObjectCommutative(lVal, rVal, clampTime(lVal.updatedAt), clampTime(rVal.updatedAt), localSourceClientId, remotePayload.clientId)
+            } else {
+                const lTime = clampTime(lVal?.updatedAt)
+                const rTime = clampTime(rVal?.updatedAt)
+                if (lTime !== rTime) {
+                    unknownFields[k] = structuredClone(lTime > rTime ? lVal : rVal)
+                } else {
+                    const winner = compareCanonicalTieBreak(lVal, rVal, localSourceClientId, remotePayload.clientId) > 0 ? lVal : rVal
+                    unknownFields[k] = structuredClone(winner)
+                }
             }
+        } else if (hasR) {
+            unknownFields[k] = structuredClone(remotePayload[k])
+        } else if (hasL) {
+            unknownFields[k] = structuredClone(localPayload[k])
         }
     }
 
@@ -1004,7 +1127,7 @@ export const mergeSyncData = (localPayload = {}, remotePayload = null, options =
     ).sort((a, b) => `${a.type}:${a.id}`.localeCompare(`${b.type}:${b.id}`))
 
     const merged = {
-        ...unknownRemoteFields,
+        ...unknownFields,
         version: Math.max(localPayload.version || 1, remotePayload.version || 1),
         clientId: effectiveLocalClientId,
         updatedAt: nowMs,

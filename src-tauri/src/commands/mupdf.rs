@@ -120,6 +120,13 @@ pub struct ExtractedPdfAnnot {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ExtractedPdfAnnotsResponse {
+    pub items: Vec<ExtractedPdfAnnot>,
+    pub truncated: bool,
+    pub limit: usize,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct AutoCropMargins {
     pub uniform: [f32; 4],
     pub odd: [f32; 4],
@@ -602,7 +609,7 @@ mod imp {
             reply: oneshot::Sender<Result<String, String>>,
         },
         ExtractAnnotations {
-            reply: oneshot::Sender<Result<Vec<ExtractedPdfAnnot>, String>>,
+            reply: oneshot::Sender<Result<ExtractedPdfAnnotsResponse, String>>,
         },
         ComputeAutoCrop {
             reply: oneshot::Sender<Result<AutoCropMargins, String>>,
@@ -1396,7 +1403,8 @@ mod imp {
     #[tauri::command]
     pub async fn mupdf_stage_pdf(app: tauri::AppHandle, file_path: String) -> Result<String, String> {
         tauri::async_runtime::spawn_blocking(move || {
-            let source = Path::new(&file_path);
+            let safe_path = super::super::fs::validate_safe_path_syntax(&file_path)?;
+            let source = safe_path.as_path();
             if !source.is_file() || !source.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
                 return Err("Native staging requires a local PDF file".into());
             }
@@ -1416,15 +1424,20 @@ mod imp {
         format!("#{r:02x}{g:02x}{b:02x}")
     }
 
-    fn extract_annots_from_doc(doc: *mut LlDoc) -> Result<Vec<ExtractedPdfAnnot>, String> {
+    const PDF_EXTRACT_ANNOTS_LIMIT: usize = 20_000;
+
+    fn extract_annots_from_doc(doc: *mut LlDoc) -> Result<ExtractedPdfAnnotsResponse, String> {
         let mut raw = LlPdfAnnotList { items: std::ptr::null_mut(), count: 0 };
-        let status = unsafe { ll_extract_pdf_annots(doc, 2000, &mut raw) };
+        let status = unsafe { ll_extract_pdf_annots(doc, (PDF_EXTRACT_ANNOTS_LIMIT + 1) as c_int, &mut raw) };
         let result = if status != LL_OK {
             Err(native_error(doc))
         } else {
-            let mut out = Vec::with_capacity(raw.count.max(0) as usize);
-            if raw.count > 0 && !raw.items.is_null() {
-                let slice = unsafe { std::slice::from_raw_parts(raw.items, raw.count as usize) };
+            let raw_count = raw.count.max(0) as usize;
+            let truncated = raw_count > PDF_EXTRACT_ANNOTS_LIMIT;
+            let take_count = raw_count.min(PDF_EXTRACT_ANNOTS_LIMIT);
+            let mut out = Vec::with_capacity(take_count);
+            if take_count > 0 && !raw.items.is_null() {
+                let slice = unsafe { std::slice::from_raw_parts(raw.items, take_count) };
                 for item in slice {
                     let annot_type = match item.annot_type {
                         0 => "highlight",
@@ -1498,7 +1511,11 @@ mod imp {
                     });
                 }
             }
-            Ok(out)
+            Ok(ExtractedPdfAnnotsResponse {
+                items: out,
+                truncated,
+                limit: PDF_EXTRACT_ANNOTS_LIMIT,
+            })
         };
         unsafe { ll_free_pdf_annots(&mut raw) };
         result
@@ -2143,7 +2160,7 @@ mod imp {
     }
 
     #[tauri::command]
-    pub async fn mupdf_extract_annotations(doc_id: String) -> Result<Vec<ExtractedPdfAnnot>, String> {
+    pub async fn mupdf_extract_annotations(doc_id: String) -> Result<ExtractedPdfAnnotsResponse, String> {
         let s = session(&doc_id)?;
         let (tx, rx) = oneshot::channel();
         s.tx.send(DocCommand::ExtractAnnotations { reply: tx })
@@ -2576,14 +2593,16 @@ mod imp {
             }
 
             let extracted = extract_annots_from_doc(doc).expect("extract_annots_from_doc");
-            assert_eq!(extracted.len(), 5, "Should extract all 5 exported annotation subtypes cleanly");
-            assert_eq!(extracted[0].annot_type, "highlight");
-            assert_eq!(extracted[0].text.as_deref(), Some("hl-note"));
-            assert_eq!(extracted[0].author.as_deref(), Some("Linden Test"));
-            assert_eq!(extracted[1].annot_type, "underline");
-            assert_eq!(extracted[2].annot_type, "note");
-            assert_eq!(extracted[3].annot_type, "strikeout");
-            assert_eq!(extracted[4].annot_type, "ink");
+            assert!(!extracted.truncated, "5 annotations must not trigger truncation flag");
+            assert_eq!(extracted.limit, PDF_EXTRACT_ANNOTS_LIMIT);
+            assert_eq!(extracted.items.len(), 5, "Should extract all 5 exported annotation subtypes cleanly");
+            assert_eq!(extracted.items[0].annot_type, "highlight");
+            assert_eq!(extracted.items[0].text.as_deref(), Some("hl-note"));
+            assert_eq!(extracted.items[0].author.as_deref(), Some("Linden Test"));
+            assert_eq!(extracted.items[1].annot_type, "underline");
+            assert_eq!(extracted.items[2].annot_type, "note");
+            assert_eq!(extracted.items[3].annot_type, "strikeout");
+            assert_eq!(extracted.items[4].annot_type, "ink");
 
             let mut u = [0f32; 4];
             let mut o = [0f32; 4];
@@ -2743,7 +2762,7 @@ mod imp {
     #[tauri::command] pub fn mupdf_close_document(_doc_id: String) -> bool { false }
     pub(crate) fn native_snapshot_dir_public(_app: &tauri::AppHandle) -> Result<PathBuf, String> { unavailable() }
     #[tauri::command] pub async fn mupdf_get_plain_text(_doc_id: String, _page_index: usize) -> Result<String, String> { unavailable() }
-    #[tauri::command] pub async fn mupdf_extract_annotations(_doc_id: String) -> Result<Vec<ExtractedPdfAnnot>, String> { unavailable() }
+    #[tauri::command] pub async fn mupdf_extract_annotations(_doc_id: String) -> Result<ExtractedPdfAnnotsResponse, String> { unavailable() }
     #[tauri::command] pub async fn mupdf_compute_auto_crop(_doc_id: String) -> Result<AutoCropMargins, String> { unavailable() }
     #[tauri::command] pub async fn mupdf_get_page_image_rects(_doc_id: String, _page_index: usize) -> Result<Vec<[f32; 4]>, String> { unavailable() }
     #[tauri::command] pub async fn mupdf_export_annotated_pdf(_doc_id: String, _output_path: String, _annotations_json: String) -> Result<bool, String> { unavailable() }

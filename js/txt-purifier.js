@@ -5,7 +5,10 @@
  */
 
 export const DEFAULT_TXT_AD_PATTERNS = Object.freeze([
-    /(?:https?:\/\/)?(?:www\.|m\.)?[a-z0-9-]+\.(?:com|net|org|cc|la|tw|co|io|xyz)(?:\/\S*)?/i,
+    // Match standalone URL/domain banner lines without deleting technical prose containing domains (e.g. github.com)
+    /^\s*[【\[（(《]*\s*(?:https?:\/\/|www\.|m\.)[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:\/\S*)?\s*[】\]）)》!！。]*\s*$/i,
+    /^\s*[【\[（(《]*\s*[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:cc|la|xyz|tw|vip)(?:\/\S*)?\s*[】\]）)》!！。]*\s*$/i,
+    /(?:网址|域名|官网|最新章节|首发|手机版阅读|WAP版?|请记住|小说网|请用浏览器).{0,24}(?:https?:\/\/)?(?:www\.|m\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+/i,
     /记住本站网址|天才一秒记住|笔趣阁|新笔趣阁|顶点小说|飘天文学|八一中文网|手机版阅读网址|最快更新.*最新章节/,
     /^\s*[（(【\[]?\s*(?:本章未完|未完待续|请点击下一页继续阅读|求收藏|求推荐票?|求月票|求订阅|求打赏|第\s*\d+\s*\/\s*\d+\s*页)(?:[，,、；;！!\s]*(?:本章未完|未完待续|请点击下一页继续阅读|求收藏|求推荐票?|求月票|求订阅|求打赏))*\s*[）)】\]]?\s*$/,
 ])
@@ -13,12 +16,90 @@ export const DEFAULT_TXT_AD_PATTERNS = Object.freeze([
 const CHAPTER_SAFEGUARD_RE = /^\s*(?:第\s*[零一二三四五六七八九十百千万两壹贰叁肆伍陆柒捌玖拾佰仟0-9]+\s*[章回节卷集部篇幕话折]|Chapter\s+[0-9IVXLCDM]+)/i
 
 /**
- * Checks whether a user regex pattern avoids nested-quantifier ReDoS patterns.
+ * Checks whether a user regex pattern avoids nested-quantifier, alternation-in-loop,
+ * and backreference ReDoS hazards.
  */
 export function isSafeCustomRegex(pattern) {
     const s = String(pattern || '')
     if (!s || s.length > 200) return false
-    if (/(\([^)]*[+*][^)]*\)|\[[^\]]*[+*][^\]]*\])[+*?{]/.test(s)) return false
+    // Backreferences can cause exponential backtracking even without nested quantifiers
+    if (/\\(?:[1-9]|k<)/.test(s)) return false
+
+    const stack = [{ hasQuantifier: false, hasAlternation: false }]
+    let inCharClass = false
+    for (let i = 0; i < s.length; i++) {
+        const ch = s[i]
+        if (ch === '\\') {
+            i++
+            continue
+        }
+        if (inCharClass) {
+            if (ch === ']') inCharClass = false
+            continue
+        }
+        if (ch === '[') {
+            inCharClass = true
+            continue
+        }
+        if (ch === '(') {
+            stack.push({ hasQuantifier: false, hasAlternation: false })
+            continue
+        }
+        if (ch === ')') {
+            if (stack.length <= 1) return false
+            const group = stack.pop()
+            let nextIdx = i + 1
+            let isQuantified = false
+            let isRepeating = false
+            const q = s[nextIdx]
+            if (q === '*' || q === '+') {
+                isQuantified = true
+                isRepeating = true
+                nextIdx++
+                if (s[nextIdx] === '?' || s[nextIdx] === '+') nextIdx++
+            } else if (q === '?') {
+                isQuantified = true
+                nextIdx++
+                if (s[nextIdx] === '?' || s[nextIdx] === '+') nextIdx++
+            } else if (q === '{') {
+                const closeIdx = s.indexOf('}', nextIdx + 1)
+                if (closeIdx > nextIdx + 1) {
+                    const quantBody = s.slice(nextIdx + 1, closeIdx)
+                    if (/^\d+(?:,\d*)?$|^,\d+$/.test(quantBody)) {
+                        isQuantified = true
+                        const commaIdx = quantBody.indexOf(',')
+                        if (commaIdx === -1) {
+                            isRepeating = Number(quantBody) > 1
+                        } else {
+                            const upper = quantBody.slice(commaIdx + 1)
+                            isRepeating = upper === '' || Number(upper) > 1
+                        }
+                        nextIdx = closeIdx + 1
+                        if (s[nextIdx] === '?' || s[nextIdx] === '+') nextIdx++
+                    }
+                }
+            }
+            if (isQuantified && group.hasQuantifier) return false
+            if (isRepeating && group.hasAlternation) return false
+            if (isQuantified) stack[stack.length - 1].hasQuantifier = true
+            i = nextIdx - 1
+            continue
+        }
+        if (ch === '|') {
+            stack[stack.length - 1].hasAlternation = true
+            continue
+        }
+        if (ch === '*' || ch === '+') {
+            stack[stack.length - 1].hasQuantifier = true
+        } else if (ch === '{') {
+            const closeIdx = s.indexOf('}', i + 1)
+            if (closeIdx > i + 1 && /^\d+(?:,\d*)?$|^,\d+$/.test(s.slice(i + 1, closeIdx))) {
+                stack[stack.length - 1].hasQuantifier = true
+            }
+        }
+    }
+    if (inCharClass || stack.length !== 1) return false
+
     try {
         // eslint-disable-next-line no-new
         new RegExp(s)
@@ -43,10 +124,12 @@ export function parseCustomPurifyRules(rawText = '') {
             const body = pattern.slice(1, last)
             const flags = pattern.slice(last + 1).replace(/[^gimsuy]/g, '')
             if (!isSafeCustomRegex(body)) continue
-            rules.push({ regex: new RegExp(body, flags.includes('g') ? flags : `${flags}g`), replace })
+            const finalFlags = flags.includes('g') ? flags : `${flags}g`
+            const multiline = body.includes('\\n') || body.includes('\\r') || flags.includes('s')
+            rules.push({ regex: new RegExp(body, finalFlags), replace, isRegex: true, multiline })
         } else {
             const escaped = pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-            rules.push({ regex: new RegExp(escaped, 'g'), replace })
+            rules.push({ regex: new RegExp(escaped, 'g'), replace, isRegex: false, multiline: false })
         }
         if (rules.length >= 30) break
     }
@@ -79,11 +162,17 @@ export function purifyTxtContent(text, config = {}) {
         })
     }
 
-    let out = lines.join('\n')
-
     for (const rule of customRules) {
-        out = out.replace(rule.regex, rule.replace)
+        const replacer = rule.isRegex ? rule.replace : () => rule.replace
+        if (rule.multiline) {
+            const joined = lines.join('\n').replace(rule.regex, replacer)
+            lines = joined.split('\n')
+        } else {
+            lines = lines.map(line => (line.length > 4096 ? line : line.replace(rule.regex, replacer)))
+        }
     }
+
+    let out = lines.join('\n')
 
     if (collapseBlankLines) {
         out = out

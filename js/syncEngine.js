@@ -148,9 +148,11 @@ export const applyMergedPayload = async (mergedPayload, customDb = null) => {
     const allDeleted = (typeof activeDb.getAllDeletedRecords === 'function' ? await activeDb.getAllDeletedRecords() : []) || []
 
     // A. Apply Deletion Tombstones (with protection for re-imported / surviving books)
+    const normSyncTombType = t => String(t || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '')
     const survivingBookIds = new Set((mergedPayload.booksMeta || []).map(b => b.id))
     const survivingHashes = new Set((mergedPayload.booksMeta || []).filter(b => b.documentHash).map(b => b.documentHash))
     const deletedBookIds = []
+    const protectedTypedKeys = new Set()
     if (Array.isArray(mergedPayload.deletedRecords)) {
         for (const tomb of mergedPayload.deletedRecords) {
             if (tomb && tomb.id) {
@@ -180,18 +182,26 @@ export const applyMergedPayload = async (mergedPayload, customDb = null) => {
                         deletedBookIds.push(localBook.id)
                     }
                 } else if (tomb.type === 'highlight' || tomb.type === 'highlights') {
-                    await activeDb.deleteHighlight(tomb.id, false, delTime)
+                    const deleted = await activeDb.deleteHighlight(tomb.id, false, delTime)
+                    if (deleted === false) protectedTypedKeys.add(`highlight:${tomb.id}`)
                 } else if (tomb.type === 'bookmark' || tomb.type === 'bookmarks') {
-                    await activeDb.deleteBookmark(tomb.id, false, delTime)
+                    const deleted = await activeDb.deleteBookmark(tomb.id, false, delTime)
+                    if (deleted === false) protectedTypedKeys.add(`bookmark:${tomb.id}`)
                 } else if (tomb.type === 'custom_list') {
-                    await activeDb.deleteCustomList(tomb.id, false, delTime)
+                    const deleted = await activeDb.deleteCustomList(tomb.id, false, delTime)
+                    if (deleted === false) protectedTypedKeys.add(`customlist:${tomb.id}`)
                 } else if (tomb.type === 'portal' || tomb.type === 'portals') {
-                    if (typeof activeDb.deletePortal === 'function') await activeDb.deletePortal(tomb.id, false, delTime)
+                    if (typeof activeDb.deletePortal === 'function') {
+                        const deleted = await activeDb.deletePortal(tomb.id, false, delTime)
+                        if (deleted === false) protectedTypedKeys.add(`portal:${tomb.id}`)
+                    }
                 } else if (tomb.type === 'pdfDrawing' || tomb.type === 'pdf_drawings') {
                     const parts = tomb.id.split('_page_')
                     const localDrawing = parts.length === 2 && typeof activeDb.getPdfPageDrawing === 'function' ? await activeDb.getPdfPageDrawing(parts[0], parseInt(parts[1], 10)) : null
                     if (!localDrawing || delTime >= (localDrawing.updatedAt || 0)) {
                         if (typeof activeDb.clearPdfDrawingById === 'function') await activeDb.clearPdfDrawingById(tomb.id)
+                    } else {
+                        protectedTypedKeys.add(`pdfdrawing:${tomb.id}`)
                     }
                 } else if (tomb.type === 'chapter_translation' || tomb.type === 'chapter_translations' || tomb.type === 'chapterTranslation') {
                     const parts = tomb.id.split('::')
@@ -199,11 +209,26 @@ export const applyMergedPayload = async (mergedPayload, customDb = null) => {
                         const localCt = typeof activeDb.getChapterTranslation === 'function' ? await activeDb.getChapterTranslation(parts[0], parts[1]) : null
                         if (localCt && delTime >= (localCt.updatedAt || 0)) {
                             if (typeof activeDb.deleteChapterTranslation === 'function') await activeDb.deleteChapterTranslation(parts[0], parts[1])
+                        } else if (localCt) {
+                            protectedTypedKeys.add(`chaptertranslation:${tomb.id}`)
                         }
                     }
                 }
             }
         }
+    }
+
+    if (typeof activeDb.applySyncedTombstonesBatch === 'function' && Array.isArray(mergedPayload.deletedRecords) && mergedPayload.deletedRecords.length > 0) {
+        const survivingTypedKeys = new Set(protectedTypedKeys)
+        for (const b of mergedPayload.booksMeta || []) if (b?.id) survivingTypedKeys.add(`book:${b.id}`)
+        for (const h of mergedPayload.highlights || []) if (h?.id) survivingTypedKeys.add(`highlight:${h.id}`)
+        for (const bm of mergedPayload.bookmarks || []) if (bm?.id) survivingTypedKeys.add(`bookmark:${bm.id}`)
+        for (const cl of mergedPayload.customLists || []) if (cl?.id) survivingTypedKeys.add(`customlist:${cl.id}`)
+        for (const d of mergedPayload.pdfDrawings || []) if (d?.id) survivingTypedKeys.add(`pdfdrawing:${d.id}`)
+        for (const ct of mergedPayload.chapterTranslations || []) if (ct?.id) survivingTypedKeys.add(`chaptertranslation:${ct.id}`)
+        for (const p of mergedPayload.portals || []) if (p?.id) survivingTypedKeys.add(`portal:${p.id}`)
+        for (const rs of mergedPayload.readingSessions || []) if (rs?.id) survivingTypedKeys.add(`readingsession:${rs.id}`)
+        await activeDb.applySyncedTombstonesBatch(mergedPayload.deletedRecords, { survivingTypedKeys })
     }
 
     // B. Apply custom lists
@@ -242,6 +267,9 @@ export const applyMergedPayload = async (mergedPayload, customDb = null) => {
             if (!meta || !meta.id) continue
             // Re-check tombstones with fresh DB query to avoid race with concurrent local delete
             const tombstone = allDeleted.find(t => {
+                if (!t) return false
+                const tType = normSyncTombType(t.type || t.recordType)
+                if (tType && tType !== 'book' && tType !== 'books') return false
                 if (t.id === meta.id) return true
                 if (contentIdentityRelation(t, meta) === 'same') return true
                 if (!t.documentHash && !meta.documentHash && meta.stableKey && t.stableKey === meta.stableKey) {
@@ -638,7 +666,11 @@ export const applyMergedPayload = async (mergedPayload, customDb = null) => {
                 continue
             }
             const incomingTime = p.updatedAt || p.createdAt || 0
-            const localTomb = allDeleted.find(t => t && t.id === p.id)
+            const localTomb = allDeleted.find(t => {
+                if (!t || t.id !== p.id) return false
+                const tType = normSyncTombType(t.type || t.recordType)
+                return !tType || tType === 'portal' || tType === 'portals'
+            })
             if (localTomb && (localTomb.deletedAt || 0) >= incomingTime) continue
             const existing = localPortalMap.get(p.id)
             if (existing && (existing.updatedAt || existing.createdAt || 0) > incomingTime) continue

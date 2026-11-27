@@ -3041,6 +3041,7 @@ export const EN = {
     'annotations.syncSidecarBtn': 'Sync Sidecar MD',
     'annotations.syncSidecarTitle': 'Incrementally write highlights to local Markdown sidecar file without overwriting your notes',
     'annotations.embeddedPdfHeading': 'Embedded PDF Annotations ({count})',
+    'annotations.embeddedPdfTruncated': 'Document has too many annotations; showing first {limit}',
     'annotations.embeddedPdfImportBtn': 'Import to Notes',
     'annotations.embeddedPdfNoText': '(No annotation text)',
     'annotations.embeddedPdfImportedLabel': 'Page {page} (Embedded PDF)',

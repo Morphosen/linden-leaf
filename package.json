@@ -25,6 +25,7 @@
     "test:prebeta": "node scripts/test-prebeta-hardening.mjs",
     "test:regression": "node scripts/test-regression-suite.mjs",
     "test:audit": "node --test scripts/test-audit-hardening.mjs",
+    "test:phase0": "node --test scripts/test-phase0-hardening.mjs",
     "verify": "node scripts/run-verify.mjs"
   },
   "devDependencies": {

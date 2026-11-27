@@ -234,9 +234,10 @@ pub async fn dialog_pick_sidecar_folder(
         .map_err(|e| format!("Dialog task failed: {}", e))?;
 
         if let Some(ref p) = folder {
-            crate::commands::fs::register_authorized_write_dir(p);
+            let persisted = crate::commands::fs::save_authorized_sidecar_dir(p)?;
+            return Ok(Some(persisted));
         }
-        Ok(folder.map(|p| p.to_string_lossy().to_string()))
+        Ok(None)
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {

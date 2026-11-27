@@ -17,6 +17,8 @@ static AUTHORIZED_WRITE_DIRS: std::sync::OnceLock<std::sync::Mutex<std::collecti
     std::sync::OnceLock::new();
 static AUTHORIZED_SYNC_DIR: std::sync::OnceLock<std::sync::Mutex<Option<PathBuf>>> =
     std::sync::OnceLock::new();
+static AUTHORIZED_SIDECAR_DIR: std::sync::OnceLock<std::sync::Mutex<Option<PathBuf>>> =
+    std::sync::OnceLock::new();
 static AUTHORIZED_SAVE_PATHS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<Vec<String>>>> =
     std::sync::OnceLock::new();
 static CACHED_APP_CONFIG_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
@@ -94,6 +96,62 @@ pub fn set_authorized_sync_dir(dir: Option<&Path>) {
     let next = dir.map(normalize_for_auth);
     let slot = AUTHORIZED_SYNC_DIR.get_or_init(|| std::sync::Mutex::new(None));
     *slot.lock().unwrap_or_else(|e| e.into_inner()) = next;
+}
+
+fn validate_non_root_dir(dir: &Path) -> Result<PathBuf, String> {
+    check_leaf_not_symlink(dir)?;
+    let canon = std::fs::canonicalize(dir)
+        .map_err(|e| format!("SIDECAR_DIR_INVALID: Cannot resolve folder '{}': {e}", dir.display()))?;
+    if !canon.is_dir() {
+        return Err(format!("SIDECAR_DIR_INVALID: Not a directory: {}", dir.display()));
+    }
+    let key = normalized_path_key(&canon);
+    if key.len() <= 2 && canon.parent().is_none() {
+        return Err("SIDECAR_DIR_DENIED: Filesystem root cannot be used directly as a sidecar directory".into());
+    }
+    Ok(canon)
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+struct SidecarConfig {
+    sidecar_dir: Option<String>,
+}
+
+fn sidecar_config_path() -> PathBuf {
+    resolve_app_data_dir().join("sidecar-config.json")
+}
+
+pub fn set_authorized_sidecar_dir(dir: Option<&Path>) {
+    let next = dir.map(normalize_for_auth);
+    let slot = AUTHORIZED_SIDECAR_DIR.get_or_init(|| std::sync::Mutex::new(None));
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = next;
+}
+
+pub fn save_authorized_sidecar_dir(dir: &Path) -> Result<String, String> {
+    let canon = validate_non_root_dir(dir)?;
+    let display_path = canon.to_string_lossy().into_owned();
+    let cfg_path = sidecar_config_path();
+    if let Some(parent) = cfg_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let json = serde_json::to_string_pretty(&SidecarConfig {
+        sidecar_dir: Some(display_path.clone()),
+    })
+    .map_err(|e| format!("SIDECAR_CONFIG_ERROR: Failed serializing sidecar config: {e}"))?;
+    std::fs::write(&cfg_path, json.as_bytes())
+        .map_err(|e| format!("SIDECAR_CONFIG_ERROR: Failed writing sidecar config: {e}"))?;
+    set_authorized_sidecar_dir(Some(&canon));
+    Ok(display_path)
+}
+
+pub fn init_authorized_sidecar_dir() -> Option<String> {
+    let raw = std::fs::read_to_string(sidecar_config_path()).ok()?;
+    let cfg = serde_json::from_str::<SidecarConfig>(&raw).ok()?;
+    let saved = cfg.sidecar_dir.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+    let canon = validate_non_root_dir(Path::new(saved)).ok()?;
+    set_authorized_sidecar_dir(Some(&canon));
+    Some(canon.to_string_lossy().into_owned())
 }
 
 pub fn is_authorized_write_dir(dir: &Path) -> bool {
@@ -215,6 +273,11 @@ fn authorized_root_dirs() -> Vec<PathBuf> {
     if let Some(slot) = AUTHORIZED_SYNC_DIR.get() {
         if let Some(sync_dir) = slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             roots.push(sync_dir.clone());
+        }
+    }
+    if let Some(slot) = AUTHORIZED_SIDECAR_DIR.get() {
+        if let Some(sidecar_dir) = slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            roots.push(sidecar_dir.clone());
         }
     }
     if let Some(set) = AUTHORIZED_WRITE_DIRS.get() {
@@ -344,7 +407,8 @@ pub async fn fs_read_buffer(
 #[tauri::command]
 pub async fn fs_stage_epub_snapshot(app: tauri::AppHandle, file_path: String) -> Result<Option<String>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let path = Path::new(&file_path);
+        let abs_path = validate_safe_path_syntax(&file_path)?;
+        let path = abs_path.as_path();
         if !path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("epub")) {
             return Err("EPUB staging requires an EPUB file".into());
         }
@@ -446,20 +510,19 @@ pub async fn fs_write_file(file_path: String, content: String) -> Result<(), Str
 }
 
 #[tauri::command]
-pub async fn fs_register_sidecar_dir(dir_path: String) -> Result<String, String> {
-    let abs = validate_safe_path_syntax(&dir_path)?;
-    check_leaf_not_symlink(&abs)?;
-    let canon = std::fs::canonicalize(&abs)
-        .map_err(|e| format!("SIDECAR_DIR_INVALID: Cannot resolve folder '{}': {e}", dir_path))?;
-    if !canon.is_dir() {
-        return Err(format!("SIDECAR_DIR_INVALID: Not a directory: {}", dir_path));
+pub fn fs_get_sidecar_dir() -> Option<String> {
+    init_authorized_sidecar_dir()
+}
+
+#[tauri::command]
+pub fn fs_clear_sidecar_dir() -> Result<(), String> {
+    set_authorized_sidecar_dir(None);
+    let cfg_path = sidecar_config_path();
+    if cfg_path.exists() {
+        std::fs::remove_file(&cfg_path)
+            .map_err(|e| format!("SIDECAR_CONFIG_ERROR: Failed removing sidecar config: {e}"))?;
     }
-    let key = normalized_path_key(&canon);
-    if key.len() <= 2 && canon.parent().is_none() {
-        return Err("SIDECAR_DIR_DENIED: Filesystem root cannot be used directly as a sidecar directory".into());
-    }
-    register_authorized_write_dir(&canon);
-    Ok(canon.to_string_lossy().into_owned())
+    Ok(())
 }
 
 #[tauri::command]
@@ -1023,5 +1086,56 @@ mod tests {
         assert!(ident.mtime_ms > 0);
         assert!(ident.file_id.is_some());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_validate_non_root_dir_and_sidecar_authorization() {
+        #[cfg(target_os = "windows")]
+        {
+            assert!(validate_non_root_dir(Path::new(r"C:\")).is_err());
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            assert!(validate_non_root_dir(Path::new("/")).is_err());
+        }
+
+        let base = std::env::temp_dir().join(format!("linden_sidecar_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let canon = validate_non_root_dir(&base).expect("non-root temp directory should validate");
+        set_authorized_sidecar_dir(Some(&canon));
+
+        let md_path = base.join("BookNotes.md");
+        assert!(
+            authorize_write_path(md_path.to_str().unwrap(), ALLOWED_TEXT_WRITE_EXTENSIONS).is_ok(),
+            "markdown write under authorized sidecar dir should succeed"
+        );
+        assert!(
+            authorize_write_path(
+                base.join("payload.exe").to_str().unwrap(),
+                ALLOWED_TEXT_WRITE_EXTENSIONS
+            )
+            .is_err(),
+            "executable extension under sidecar dir must still be rejected"
+        );
+
+        set_authorized_sidecar_dir(None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_validate_safe_path_syntax_rejects_traversal_and_device_paths() {
+        assert!(validate_safe_path_syntax("").is_err());
+        assert!(validate_safe_path_syntax("../secret.epub").is_err());
+        assert!(validate_safe_path_syntax("/tmp/../etc/passwd").is_err());
+        assert!(validate_safe_path_syntax("/tmp/bad\0book.epub").is_err());
+        assert!(validate_safe_path_syntax(r"\\.\PhysicalDrive0").is_err());
+        assert!(validate_safe_path_syntax(r"\??\C:\Windows\System32\cmd.exe").is_err());
+        assert!(validate_safe_path_syntax(r"\\?\GLOBALROOT\Device\HarddiskVolume1\x.pdf").is_err());
+
+        let base = std::env::temp_dir().join(format!("linden_syntax_test_{}", std::process::id()));
+        let sample = base.join("nested").join("book.epub");
+        assert!(validate_safe_path_syntax(sample.to_str().unwrap()).is_ok());
     }
 }

@@ -1587,6 +1587,12 @@ export const saveHighlightsBatch = async (highlights = []) => {
     })
 }
 
+const normalizeSyncTombstoneType = type => String(type || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '')
+const isMatchingTombstoneType = (tombType, expectedNormType) => {
+    if (!tombType) return true
+    return normalizeSyncTombstoneType(tombType) === expectedNormType
+}
+
 export const applySyncedHighlight = async highlight => {
     if (!highlight || !highlight.id) return null
     const db = await openDB()
@@ -1598,6 +1604,8 @@ export const applySyncedHighlight = async highlight => {
         const delStore = hasDeleted ? tx.objectStore('deleted_records') : null
 
         const incomingTime = highlight.updatedAt || highlight.createdAt || 0
+        let outcome = null
+        let didMutate = false
 
         const checkExistingAndPut = () => {
             const exReq = store.get(highlight.id)
@@ -1605,11 +1613,12 @@ export const applySyncedHighlight = async highlight => {
                 const ex = exReq.result
                 const exTime = ex ? (ex.updatedAt || ex.createdAt || 0) : 0
                 if (ex && exTime > incomingTime) {
-                    return resolve(false)
+                    outcome = false
+                    return
                 }
                 store.put(highlight)
-                invalidateReadingStatsCache()
-                resolve(true)
+                outcome = true
+                didMutate = true
             }
             exReq.onerror = () => reject(exReq.error || new Error('Failed to get highlight'))
         }
@@ -1618,8 +1627,9 @@ export const applySyncedHighlight = async highlight => {
             const tombReq = delStore.get(highlight.id)
             tombReq.onsuccess = () => {
                 const tomb = tombReq.result
-                if (tomb && (tomb.deletedAt || 0) >= incomingTime) {
-                    return resolve(false)
+                if (tomb && isMatchingTombstoneType(tomb.type, 'highlight') && (tomb.deletedAt || 0) >= incomingTime) {
+                    outcome = false
+                    return
                 }
                 checkExistingAndPut()
             }
@@ -1628,7 +1638,10 @@ export const applySyncedHighlight = async highlight => {
             checkExistingAndPut()
         }
 
-        tx.oncomplete = () => {}
+        tx.oncomplete = () => {
+            if (didMutate) invalidateReadingStatsCache()
+            resolve(outcome)
+        }
         tx.onerror = () => reject(tx.error || new Error('Transaction error saving synced highlight'))
         tx.onabort = () => reject(tx.error || new Error('Transaction aborted saving synced highlight'))
     })
@@ -1717,6 +1730,8 @@ export const deleteHighlight = async (id, recordTombstone = true, tombstoneTime 
         const storeNames = db.objectStoreNames.contains('deleted_records') ? ['highlights', 'deleted_records'] : ['highlights']
         const tx = db.transaction(storeNames, 'readwrite')
         const store = tx.objectStore('highlights')
+        let outcome = false
+        let didMutate = false
         const getReq = store.get(id)
         getReq.onsuccess = () => {
             const existing = getReq.result
@@ -1724,18 +1739,22 @@ export const deleteHighlight = async (id, recordTombstone = true, tombstoneTime 
                 const exTime = existing.updatedAt || existing.createdAt || 0
                 if (tombstoneTime && exTime > tombstoneTime) {
                     // Local highlight has been updated after the deletion tombstone. Protect it!
-                    return resolve(false)
+                    outcome = false
+                    return
                 }
             }
             store.delete(id)
             if (recordTombstone && storeNames.includes('deleted_records')) {
                 tx.objectStore('deleted_records').put({ id, type: 'highlight', deletedAt: tombstoneTime })
             }
-            invalidateReadingStatsCache()
-            resolve(true)
+            outcome = true
+            didMutate = true
         }
         getReq.onerror = () => reject(getReq.error || new Error('Failed to get highlight before deleting'))
-        tx.oncomplete = () => {}
+        tx.oncomplete = () => {
+            if (didMutate) invalidateReadingStatsCache()
+            resolve(outcome)
+        }
         tx.onerror = () => reject(tx.error || new Error('Failed to delete highlight'))
         tx.onabort = () => reject(tx.error || new Error('Transaction aborted deleting highlight'))
     })
@@ -1773,6 +1792,8 @@ export const applySyncedBookmark = async bookmark => {
         const delStore = hasDeleted ? tx.objectStore('deleted_records') : null
 
         const incomingTime = bookmark.updatedAt || bookmark.createdAt || 0
+        let outcome = null
+        let didMutate = false
 
         const checkExistingAndPut = () => {
             const exReq = store.get(bookmark.id)
@@ -1780,11 +1801,12 @@ export const applySyncedBookmark = async bookmark => {
                 const ex = exReq.result
                 const exTime = ex ? (ex.updatedAt || ex.createdAt || 0) : 0
                 if (ex && exTime > incomingTime) {
-                    return resolve(false)
+                    outcome = false
+                    return
                 }
                 store.put(bookmark)
-                invalidateReadingStatsCache()
-                resolve(true)
+                outcome = true
+                didMutate = true
             }
             exReq.onerror = () => reject(exReq.error || new Error('Failed to get bookmark'))
         }
@@ -1793,8 +1815,9 @@ export const applySyncedBookmark = async bookmark => {
             const tombReq = delStore.get(bookmark.id)
             tombReq.onsuccess = () => {
                 const tomb = tombReq.result
-                if (tomb && (tomb.deletedAt || 0) >= incomingTime) {
-                    return resolve(false)
+                if (tomb && isMatchingTombstoneType(tomb.type, 'bookmark') && (tomb.deletedAt || 0) >= incomingTime) {
+                    outcome = false
+                    return
                 }
                 checkExistingAndPut()
             }
@@ -1803,7 +1826,10 @@ export const applySyncedBookmark = async bookmark => {
             checkExistingAndPut()
         }
 
-        tx.oncomplete = () => {}
+        tx.oncomplete = () => {
+            if (didMutate) invalidateReadingStatsCache()
+            resolve(outcome)
+        }
         tx.onerror = () => reject(tx.error || new Error('Transaction error saving synced bookmark'))
         tx.onabort = () => reject(tx.error || new Error('Transaction aborted saving synced bookmark'))
     })
@@ -1869,6 +1895,8 @@ export const deleteBookmark = async (id, recordTombstone = true, tombstoneTime =
         const storeNames = db.objectStoreNames.contains('deleted_records') ? ['bookmarks', 'deleted_records'] : ['bookmarks']
         const tx = db.transaction(storeNames, 'readwrite')
         const store = tx.objectStore('bookmarks')
+        let outcome = false
+        let didMutate = false
         const getReq = store.get(id)
         getReq.onsuccess = () => {
             const existing = getReq.result
@@ -1876,18 +1904,22 @@ export const deleteBookmark = async (id, recordTombstone = true, tombstoneTime =
                 const exTime = existing.updatedAt || existing.createdAt || 0
                 if (tombstoneTime && exTime > tombstoneTime) {
                     // Local bookmark has been updated after the deletion tombstone. Protect it!
-                    return resolve(false)
+                    outcome = false
+                    return
                 }
             }
             store.delete(id)
             if (recordTombstone && storeNames.includes('deleted_records')) {
                 tx.objectStore('deleted_records').put({ id, type: 'bookmark', deletedAt: tombstoneTime })
             }
-            invalidateReadingStatsCache()
-            resolve(true)
+            outcome = true
+            didMutate = true
         }
         getReq.onerror = () => reject(getReq.error || new Error('Failed to get bookmark before deleting'))
-        tx.oncomplete = () => {}
+        tx.oncomplete = () => {
+            if (didMutate) invalidateReadingStatsCache()
+            resolve(outcome)
+        }
         tx.onerror = () => reject(tx.error || new Error('Failed to delete bookmark'))
         tx.onabort = () => reject(tx.error || new Error('Transaction aborted deleting bookmark'))
     })
@@ -2678,6 +2710,7 @@ export const applySyncedCustomList = async listData => {
         const delStore = hasDeleted ? tx.objectStore('deleted_records') : null
 
         const incomingTime = listData.updatedAt || listData.createdAt || 0
+        let outcome = null
 
         const checkExistingAndPut = () => {
             const exReq = store.get(listData.id)
@@ -2685,10 +2718,11 @@ export const applySyncedCustomList = async listData => {
                 const ex = exReq.result
                 const exTime = ex ? (ex.updatedAt || ex.createdAt || 0) : 0
                 if (ex && exTime > incomingTime) {
-                    return resolve(false)
+                    outcome = false
+                    return
                 }
                 store.put(listData)
-                resolve(true)
+                outcome = true
             }
             exReq.onerror = () => reject(exReq.error || new Error('Failed to get custom list'))
         }
@@ -2697,8 +2731,9 @@ export const applySyncedCustomList = async listData => {
             const tombReq = delStore.get(listData.id)
             tombReq.onsuccess = () => {
                 const tomb = tombReq.result
-                if (tomb && (tomb.deletedAt || 0) >= incomingTime) {
-                    return resolve(false)
+                if (tomb && isMatchingTombstoneType(tomb.type, 'customlist') && (tomb.deletedAt || 0) >= incomingTime) {
+                    outcome = false
+                    return
                 }
                 checkExistingAndPut()
             }
@@ -2707,7 +2742,7 @@ export const applySyncedCustomList = async listData => {
             checkExistingAndPut()
         }
 
-        tx.oncomplete = () => {}
+        tx.oncomplete = () => resolve(outcome)
         tx.onerror = () => reject(tx.error || new Error('Transaction error saving synced custom list'))
         tx.onabort = () => reject(tx.error || new Error('Transaction aborted saving synced custom list'))
     })
@@ -2766,16 +2801,60 @@ export const deleteCustomList = async (id, recordTombstone = true, tombstoneTime
 
 export const getAllDeletedRecords = async () => {
     const db = await openDB()
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
         try {
             if (!db.objectStoreNames.contains('deleted_records')) return resolve([])
             const tx = db.transaction('deleted_records', 'readonly')
             const req = tx.objectStore('deleted_records').getAll()
             req.onsuccess = () => resolve(req.result || [])
-            req.onerror = () => resolve([])
+            req.onerror = () => reject(req.error || new Error('Failed to read deleted_records'))
+            tx.onerror = () => reject(tx.error || new Error('Transaction error reading deleted_records'))
+            tx.onabort = () => reject(tx.error || new Error('Transaction aborted reading deleted_records'))
         } catch (e) {
-            resolve([])
+            reject(e)
         }
+    })
+}
+
+export const applySyncedTombstonesBatch = async (tombstones = [], options = {}) => {
+    const list = Array.isArray(tombstones) ? tombstones : []
+    if (list.length === 0) return 0
+    const survivingTypedKeys = options?.survivingTypedKeys instanceof Set ? options.survivingTypedKeys : null
+    const db = await openDB()
+    if (!db.objectStoreNames.contains('deleted_records')) return 0
+
+    const deduped = new Map()
+    for (const raw of list) {
+        const id = String(raw?.id || raw?.recordId || '').trim()
+        const type = String(raw?.type || raw?.recordType || '').trim()
+        const deletedAt = Number(raw?.deletedAt) || 0
+        if (!id || !type || deletedAt <= 0) continue
+        if (survivingTypedKeys && survivingTypedKeys.has(`${normalizeSyncTombstoneType(type)}:${id}`)) continue
+        const prev = deduped.get(id)
+        if (!prev || deletedAt > prev.deletedAt) {
+            deduped.set(id, { ...raw, id, type, deletedAt })
+        }
+    }
+    if (deduped.size === 0) return 0
+
+    return new Promise((resolve, reject) => {
+        const tx = db.transaction('deleted_records', 'readwrite')
+        const store = tx.objectStore('deleted_records')
+        let written = 0
+        for (const tomb of deduped.values()) {
+            const req = store.get(tomb.id)
+            req.onsuccess = () => {
+                const existing = req.result
+                if (!existing || (Number(existing.deletedAt) || 0) < tomb.deletedAt) {
+                    store.put(tomb)
+                    written += 1
+                }
+            }
+            req.onerror = () => reject(req.error || new Error('Failed to inspect existing tombstone'))
+        }
+        tx.oncomplete = () => resolve(written)
+        tx.onerror = () => reject(tx.error || new Error('Transaction error persisting synced tombstones'))
+        tx.onabort = () => reject(tx.error || new Error('Transaction aborted persisting synced tombstones'))
     })
 }
 

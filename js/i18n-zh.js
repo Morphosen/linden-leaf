@@ -3041,6 +3041,7 @@ export const ZH_CN = {
     'annotations.syncSidecarBtn': '同步伴随 MD',
     'annotations.syncSidecarTitle': '将本书划线无损增量写入本地 Markdown 伴随文件',
     'annotations.embeddedPdfHeading': 'PDF 内嵌原批注 ({count})',
+    'annotations.embeddedPdfTruncated': '文档内嵌批注过多，仅提取前 {limit} 条',
     'annotations.embeddedPdfImportBtn': '导入到笔记列表',
     'annotations.embeddedPdfNoText': '（无批注文本内容）',
     'annotations.embeddedPdfImportedLabel': '第 {page} 页（PDF 内嵌）',

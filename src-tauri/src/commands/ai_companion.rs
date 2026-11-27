@@ -638,7 +638,10 @@ mod win32 {
                 return res;
             }
         }
-        opts.create(pipe_name)
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Failed to build user-scoped security descriptor for AI companion named pipe",
+        ))
     }
 
     #[derive(Clone)]

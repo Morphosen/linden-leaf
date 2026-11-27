@@ -104,7 +104,7 @@ export function mergeMarkdownSidecar(existingMd = '', book = {}, highlights = []
 
     const metaRe = new RegExp(`${escapeRegExp(META_START)}[\\s\\S]*?${escapeRegExp(META_END)}`)
     if (metaRe.test(body)) {
-        body = body.replace(metaRe, metaBlock)
+        body = body.replace(metaRe, () => metaBlock)
     } else if (!body.trim()) {
         body = `${metaBlock}\n`
     } else {
@@ -124,7 +124,7 @@ export function mergeMarkdownSidecar(existingMd = '', book = {}, highlights = []
         if (hlRe.test(body)) {
             const match = body.match(hlRe)?.[0] || ''
             if (match !== block) updated++
-            body = body.replace(hlRe, block)
+            body = body.replace(hlRe, () => block)
         } else {
             added++
             toAppend.push(block)

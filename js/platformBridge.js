@@ -899,8 +899,14 @@ class PlatformBridge {
     async extractPdfAnnotations(docId) {
         if (!this.isTauri || !docId) return [];
         try {
-            const list = await this._invokeTauri('mupdf_extract_annotations', { docId });
-            return Array.isArray(list) ? list : [];
+            const res = await this._invokeTauri('mupdf_extract_annotations', { docId });
+            if (Array.isArray(res)) return res;
+            const items = Array.isArray(res?.items) ? res.items : [];
+            if (res?.truncated) {
+                items.truncated = true;
+                items.limit = Number(res.limit) || 20000;
+            }
+            return items;
         } catch (e) {
             console.warn('[PlatformBridge] mupdf_extract_annotations failed:', e);
             return [];
@@ -937,9 +943,25 @@ class PlatformBridge {
         }
     }
 
-    async registerSidecarDir(dirPath) {
-        if (!this.isTauri || !dirPath) return null;
-        return await this._invokeTauri('fs_register_sidecar_dir', { dirPath });
+    async getSidecarDir() {
+        if (!this.isTauri) return null;
+        try {
+            return (await this._invokeTauri('fs_get_sidecar_dir')) || null;
+        } catch (e) {
+            console.warn('[PlatformBridge] fs_get_sidecar_dir failed:', e);
+            return null;
+        }
+    }
+
+    async clearSidecarDir() {
+        if (!this.isTauri) return false;
+        try {
+            await this._invokeTauri('fs_clear_sidecar_dir');
+            return true;
+        } catch (e) {
+            console.warn('[PlatformBridge] fs_clear_sidecar_dir failed:', e);
+            return false;
+        }
     }
 
     async readTextFile(filePath) {
@@ -2716,6 +2738,34 @@ class PlatformBridge {
         } catch (_) {
             return false;
         }
+    }
+
+    async webdavReadTextFile(config, fileName) {
+        const localizedConfig = withLocale(config);
+        if (this.isTauri) {
+            return await this._invokeTauri('sync_webdav_read_text_file', {
+                config: localizedConfig,
+                fileName,
+                file_name: fileName
+            });
+        }
+        return { error: t('bridge.error.syncUnavailable'), unsupported: true };
+    }
+
+    async webdavWriteTextFile(config, fileName, content, options = {}) {
+        const localizedConfig = withLocale(config);
+        if (this.isTauri) {
+            return await this._invokeTauri('sync_webdav_write_text_file', {
+                config: localizedConfig,
+                fileName,
+                file_name: fileName,
+                content: typeof content === 'string' ? content : String(content ?? ''),
+                contentType: options.contentType || 'text/plain; charset=utf-8',
+                content_type: options.contentType || 'text/plain; charset=utf-8',
+                etag: options.etag || null
+            });
+        }
+        return { success: false, error: t('bridge.error.syncUnavailable'), unsupported: true };
     }
 
     // Legacy compatibility aliases on platformBridge

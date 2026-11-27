@@ -6,6 +6,7 @@ use std::sync::{OnceLock, RwLock};
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tauri::Emitter;
 
 use crate::commands::{is_en_locale, l10n, safe_https_redirect_policy};
@@ -48,6 +49,8 @@ impl OcrModelId {
 struct AssetSpec {
     filename: &'static str,
     min_bytes: u64,
+    expected_bytes: u64,
+    expected_sha256: &'static str,
     primary_urls: &'static [&'static str],
     mirror_urls: &'static [&'static str],
 }
@@ -55,6 +58,8 @@ struct AssetSpec {
 const RUNTIME_ASSETS: &[AssetSpec] = &[AssetSpec {
     filename: RUNTIME_WASM_FILENAME,
     min_bytes: 1024,
+    expected_bytes: 29_520_971,
+    expected_sha256: "5ab8361783822d02a57d1e97cf2514bceb451a628f2b29ae0d7b6e618201ff8f",
     primary_urls: &[
         "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort-wasm-simd-threaded.jsep.wasm",
         "https://unpkg.com/onnxruntime-web@1.31.1/dist/ort-wasm-simd-threaded.jsep.wasm",
@@ -65,35 +70,50 @@ const RUNTIME_ASSETS: &[AssetSpec] = &[AssetSpec {
     ],
 }];
 
+#[allow(dead_code)]
+const PPOCRV6_SMALL_DET_COMMIT: &str = "28fe5895c24fd108c19eb3e8479f4ab385fbfc62";
+#[allow(dead_code)]
+const PPOCRV6_SMALL_REC_COMMIT: &str = "b8f84f0b80c529de40b4fbb3544b84fa7233a513";
+#[allow(dead_code)]
+const PPOCRV6_TINY_DET_COMMIT: &str = "2ba1506c0380b8f0b03dd142459aac66d4421f6c";
+#[allow(dead_code)]
+const PPOCRV6_TINY_REC_COMMIT: &str = "2612ab37152ae0a677521bae4e1e3d4fb4cf7c30";
+
 const PPOCRV6_SMALL_ASSETS: &[AssetSpec] = &[
     AssetSpec {
         filename: "det.onnx",
         min_bytes: 1024,
+        expected_bytes: 9_880_512,
+        expected_sha256: "d73e0058b7a8086bbd57f3d10b8bcd4ff95363f67e06e2762b5e814fe9c9410e",
         primary_urls: &[
-            "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx/resolve/main/inference.onnx",
+            "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx/resolve/28fe5895c24fd108c19eb3e8479f4ab385fbfc62/inference.onnx",
         ],
         mirror_urls: &[
-            "https://hf-mirror.com/PaddlePaddle/PP-OCRv6_small_det_onnx/resolve/main/inference.onnx",
+            "https://hf-mirror.com/PaddlePaddle/PP-OCRv6_small_det_onnx/resolve/28fe5895c24fd108c19eb3e8479f4ab385fbfc62/inference.onnx",
         ],
     },
     AssetSpec {
         filename: "rec.onnx",
         min_bytes: 1024,
+        expected_bytes: 21_159_378,
+        expected_sha256: "5435fd747c9e0efe15a96d0b378d5bd157e9492ed8fd80edf08f30d02fa24634",
         primary_urls: &[
-            "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx/resolve/main/inference.onnx",
+            "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx/resolve/b8f84f0b80c529de40b4fbb3544b84fa7233a513/inference.onnx",
         ],
         mirror_urls: &[
-            "https://hf-mirror.com/PaddlePaddle/PP-OCRv6_small_rec_onnx/resolve/main/inference.onnx",
+            "https://hf-mirror.com/PaddlePaddle/PP-OCRv6_small_rec_onnx/resolve/b8f84f0b80c529de40b4fbb3544b84fa7233a513/inference.onnx",
         ],
     },
     AssetSpec {
         filename: "rec.yml",
         min_bytes: 100,
+        expected_bytes: 150_579,
+        expected_sha256: "ab078671bb49f06228eadccd34f1bb501e157f7a047095ffb943ba81512c77d1",
         primary_urls: &[
-            "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx/resolve/main/inference.yml",
+            "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx/resolve/b8f84f0b80c529de40b4fbb3544b84fa7233a513/inference.yml",
         ],
         mirror_urls: &[
-            "https://hf-mirror.com/PaddlePaddle/PP-OCRv6_small_rec_onnx/resolve/main/inference.yml",
+            "https://hf-mirror.com/PaddlePaddle/PP-OCRv6_small_rec_onnx/resolve/b8f84f0b80c529de40b4fbb3544b84fa7233a513/inference.yml",
         ],
     },
 ];
@@ -102,31 +122,37 @@ const PPOCRV6_TINY_ASSETS: &[AssetSpec] = &[
     AssetSpec {
         filename: "det.onnx",
         min_bytes: 1024,
+        expected_bytes: 1_780_590,
+        expected_sha256: "193bab7a04fca699a6c82e6abb5b81bdb28177f0abd4062552b04908dafb19f8",
         primary_urls: &[
-            "https://huggingface.co/PaddlePaddle/PP-OCRv6_tiny_det_onnx/resolve/main/inference.onnx",
+            "https://huggingface.co/PaddlePaddle/PP-OCRv6_tiny_det_onnx/resolve/2ba1506c0380b8f0b03dd142459aac66d4421f6c/inference.onnx",
         ],
         mirror_urls: &[
-            "https://hf-mirror.com/PaddlePaddle/PP-OCRv6_tiny_det_onnx/resolve/main/inference.onnx",
+            "https://hf-mirror.com/PaddlePaddle/PP-OCRv6_tiny_det_onnx/resolve/2ba1506c0380b8f0b03dd142459aac66d4421f6c/inference.onnx",
         ],
     },
     AssetSpec {
         filename: "rec.onnx",
         min_bytes: 1024,
+        expected_bytes: 4_462_639,
+        expected_sha256: "9ef676d6ed3c88256a2d92c640c44f25b0c40947e111b14b8be8f594091563e6",
         primary_urls: &[
-            "https://huggingface.co/PaddlePaddle/PP-OCRv6_tiny_rec_onnx/resolve/main/inference.onnx",
+            "https://huggingface.co/PaddlePaddle/PP-OCRv6_tiny_rec_onnx/resolve/2612ab37152ae0a677521bae4e1e3d4fb4cf7c30/inference.onnx",
         ],
         mirror_urls: &[
-            "https://hf-mirror.com/PaddlePaddle/PP-OCRv6_tiny_rec_onnx/resolve/main/inference.onnx",
+            "https://hf-mirror.com/PaddlePaddle/PP-OCRv6_tiny_rec_onnx/resolve/2612ab37152ae0a677521bae4e1e3d4fb4cf7c30/inference.onnx",
         ],
     },
     AssetSpec {
         filename: "rec.yml",
         min_bytes: 100,
+        expected_bytes: 55_571,
+        expected_sha256: "66170210bad538e83fff3c4a3867e547d6bf20b50d64b20347c4b913f3034ea1",
         primary_urls: &[
-            "https://huggingface.co/PaddlePaddle/PP-OCRv6_tiny_rec_onnx/resolve/main/inference.yml",
+            "https://huggingface.co/PaddlePaddle/PP-OCRv6_tiny_rec_onnx/resolve/2612ab37152ae0a677521bae4e1e3d4fb4cf7c30/inference.yml",
         ],
         mirror_urls: &[
-            "https://hf-mirror.com/PaddlePaddle/PP-OCRv6_tiny_rec_onnx/resolve/main/inference.yml",
+            "https://hf-mirror.com/PaddlePaddle/PP-OCRv6_tiny_rec_onnx/resolve/2612ab37152ae0a677521bae4e1e3d4fb4cf7c30/inference.yml",
         ],
     },
 ];
@@ -248,20 +274,66 @@ impl Drop for OcrDownloadGuard {
     }
 }
 
-fn is_valid_installed_file(path: &Path, min_bytes: u64) -> Option<u64> {
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    format!("{:x}", digest)
+}
+
+fn verify_asset_bytes(spec: &AssetSpec, bytes: &[u8]) -> Result<(), String> {
+    if (bytes.len() as u64) > MAX_OCR_ASSET_BYTES {
+        return Err(format!(
+            "OCR asset payload exceeds {} byte limit",
+            MAX_OCR_ASSET_BYTES
+        ));
+    }
+    if (bytes.len() as u64) < spec.min_bytes {
+        return Err(format!(
+            "OCR asset '{}' is too small ({} bytes < minimum {} bytes)",
+            spec.filename,
+            bytes.len(),
+            spec.min_bytes
+        ));
+    }
+    if spec.expected_bytes > 0 && (bytes.len() as u64) != spec.expected_bytes {
+        return Err(format!(
+            "OCR asset '{}' size mismatch: expected {} bytes, got {} bytes",
+            spec.filename,
+            spec.expected_bytes,
+            bytes.len()
+        ));
+    }
+    let actual_sha = sha256_hex(bytes);
+    if !actual_sha.eq_ignore_ascii_case(spec.expected_sha256) {
+        return Err(format!(
+            "OCR asset '{}' SHA-256 verification failed: expected {}, got {}",
+            spec.filename,
+            spec.expected_sha256,
+            actual_sha
+        ));
+    }
+    Ok(())
+}
+
+fn is_valid_installed_file(path: &Path, spec: &AssetSpec) -> Option<u64> {
     let meta = fs::metadata(path).ok()?;
     if !meta.is_file() {
         return None;
     }
     let len = meta.len();
-    if len >= min_bytes { Some(len) } else { None }
+    if len < spec.min_bytes {
+        return None;
+    }
+    if spec.expected_bytes > 0 && len != spec.expected_bytes {
+        return None;
+    }
+    Some(len)
 }
 
 pub(crate) fn status_from_root(root: &Path) -> OcrModelsStatusResponse {
     let (runtime_path, runtime_spec) =
         resolve_asset_path_in_root(root, OcrModelId::Runtime, RUNTIME_WASM_FILENAME)
             .expect("static runtime asset must exist in allowlist");
-    let runtime_size_bytes = is_valid_installed_file(&runtime_path, runtime_spec.min_bytes).unwrap_or(0);
+    let runtime_size_bytes = is_valid_installed_file(&runtime_path, runtime_spec).unwrap_or(0);
     let runtime_installed = runtime_size_bytes > 0;
 
     let mut models = Vec::with_capacity(2);
@@ -270,7 +342,7 @@ pub(crate) fn status_from_root(root: &Path) -> OcrModelsStatusResponse {
         let mut missing = Vec::new();
         for spec in assets_for_model(model_id) {
             let p = root.join(model_id.as_str()).join(spec.filename);
-            if let Some(sz) = is_valid_installed_file(&p, spec.min_bytes) {
+            if let Some(sz) = is_valid_installed_file(&p, spec) {
                 total_size += sz;
             } else {
                 missing.push(spec.filename.to_string());
@@ -294,28 +366,12 @@ pub(crate) fn status_from_root(root: &Path) -> OcrModelsStatusResponse {
     }
 }
 
-fn write_asset_atomic_in_root(
-    root: &Path,
-    model_id: &str,
-    asset_name: &str,
+fn write_asset_atomic_with_spec(
+    dest_path: &Path,
+    spec: &AssetSpec,
     bytes: &[u8],
 ) -> Result<(), String> {
-    if (bytes.len() as u64) > MAX_OCR_ASSET_BYTES {
-        return Err(format!(
-            "OCR asset payload exceeds {} byte limit",
-            MAX_OCR_ASSET_BYTES
-        ));
-    }
-    let model = OcrModelId::from_str(model_id)?;
-    let (dest_path, spec) = resolve_asset_path_in_root(root, model, asset_name)?;
-    if (bytes.len() as u64) < spec.min_bytes {
-        return Err(format!(
-            "OCR asset '{}' is too small ({} bytes < minimum {} bytes)",
-            spec.filename,
-            bytes.len(),
-            spec.min_bytes
-        ));
-    }
+    verify_asset_bytes(spec, bytes)?;
     if let Some(parent) = dest_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Failed to prepare OCR model dir: {e}"))?;
     }
@@ -330,17 +386,31 @@ fn write_asset_atomic_in_root(
                 format!("Failed to write OCR asset: {e}")
             })?;
     }
-    fs::rename(&tmp_path, &dest_path).map_err(|e| {
+    fs::rename(&tmp_path, dest_path).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
         format!("Failed to activate OCR asset '{}': {e}", spec.filename)
     })?;
     Ok(())
 }
 
+fn write_asset_atomic_in_root(
+    root: &Path,
+    model_id: &str,
+    asset_name: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let model = OcrModelId::from_str(model_id)?;
+    let (dest_path, spec) = resolve_asset_path_in_root(root, model, asset_name)?;
+    write_asset_atomic_with_spec(&dest_path, spec, bytes)
+}
+
 fn read_asset_in_root(root: &Path, model_id: &str, asset_name: &str) -> Result<Vec<u8>, String> {
     let model = OcrModelId::from_str(model_id)?;
-    let (path, _spec) = resolve_asset_path_in_root(root, model, asset_name)?;
-    fs::read(&path).map_err(|e| format!("Failed to read OCR asset '{}/{}': {e}", model.as_str(), asset_name, ))
+    let (path, spec) = resolve_asset_path_in_root(root, model, asset_name)?;
+    let bytes = fs::read(&path)
+        .map_err(|e| format!("Failed to read OCR asset '{}/{}': {e}", model.as_str(), asset_name))?;
+    verify_asset_bytes(spec, &bytes)?;
+    Ok(bytes)
 }
 
 fn delete_model_in_root(root: &Path, model_id: &str) -> Result<(), String> {
@@ -460,12 +530,12 @@ pub async fn ocr_model_download(
 
     let mut queue: Vec<(OcrModelId, &'static AssetSpec)> = Vec::new();
     let (rt_path, rt_spec) = resolve_asset_path_in_root(&root, OcrModelId::Runtime, RUNTIME_WASM_FILENAME)?;
-    if is_valid_installed_file(&rt_path, rt_spec.min_bytes).is_none() {
+    if is_valid_installed_file(&rt_path, rt_spec).is_none() {
         queue.push((OcrModelId::Runtime, rt_spec));
     }
     for spec in assets_for_model(target) {
         let (p, _) = resolve_asset_path_in_root(&root, target, spec.filename)?;
-        if is_valid_installed_file(&p, spec.min_bytes).is_none() {
+        if is_valid_installed_file(&p, spec).is_none() {
             queue.push((target, spec));
         }
     }
@@ -563,6 +633,7 @@ pub async fn ocr_model_download(
 
             let mut out_file = fs::File::create(&tmp_path)
                 .map_err(|e| format!("Failed to create temp file for {}: {e}", spec.filename))?;
+            let mut hasher = Sha256::new();
             let mut downloaded: u64 = 0;
             let mut stream_err: Option<String> = None;
 
@@ -593,6 +664,7 @@ pub async fn ocr_model_download(
                             stream_err = Some(format!("Disk write error: {e}"));
                             break;
                         }
+                        hasher.update(&chunk);
                         downloaded += chunk.len() as u64;
                         let file_frac = if total_size > 0 {
                             (downloaded as f64 / total_size as f64).min(1.0)
@@ -638,14 +710,25 @@ pub async fn ocr_model_download(
             }
 
             if stream_err.is_none() {
+                let actual_sha = format!("{:x}", hasher.finalize());
                 if let Err(e) = out_file.sync_all() {
                     stream_err = Some(format!("Disk flush error: {e}"));
                 } else if downloaded < spec.min_bytes {
                     stream_err = Some(format!("Downloaded {} is too small ({} bytes)", spec.filename, downloaded));
+                } else if spec.expected_bytes > 0 && downloaded != spec.expected_bytes {
+                    stream_err = Some(format!(
+                        "Unexpected {} byte size: expected {} bytes, got {} bytes",
+                        spec.filename, spec.expected_bytes, downloaded
+                    ));
                 } else if total_size > 0 && downloaded != total_size {
                     stream_err = Some(format!(
                         "Incomplete {}: expected {} bytes, got {} bytes",
                         spec.filename, total_size, downloaded
+                    ));
+                } else if !actual_sha.eq_ignore_ascii_case(spec.expected_sha256) {
+                    stream_err = Some(format!(
+                        "SHA-256 checksum mismatch for {} (expected {}, got {})",
+                        spec.filename, spec.expected_sha256, actual_sha
                     ));
                 }
             }
@@ -732,25 +815,35 @@ mod tests {
     }
 
     #[test]
-    fn manifest_urls_are_public_https_and_mirror_order_honored() {
+    fn manifest_urls_are_public_https_pinned_with_sha256_and_mirror_order_honored() {
         for model in [OcrModelId::Runtime, OcrModelId::PpOcrV6Small, OcrModelId::PpOcrV6Tiny] {
             for spec in assets_for_model(model) {
                 assert!(!spec.primary_urls.is_empty());
                 assert!(!spec.mirror_urls.is_empty());
+                assert!(spec.expected_bytes >= spec.min_bytes);
+                assert_eq!(spec.expected_sha256.len(), 64);
+                assert!(spec.expected_sha256.chars().all(|c| c.is_ascii_hexdigit()));
                 let prim = ordered_urls(spec, false);
                 let mirr = ordered_urls(spec, true);
                 assert_eq!(prim[0], spec.primary_urls[0]);
                 assert_eq!(mirr[0], spec.mirror_urls[0]);
-                for u in prim {
+                for u in prim.iter().chain(mirr.iter()) {
                     let parsed = reqwest::Url::parse(u).expect("valid URL");
                     assert_eq!(parsed.scheme(), "https");
+                    if parsed.host_str().is_some_and(|h| h.contains("huggingface.co") || h.contains("hf-mirror.com")) {
+                        assert!(!u.contains("/resolve/main/"), "HF URL must pin immutable commit SHA: {u}");
+                    }
                 }
             }
         }
+        assert_eq!(PPOCRV6_SMALL_DET_COMMIT.len(), 40);
+        assert_eq!(PPOCRV6_SMALL_REC_COMMIT.len(), 40);
+        assert_eq!(PPOCRV6_TINY_DET_COMMIT.len(), 40);
+        assert_eq!(PPOCRV6_TINY_REC_COMMIT.len(), 40);
     }
 
     #[test]
-    fn status_write_read_delete_roundtrip_in_temp_root() {
+    fn status_write_read_delete_roundtrip_and_sha256_rejection_in_temp_root() {
         let root = temp_test_dir("roundtrip");
         let initial = status_from_root(&root);
         assert!(!initial.runtime_installed);
@@ -760,39 +853,37 @@ mod tests {
 
         let fake_wasm = vec![0x61u8; 2048];
         let fake_onnx = vec![0x42u8; 2048];
-        let fake_yml = vec![0x20u8; 256];
 
-        // Model without runtime: installed=true, ready=false
-        write_asset_atomic_in_root(&root, "ppocrv6-tiny", "det.onnx", &fake_onnx).unwrap();
-        write_asset_atomic_in_root(&root, "ppocrv6-tiny", "rec.onnx", &fake_onnx).unwrap();
-        write_asset_atomic_in_root(&root, "ppocrv6-tiny", "rec.yml", &fake_yml).unwrap();
+        // Production write_asset_atomic_in_root rejects unpinned / forged payloads even above min_bytes
+        assert!(write_asset_atomic_in_root(&root, "runtime", RUNTIME_WASM_FILENAME, &fake_wasm).is_err());
+        assert!(write_asset_atomic_in_root(&root, "ppocrv6-tiny", "det.onnx", &fake_onnx).is_err());
 
-        let partial = status_from_root(&root);
-        assert!(!partial.runtime_installed);
-        let tiny = partial.models.iter().find(|m| m.id == "ppocrv6-tiny").unwrap();
-        assert!(tiny.installed);
-        assert!(!tiny.ready);
-        assert_eq!(tiny.size_bytes, (2048 + 2048 + 256) as u64);
+        // Exercise verified write_asset_atomic_with_spec + read integrity check using test AssetSpec
+        let synthetic_sha = Box::leak(sha256_hex(&fake_onnx).into_boxed_str());
+        let synthetic_spec = AssetSpec {
+            filename: "det.onnx",
+            min_bytes: 1024,
+            expected_bytes: fake_onnx.len() as u64,
+            expected_sha256: synthetic_sha,
+            primary_urls: &[],
+            mirror_urls: &[],
+        };
+        let (dest, _) = resolve_asset_path_in_root(&root, OcrModelId::PpOcrV6Tiny, "det.onnx").unwrap();
+        write_asset_atomic_with_spec(&dest, &synthetic_spec, &fake_onnx).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), fake_onnx);
 
-        // Install runtime -> tiny becomes ready
-        write_asset_atomic_in_root(&root, "runtime", RUNTIME_WASM_FILENAME, &fake_wasm).unwrap();
-        let ready = status_from_root(&root);
-        assert!(ready.runtime_installed);
-        assert_eq!(ready.runtime_size_bytes, 2048);
-        let tiny_ready = ready.models.iter().find(|m| m.id == "ppocrv6-tiny").unwrap();
-        assert!(tiny_ready.ready);
-
-        // Read back exact bytes
-        let read_back = read_asset_in_root(&root, "ppocrv6-tiny", "det.onnx").unwrap();
-        assert_eq!(read_back, fake_onnx);
+        // Tampered on-disk runtime WASM must fail SHA-256 verification on read_asset_in_root
+        let (rt_path, _) = resolve_asset_path_in_root(&root, OcrModelId::Runtime, RUNTIME_WASM_FILENAME).unwrap();
+        fs::create_dir_all(rt_path.parent().unwrap()).unwrap();
+        fs::write(&rt_path, &fake_wasm).unwrap();
+        assert!(read_asset_in_root(&root, "runtime", RUNTIME_WASM_FILENAME).is_err());
 
         // Reject undersized payload
         assert!(write_asset_atomic_in_root(&root, "ppocrv6-tiny", "det.onnx", &[1, 2, 3]).is_err());
 
-        // Delete removes model without breaking runtime
+        // Delete removes model cleanly
         delete_model_in_root(&root, "ppocrv6-tiny").unwrap();
         let after_del = status_from_root(&root);
-        assert!(after_del.runtime_installed);
         let tiny_after = after_del.models.iter().find(|m| m.id == "ppocrv6-tiny").unwrap();
         assert!(!tiny_after.installed);
         assert!(!tiny_after.ready);
