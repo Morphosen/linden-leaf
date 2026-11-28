@@ -94,8 +94,9 @@ pub fn run() {
 
         // When file paths are provided, spawn a dedicated new window for reading.
         for file_path in &file_paths {
+            let p = std::path::Path::new(file_path);
+            crate::commands::fs::register_authorized_read_path(p);
             if file_path.to_ascii_lowercase().ends_with(".pdf") {
-                let p = std::path::Path::new(file_path);
                 let _ = authorize_direct_pdf_path(p);
                 prewarm_pdf_launch(app, file_path.clone());
             }
@@ -173,6 +174,7 @@ pub fn run() {
                 app.path().app_cache_dir().ok(),
             );
             crate::commands::fs::init_authorized_sidecar_dir();
+            crate::commands::fs::init_authorized_read_registry();
             if let Ok(exe_path) = std::env::current_exe() {
                 eprintln!("[TAURI SETUP] EXE Path: {}", exe_path.display());
             }
@@ -193,8 +195,10 @@ pub fn run() {
                 let state = app.state::<AppState>();
                 let mut pending = state.pending_files.lock().unwrap_or_else(|e| e.into_inner());
                 for file_path in file_paths {
+                    let p = std::path::Path::new(&file_path);
+                    crate::commands::fs::register_authorized_read_path(p);
                     if file_path.to_ascii_lowercase().ends_with(".pdf") {
-                        let _ = authorize_direct_pdf_path(std::path::Path::new(&file_path));
+                        let _ = authorize_direct_pdf_path(p);
                         prewarm_pdf_launch(app.handle(), file_path.clone());
                     }
                     pending.push((Some("main".to_string()), file_path.clone()));
@@ -289,6 +293,18 @@ pub fn run() {
                         });
                     }
                 }
+                tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
+                    for p in paths {
+                        if p.is_dir() {
+                            crate::commands::fs::register_authorized_read_dir(p);
+                        } else {
+                            crate::commands::fs::register_authorized_read_path(p);
+                            if p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
+                                let _ = authorize_direct_pdf_path(p);
+                            }
+                        }
+                    }
+                }
                 tauri::WindowEvent::Destroyed => {
                     let win_label = window.label().to_string();
                     eprintln!("[WINDOW EVENT] {:?} Destroyed", win_label);
@@ -351,8 +367,16 @@ pub fn run() {
             sync_save_remote,
             sync_webdav_read_text_file,
             sync_webdav_write_text_file,
+            sync_webdav_list_dir,
+            sync_webdav_read_bytes,
+            sync_webdav_write_bytes,
+            sync_webdav_delete_path,
             sync_read_file,
             sync_write_file,
+            sync_local_list_files,
+            sync_local_read_bytes,
+            sync_local_write_bytes,
+            sync_local_delete_file,
             sync_upload_book_binary,
             sync_upload_book_binary_raw,
             sync_download_book_binary,

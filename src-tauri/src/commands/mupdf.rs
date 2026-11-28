@@ -180,6 +180,7 @@ pub(crate) fn authorize_direct_pdf_path(path: &std::path::Path) -> Result<std::p
     if let Ok(mut guard) = authorized_direct_pdf_store().lock() {
         guard.insert(canon.clone());
     }
+    super::fs::register_authorized_read_path(&canon);
     Ok(canon)
 }
 
@@ -231,7 +232,8 @@ pub(crate) fn read_quick_index_entry(
 #[tauri::command]
 pub async fn mupdf_authorize_direct_pdf_path(file_path: String) -> Result<bool, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        authorize_direct_pdf_path(std::path::Path::new(&file_path))?;
+        let authorized = super::fs::authorize_read_path(&file_path, Some(&["pdf"]))?;
+        authorize_direct_pdf_path(&authorized)?;
         Ok(true)
     })
     .await
@@ -1403,7 +1405,7 @@ mod imp {
     #[tauri::command]
     pub async fn mupdf_stage_pdf(app: tauri::AppHandle, file_path: String) -> Result<String, String> {
         tauri::async_runtime::spawn_blocking(move || {
-            let safe_path = super::super::fs::validate_safe_path_syntax(&file_path)?;
+            let safe_path = super::super::fs::authorize_read_path(&file_path, Some(&["pdf"]))?;
             let source = safe_path.as_path();
             if !source.is_file() || !source.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
                 return Err("Native staging requires a local PDF file".into());

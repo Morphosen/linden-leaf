@@ -3,6 +3,7 @@ import { MAX_AUTO_SYNC_BYTES, ALLOWED_BOOK_FORMATS, sanitizeSyncFormat, sanitize
 export { MAX_AUTO_SYNC_BYTES, ALLOWED_BOOK_FORMATS, sanitizeSyncFormat, sanitizeCloudFileName, isAutoDownloadEligible, isAutoUploadEligible, buildBookSyncMeta } from './book-metadata.js'
 import { reconcileBookSyncMeta, mergeDrawingStrokes, mergeSyncData } from './sync-model.js'
 export { reconcileBookSyncMeta, mergeDrawingStrokes, mergeSyncData } from './sync-model.js'
+import { computeActiveSessionSeconds, getSessionDur, mergeSessionIntervals, calculateIntervalUnionSeconds } from './reading-data.js'
 // js/syncEngine.js - Multi-device WebDAV & Nutstore Sync and Conflict Resolution Engine
 import * as db from './db.js'
 import { SYNC_STORAGE_KEYS, stripSensitiveConfigFields } from './sync-config-contract.js'
@@ -1024,24 +1025,43 @@ export const generateReadingSummaryMarkdown = (payload) => {
     const highlights = Array.isArray(payload.highlights) ? payload.highlights : []
     const customLists = Array.isArray(payload.customLists) ? payload.customLists : []
 
-    // Sum durations combining booksMeta and readingSessions
-    // to ensure cross-device synced books or deleted books are not omitted
-    const bookSessionReadingMap = new Map()
-    const bookSessionListenMap = new Map()
+    // Sum durations canonically across activeIntervals union (S8 alignment with app stats),
+    // falling back to activeDurationSeconds / durationSeconds when intervals are absent.
+    const normalizeSessionForSummary = s => {
+        if (!s || s.activeDurationSeconds === 0) return null
+        const normIntervals = Array.isArray(s.activeIntervals) ? mergeSessionIntervals(s.activeIntervals) : []
+        const dur = normIntervals.length > 0 ? calculateIntervalUnionSeconds(normIntervals) : getSessionDur(s)
+        if (dur <= 0) return null
+        return {
+            ...s,
+            activeIntervals: normIntervals,
+            activeDurationSeconds: dur,
+            durationSeconds: dur
+        }
+    }
+
+    const bookReadSessions = new Map()
+    const bookListenSessions = new Map()
     const allBookIdsInSessions = new Set()
 
-    sessions.forEach(s => {
+    sessions.forEach(rawSess => {
+        const s = normalizeSessionForSummary(rawSess)
         if (!s) return
-        const dur = Number(s.durationSeconds || s.activeDurationSeconds || s.readingSeconds || s.seconds || 0) || 0
-        if (dur <= 0) return
         const bId = s.bookId || 'unknown'
         allBookIdsInSessions.add(bId)
-        if (s.isListening || s.kind === 'listen') {
-            bookSessionListenMap.set(bId, (bookSessionListenMap.get(bId) || 0) + dur)
-        } else {
-            bookSessionReadingMap.set(bId, (bookSessionReadingMap.get(bId) || 0) + dur)
-        }
+        const targetMap = (s.isListening || s.kind === 'listen') ? bookListenSessions : bookReadSessions
+        if (!targetMap.has(bId)) targetMap.set(bId, [])
+        targetMap.get(bId).push(s)
     })
+
+    const bookSessionReadingMap = new Map()
+    for (const [bId, list] of bookReadSessions.entries()) {
+        bookSessionReadingMap.set(bId, computeActiveSessionSeconds(list))
+    }
+    const bookSessionListenMap = new Map()
+    for (const [bId, list] of bookListenSessions.entries()) {
+        bookSessionListenMap.set(bId, computeActiveSessionSeconds(list))
+    }
 
     const accountedBookIds = new Set()
     let totalSecs = 0
@@ -1101,19 +1121,20 @@ export const generateReadingSummaryMarkdown = (payload) => {
     } else {
         const listSep = t('syncEngine.report.listSep')
         sortedDates.slice(0, 60).forEach(d => {
-            const daySess = dateMap.get(d)
-            const bookDurMap = new Map()
+            const daySess = dateMap.get(d).map(normalizeSessionForSummary).filter(Boolean)
+            if (daySess.length === 0) return
+            const bookSessMap = new Map()
             const bookAuthorMap = new Map()
-            let dayTotalSecs = 0
             daySess.forEach(s => {
                 const title = s.bookTitle || t('syncEngine.report.unknownTitle')
                 const author = s.bookAuthor || ''
-                const dur = s.durationSeconds || 0
-                dayTotalSecs += dur
-                bookDurMap.set(title, (bookDurMap.get(title) || 0) + dur)
+                if (!bookSessMap.has(title)) bookSessMap.set(title, [])
+                bookSessMap.get(title).push(s)
                 if (author) bookAuthorMap.set(title, author)
             })
-            const bookTitles = Array.from(bookDurMap.entries()).map(([bookName, sec]) => {
+            const dayTotalSecs = computeActiveSessionSeconds(daySess)
+            const bookTitles = Array.from(bookSessMap.entries()).map(([bookName, sessList]) => {
+                const sec = computeActiveSessionSeconds(sessList)
                 const mins = Math.round(sec / 60)
                 const durStr = mins >= 60 ? `${Math.floor(mins / 60)}h${mins % 60}m` : `${mins}m`
                 return `${t('syncEngine.report.quotedTitle', { title: bookName })}(${durStr})`

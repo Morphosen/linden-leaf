@@ -26,7 +26,7 @@ try {
             tagName: tag.toUpperCase(),
             className: '',
             dataset: {},
-            style: {},
+            style: { setProperty(k, v) { this[k] = v } },
             get innerHTML() { return htmlValue },
             set innerHTML(v) {
                 htmlValue = String(v ?? '')
@@ -302,6 +302,42 @@ try {
         assert.ok(!dashDates.includes('2025-02-02'))
         assert.equal(statsDayDetails.style.display, 'none')
         console.log('[PASS] Fast year switch 2025->2026 discards stale 2025 heatmap and keeps 2026 cleanly')
+
+        // UI URL Sanitization + Bookshelf Cover XSS + Static Gate across js/*.js
+        const { sanitizeSafeImageUrl, sanitizeSafeHttpUrl } = await import('../js/ui-format.js')
+        const { BookshelfController } = await import('../js/bookshelf-controller.js')
+        assert.equal(sanitizeSafeImageUrl('javascript:alert(1)'), '')
+        assert.equal(sanitizeSafeImageUrl('data:text/html,<script>alert(1)</script>'), '')
+        assert.equal(sanitizeSafeImageUrl('data:image/svg+xml,<svg onload=alert(1)/>'), '')
+        assert.ok(sanitizeSafeImageUrl('https://example.com/cover.jpg'))
+        assert.ok(sanitizeSafeImageUrl('blob:https://app.local/123'))
+        assert.equal(sanitizeSafeHttpUrl('javascript:alert(1)'), '')
+        assert.equal(sanitizeSafeHttpUrl('https://opds.example.org/feed.xml'), 'https://opds.example.org/feed.xml')
+
+        const shelf = Object.create(BookshelfController.prototype)
+        shelf.isBatchMode = false
+        shelf.selectedBookIds = new Set()
+        const hostileCard = shelf.createBookCard({
+            id: 'evil-cover-book',
+            title: '<img src=x onerror=alert(1)>',
+            author: '<svg onload=alert(1)>',
+            cover: 'javascript:alert(1)',
+            format: 'epub',
+            progress: { fraction: 0.25 }
+        })
+        assert.ok(!hostileCard.innerHTML.includes('javascript:alert(1)'))
+        assert.ok(!hostileCard.innerHTML.includes('<img src=x'))
+        assert.ok(!hostileCard.innerHTML.includes('<svg onload='))
+
+        const fsMod = await import('node:fs')
+        const pathMod = await import('node:path')
+        const jsDir = pathMod.resolve('js')
+        for (const jf of fsMod.readdirSync(jsDir).filter(f => f.endsWith('.js'))) {
+            const src = fsMod.readFileSync(pathMod.join(jsDir, jf), 'utf8')
+            assert.ok(!/\beval\s*\(/.test(src), `Forbidden eval() in js/${jf}`)
+            assert.ok(!/\bnew\s+Function\s*\(/.test(src), `Forbidden new Function() in js/${jf}`)
+        }
+        console.log('[PASS] Cover URL sanitization & static XSS/eval gate verified cleanly')
     } finally {
         if (oldWindow === undefined) delete globalThis.window; else globalThis.window = oldWindow
         if (oldLocalStorage === undefined) delete globalThis.localStorage; else globalThis.localStorage = oldLocalStorage

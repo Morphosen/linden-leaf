@@ -2768,6 +2768,123 @@ class PlatformBridge {
         return { success: false, error: t('bridge.error.syncUnavailable'), unsupported: true };
     }
 
+    async webdavListDir(config, prefix = '') {
+        const localizedConfig = withLocale(config);
+        if (this.isTauri) {
+            return await this._invokeTauri('sync_webdav_list_dir', {
+                config: localizedConfig,
+                prefix: String(prefix || '')
+            });
+        }
+        return { success: false, error: t('bridge.error.syncUnavailable'), unsupported: true };
+    }
+
+    async webdavReadBytes(config, subPath) {
+        const localizedConfig = withLocale(config);
+        if (this.isTauri) {
+            const res = await this._invokeTauri('sync_webdav_read_bytes', {
+                config: localizedConfig,
+                subPath,
+                sub_path: subPath
+            });
+            if (res && res.exists && typeof res.bytesBase64 === 'string') {
+                const bin = atob(res.bytesBase64);
+                const bytes = new Uint8Array(bin.length);
+                for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                return { exists: true, bytes, etag: res.etag || null };
+            }
+            return res;
+        }
+        return { error: t('bridge.error.syncUnavailable'), unsupported: true };
+    }
+
+    async webdavWriteBytes(config, subPath, bytesOrBase64, options = {}) {
+        const localizedConfig = withLocale(config);
+        if (this.isTauri) {
+            const bytesBase64 = typeof bytesOrBase64 === 'string'
+                ? bytesOrBase64
+                : this._bytesToBase64(bytesOrBase64 instanceof Uint8Array ? bytesOrBase64 : new Uint8Array(bytesOrBase64 || []));
+            return await this._invokeTauri('sync_webdav_write_bytes', {
+                config: localizedConfig,
+                subPath,
+                sub_path: subPath,
+                bytesBase64,
+                bytes_base64: bytesBase64,
+                contentType: options.contentType || 'application/octet-stream',
+                content_type: options.contentType || 'application/octet-stream',
+                etag: options.etag || null
+            });
+        }
+        return { success: false, error: t('bridge.error.syncUnavailable'), unsupported: true };
+    }
+
+    async webdavDeletePath(config, subPath) {
+        const localizedConfig = withLocale(config);
+        if (this.isTauri) {
+            return await this._invokeTauri('sync_webdav_delete_path', {
+                config: localizedConfig,
+                subPath,
+                sub_path: subPath
+            });
+        }
+        return false;
+    }
+
+    async localListSyncFiles(dirPath, prefix = '') {
+        if (this.isTauri) {
+            return await this._invokeTauri('sync_local_list_files', {
+                dirPath,
+                dir_path: dirPath,
+                prefix: String(prefix || '')
+            });
+        }
+        return { success: false, files: [], unsupported: true };
+    }
+
+    async localReadSyncBytes(filePath) {
+        if (this.isTauri) {
+            const res = await this._invokeTauri('sync_local_read_bytes', {
+                filePath,
+                file_path: filePath
+            });
+            if (res && res.exists && typeof res.bytesBase64 === 'string') {
+                const bin = atob(res.bytesBase64);
+                const bytes = new Uint8Array(bin.length);
+                for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                return { exists: true, bytes, etag: res.etag || null };
+            }
+            return res;
+        }
+        return { exists: false, unsupported: true };
+    }
+
+    async localWriteSyncBytes(filePath, bytesOrBase64, options = {}) {
+        if (this.isTauri) {
+            const bytesBase64 = typeof bytesOrBase64 === 'string'
+                ? bytesOrBase64
+                : this._bytesToBase64(bytesOrBase64 instanceof Uint8Array ? bytesOrBase64 : new Uint8Array(bytesOrBase64 || []));
+            return await this._invokeTauri('sync_local_write_bytes', {
+                filePath,
+                file_path: filePath,
+                bytesBase64,
+                bytes_base64: bytesBase64,
+                expectedEtag: options.ifMatch || null,
+                expected_etag: options.ifMatch || null
+            });
+        }
+        return { success: false, unsupported: true };
+    }
+
+    async localDeleteSyncFile(filePath) {
+        if (this.isTauri) {
+            return await this._invokeTauri('sync_local_delete_file', {
+                filePath,
+                file_path: filePath
+            });
+        }
+        return false;
+    }
+
     // Legacy compatibility aliases on platformBridge
     get syncGetConfig() { return this.getSyncConfig.bind(this); }
     get syncSaveConfig() { return this.saveSyncConfig.bind(this); }

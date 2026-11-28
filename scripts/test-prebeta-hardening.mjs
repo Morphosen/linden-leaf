@@ -53,6 +53,21 @@ await test('heatmap and overview share active seconds and the union of reading/l
     assert.equal(computeActiveSessionSeconds(rows), 180)
     assert.equal(heatmap.totalSeconds, 180); assert.equal(day.seconds, 180); assert.equal(day.minutes, 3); assert.equal(day.bookDurationMap.get('b'), 180)
 })
+await test('generateReadingSummaryMarkdown aligns daily totals with activeIntervals union (S8)', async () => {
+    const { generateReadingSummaryMarkdown } = await import('../js/syncEngine.js')
+    const md = generateReadingSummaryMarkdown({
+        booksMeta: [{ id: 'b', title: 'Fixture', format: 'epub', totalReadingSeconds: 120 }],
+        readingSessions: [
+            { id: 'read', bookId: 'b', bookTitle: 'Fixture', date: '2026-11-17', durationSeconds: 300, activeDurationSeconds: 120, activeIntervals: [[1000, 121000]] },
+            { id: 'listen', bookId: 'b', bookTitle: 'Fixture', date: '2026-11-17', durationSeconds: 300, activeDurationSeconds: 120, activeIntervals: [[61000, 181000]], isListening: true },
+            { id: 'idle', bookId: 'b', bookTitle: 'Fixture', date: '2026-11-17', durationSeconds: 999, activeDurationSeconds: 0 }
+        ],
+        highlights: [],
+        customLists: []
+    })
+    assert.ok(md.includes('3分钟') || md.includes('3 mins') || md.includes('3 min'), `Expected union 3 mins in daily table, got:\n${md}`)
+    assert.ok(!md.includes('999'), 'idle session duration must not leak into summary')
+})
 
 const stored = new Map([['linden_ai_assistant_config', JSON.stringify({ cooldownSeconds: 0, dailyLimit: 0, maxTokens: 20000 })]])
 globalThis.localStorage = { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value), removeItem: key => stored.delete(key) }

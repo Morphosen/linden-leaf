@@ -7,7 +7,7 @@ import { fullTextSearchEngine } from './fulltext-search.js'
 import { batchAddTag, batchRemoveTag, normalizeTag, resolveReadingState, getAllTagsWithCounts, renameTagGlobally, deleteTagGlobally } from './tags-manager.js'
 import { resolveBookTitle, splitDisplayTitleAndSubtitle } from './book-title.js'
 import { coverUrlPool } from './cover-url-pool.js'
-import { uiSymbol, escapeHTML, formatFileSize, DEFAULT_READER_NAME, getGreetingPeriodKey, renderEditorialCoverHTML } from './ui-format.js'
+import { uiSymbol, escapeHTML, sanitizeSafeImageUrl, formatFileSize, DEFAULT_READER_NAME, getGreetingPeriodKey, renderEditorialCoverHTML } from './ui-format.js'
 import { getIntlLocale, getLocale, t, tList } from './i18n.js'
 
 const DESKTOP_GRID_CARD_BUDGET = 100
@@ -2098,7 +2098,7 @@ export class BookshelfController {
             // decode. Do not leave all cards after #28 dependent on a second map.
             coverUrl = coverUrlPool.getForBook(book)
         } else if (book.cover && typeof book.cover === 'string' && !book.cover.includes('icon.png')) {
-            coverUrl = book.cover
+            coverUrl = sanitizeSafeImageUrl(book.cover)
         }
 
         const readTimeStr = (book.totalReadingSeconds && book.totalReadingSeconds >= 60 && tracker?.formatDuration)

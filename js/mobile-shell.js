@@ -20,7 +20,7 @@ import { applyI18n, getLocale, isEnglish, setLocale, t } from './i18n.js'
 import { ttsPlayer } from './tts-player.js'
 import { platformBridge } from './platformBridge.js'
 import { resolveReadingState, setReadingStatus, updateBookTags } from './tags-manager.js'
-import { escapeHTML, DEFAULT_READER_NAME, getGreetingPeriodKey, renderEditorialCoverHTML, mapHighlightDisplayColor } from './ui-format.js'
+import { escapeHTML, sanitizeSafeImageUrl, DEFAULT_READER_NAME, getGreetingPeriodKey, renderEditorialCoverHTML, mapHighlightDisplayColor } from './ui-format.js'
 import { getDefaultReaderSettings, resolveEffectiveReaderLayout } from './reader-style-builder.js'
 import { FEATURE_CURL_PAGE_TURN_ENABLED } from './page-turn-controller.js'
 
@@ -131,10 +131,8 @@ export function getBookCoverUrl(book) {
         return window.coverUrlPool.getForBook(book)
     }
     if (book.cover && typeof book.cover === 'string' && !book.cover.includes('icon.png')) {
-        const trimmed = book.cover.trim()
-        if (/^(blob:|data:image\/|https:\/\/|http:\/\/|\.\/|assets\/)/i.test(trimmed)) {
-            return trimmed
-        }
+        const safe = sanitizeSafeImageUrl(book.cover)
+        if (safe) return safe
     }
     return null
 }

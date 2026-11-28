@@ -21,6 +21,11 @@ static AUTHORIZED_SIDECAR_DIR: std::sync::OnceLock<std::sync::Mutex<Option<PathB
     std::sync::OnceLock::new();
 static AUTHORIZED_SAVE_PATHS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<Vec<String>>>> =
     std::sync::OnceLock::new();
+static AUTHORIZED_READ_DIRS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+    std::sync::OnceLock::new();
+static AUTHORIZED_READ_PATHS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<Vec<String>>>> =
+    std::sync::OnceLock::new();
+static AUTHORIZED_READ_INITIALIZED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 static CACHED_APP_CONFIG_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 static CACHED_APP_CACHE_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
@@ -178,6 +183,143 @@ pub fn register_authorized_save_path(path: &Path) {
     set.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
 }
 
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+struct AuthorizedReadConfig {
+    #[serde(default)]
+    read_dirs: Vec<String>,
+    #[serde(default)]
+    read_paths: Vec<String>,
+}
+
+fn authorized_read_config_path() -> PathBuf {
+    resolve_app_data_dir().join("authorized-read-config.json")
+}
+
+fn read_dirs_store() -> &'static std::sync::Mutex<std::collections::HashSet<PathBuf>> {
+    AUTHORIZED_READ_DIRS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+fn read_paths_store() -> &'static std::sync::Mutex<std::collections::HashSet<Vec<String>>> {
+    AUTHORIZED_READ_PATHS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+fn key_to_display_path(key: &[String]) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(first) = key.first() {
+            if first.ends_with(':') {
+                let mut joined = format!("{}\\", first);
+                if key.len() > 1 {
+                    joined.push_str(&key[1..].join("\\"));
+                }
+                return joined;
+            }
+        }
+        key.join("\\")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        format!("/{}", key.join("/"))
+    }
+}
+
+fn persist_authorized_read_registry() {
+    // Avoid polluting user's real AppData during unit tests unless explicitly scoped via LINDEN_APP_DATA_DIR
+    if cfg!(test) && std::env::var_os("LINDEN_APP_DATA_DIR").is_none() {
+        return;
+    }
+    let dirs_vec: Vec<String> = read_dirs_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .take(256)
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let paths_vec: Vec<String> = read_paths_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .take(2048)
+        .map(|k| key_to_display_path(k))
+        .collect();
+    let cfg = AuthorizedReadConfig {
+        read_dirs: dirs_vec,
+        read_paths: paths_vec,
+    };
+    let cfg_path = authorized_read_config_path();
+    if let Some(parent) = cfg_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&cfg) {
+        let _ = std::fs::write(&cfg_path, json.as_bytes());
+    }
+}
+
+pub fn init_authorized_read_registry() {
+    AUTHORIZED_READ_INITIALIZED.get_or_init(|| {
+        if !(cfg!(test) && std::env::var_os("LINDEN_APP_DATA_DIR").is_none()) {
+            let cfg_path = authorized_read_config_path();
+            if let Ok(raw) = std::fs::read_to_string(&cfg_path) {
+                if let Ok(cfg) = serde_json::from_str::<AuthorizedReadConfig>(&raw) {
+                    if let Ok(mut dirs_guard) = read_dirs_store().lock() {
+                        for d in cfg.read_dirs {
+                            if let Ok(abs) = validate_safe_path_syntax(&d) {
+                                let norm = normalize_for_auth(&abs);
+                                let key = normalized_path_key(&norm);
+                                if key.len() > 2 || norm.parent().is_some() {
+                                    dirs_guard.insert(norm);
+                                }
+                            }
+                        }
+                    }
+                    if let Ok(mut paths_guard) = read_paths_store().lock() {
+                        for p in cfg.read_paths {
+                            if let Ok(abs) = validate_safe_path_syntax(&p) {
+                                let norm = normalize_for_auth(&abs);
+                                paths_guard.insert(normalized_path_key(&norm));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        true
+    });
+}
+
+pub fn register_authorized_read_path(path: &Path) {
+    init_authorized_read_registry();
+    let norm = normalize_for_auth(path);
+    let key = normalized_path_key(&norm);
+    if key.is_empty() {
+        return;
+    }
+    let inserted = {
+        let mut guard = read_paths_store().lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(key)
+    };
+    if inserted {
+        persist_authorized_read_registry();
+    }
+}
+
+pub fn register_authorized_read_dir(dir: &Path) {
+    init_authorized_read_registry();
+    let norm = normalize_for_auth(dir);
+    let key = normalized_path_key(&norm);
+    if key.is_empty() || (key.len() <= 2 && norm.parent().is_none()) {
+        return;
+    }
+    let inserted = {
+        let mut guard = read_dirs_store().lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(norm)
+    };
+    if inserted {
+        persist_authorized_read_registry();
+    }
+}
+
 pub(crate) fn validate_safe_path_syntax(raw: &str) -> Result<PathBuf, String> {
     let clean = raw.trim().trim_matches('"').trim_matches('\'');
     if clean.is_empty() {
@@ -288,6 +430,86 @@ fn authorized_root_dirs() -> Vec<PathBuf> {
     roots
 }
 
+fn authorized_read_root_dirs() -> Vec<PathBuf> {
+    init_authorized_read_registry();
+    let mut roots = authorized_root_dirs();
+    if let Some(res_dir) = resolve_resource_dir() {
+        roots.push(normalize_for_auth(&res_dir));
+    }
+    for dir in read_dirs_store().lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        roots.push(dir.clone());
+    }
+    roots
+}
+
+pub(crate) fn authorize_read_path(raw: &str, allowed_exts: Option<&[&str]>) -> Result<PathBuf, String> {
+    init_authorized_read_registry();
+    let abs_path = validate_safe_path_syntax(raw)?;
+    if let Some(exts) = allowed_exts {
+        let ext = abs_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_lowercase())
+            .unwrap_or_default();
+        if ext.is_empty() || !exts.contains(&ext.as_str()) {
+            return Err(format!("PATH_READ_DENIED: File extension '.{}' is not allowed for read IPC", ext));
+        }
+    }
+    check_leaf_not_symlink(&abs_path)?;
+    let resolved = canonicalize_nearest_ancestor(&abs_path)?;
+    let resolved_key = normalized_path_key(&resolved);
+
+    let in_read_paths = read_paths_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&resolved_key);
+    let in_save_paths = AUTHORIZED_SAVE_PATHS
+        .get()
+        .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).contains(&resolved_key))
+        .unwrap_or(false);
+    let mut authorized = in_read_paths || in_save_paths;
+
+    if !authorized {
+        for root in authorized_read_root_dirs() {
+            let root_key = normalized_path_key(&root);
+            if key_starts_with(&resolved_key, &root_key) {
+                check_no_symlink_below_root(&abs_path, &root)?;
+                authorized = true;
+                break;
+            }
+        }
+    }
+
+    if !authorized {
+        return Err(format!(
+            "PATH_READ_DENIED: Target path '{}' is outside authorized app and user-selected read locations",
+            raw
+        ));
+    }
+    Ok(resolved)
+}
+
+pub(crate) fn authorize_read_dir(raw: &str) -> Result<PathBuf, String> {
+    init_authorized_read_registry();
+    let abs_dir = validate_safe_path_syntax(raw)?;
+    check_leaf_not_symlink(&abs_dir)?;
+    let resolved = canonicalize_nearest_ancestor(&abs_dir)?;
+    let resolved_key = normalized_path_key(&resolved);
+
+    for root in authorized_read_root_dirs() {
+        let root_key = normalized_path_key(&root);
+        if key_starts_with(&resolved_key, &root_key) {
+            check_no_symlink_below_root(&abs_dir, &root)?;
+            return Ok(resolved);
+        }
+    }
+
+    Err(format!(
+        "PATH_READ_DENIED: Folder '{}' is outside authorized app and user-selected directories",
+        raw
+    ))
+}
+
 pub(crate) fn authorize_write_path(raw: &str, allowed_exts: &[&str]) -> Result<PathBuf, String> {
     let abs_path = validate_safe_path_syntax(raw)?;
     let ext = abs_path
@@ -371,7 +593,7 @@ const BOOK_RANGE_BYTES: usize = 2 * 1024 * 1024;
 pub async fn fs_read_buffer(
     file_path: String, offset: Option<u64>, length: Option<usize>,
 ) -> Result<Response, String> {
-    let abs_path = validate_safe_path_syntax(&file_path)?;
+    let abs_path = authorize_read_path(&file_path, Some(SUPPORTED_EXTENSIONS))?;
     let path = abs_path.as_path();
 
     if !path.exists() || !path.is_file() {
@@ -383,10 +605,6 @@ pub async fn fs_read_buffer(
         .and_then(|e| e.to_str())
         .map(|s| s.to_lowercase())
         .unwrap_or_default();
-
-    if !SUPPORTED_EXTENSIONS.contains(&ext.as_str()) {
-        return Err(format!("Blocked reading non-book file via IPC: {}", file_path));
-    }
 
     let bytes = match (offset, length) {
         (None, None) => fs::read(path)
@@ -407,11 +625,8 @@ pub async fn fs_read_buffer(
 #[tauri::command]
 pub async fn fs_stage_epub_snapshot(app: tauri::AppHandle, file_path: String) -> Result<Option<String>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let abs_path = validate_safe_path_syntax(&file_path)?;
+        let abs_path = authorize_read_path(&file_path, Some(&["epub"]))?;
         let path = abs_path.as_path();
-        if !path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("epub")) {
-            return Err("EPUB staging requires an EPUB file".into());
-        }
         let source = std::fs::File::open(path).map_err(|e| e.to_string())?;
         let metadata = source.metadata().map_err(|e| e.to_string())?;
         if !metadata.is_file() || metadata.len() <= BOOK_RANGE_BYTES as u64 {
@@ -675,7 +890,8 @@ fn read_path_file_identity(path: &Path, meta_opt: Option<&std::fs::Metadata>) ->
 #[tauri::command]
 pub async fn fs_get_file_identity(file_path: String) -> Result<FileIdentityInfo, String> {
     tokio::task::spawn_blocking(move || {
-        let p = Path::new(&file_path);
+        let resolved = authorize_read_path(&file_path, None)?;
+        let p = resolved.as_path();
         let meta = std::fs::metadata(p)
             .map_err(|e| format!("Failed inspecting file '{}': {}", file_path, e))?;
         if !meta.is_file() {
@@ -693,12 +909,11 @@ pub async fn fs_compute_file_hash(file_path: String) -> Result<String, String> {
         use sha2::{Digest, Sha256};
         use std::io::Read;
 
-        let clean = file_path.trim().trim_matches('"').trim_matches('\'');
-        let path = Path::new(clean);
+        let path = authorize_read_path(&file_path, None)?;
         if !path.exists() || !path.is_file() {
             return Err(format!("File does not exist: {}", file_path));
         }
-        let mut f = std::fs::File::open(path)
+        let mut f = std::fs::File::open(&path)
             .map_err(|e| format!("Failed opening file '{}': {}", file_path, e))?;
         let mut hasher = Sha256::new();
         let mut buf = [0u8; 64 * 1024];
@@ -720,7 +935,8 @@ pub async fn fs_scan_folder(
     folder_path: String,
     max_depth: Option<usize>,
 ) -> Result<FolderScanResponse, String> {
-    tokio::task::spawn_blocking(move || scan_folder_sync(&folder_path, max_depth))
+    let authorized_dir = authorize_read_dir(&folder_path)?;
+    tokio::task::spawn_blocking(move || scan_folder_sync(&authorized_dir.to_string_lossy(), max_depth))
         .await
         .map_err(|e| format!("Scan folder task failed: {e}"))?
 }
@@ -1137,5 +1353,48 @@ mod tests {
         let base = std::env::temp_dir().join(format!("linden_syntax_test_{}", std::process::id()));
         let sample = base.join("nested").join("book.epub");
         assert!(validate_safe_path_syntax(sample.to_str().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn test_authorize_read_path_and_dir_enforces_boundary() {
+        let base = std::env::temp_dir().join(format!("linden_read_auth_ok_{}", std::process::id()));
+        let unauth = std::env::temp_dir().join(format!("linden_read_auth_deny_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&unauth);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::create_dir_all(&unauth).unwrap();
+
+        let allowed_book = base.join("allowed.epub");
+        let picked_book = unauth.join("picked.pdf");
+        let unpicked_book = unauth.join("secret.epub");
+        let bad_ext_file = base.join("notes.json");
+        std::fs::write(&allowed_book, b"PK\x03\x04").unwrap();
+        std::fs::write(&picked_book, b"%PDF-1.7\n").unwrap();
+        std::fs::write(&unpicked_book, b"PK\x03\x04").unwrap();
+        std::fs::write(&bad_ext_file, b"{}").unwrap();
+
+        // Initially unauthorized folder & file are denied
+        assert!(authorize_read_dir(unauth.to_str().unwrap()).is_err());
+        assert!(authorize_read_path(unpicked_book.to_str().unwrap(), Some(SUPPORTED_EXTENSIONS)).is_err());
+        assert!(authorize_read_path(picked_book.to_str().unwrap(), Some(SUPPORTED_EXTENSIONS)).is_err());
+
+        // Registered read folder authorizes books inside it, but still enforces extension allowlist
+        register_authorized_read_dir(&base);
+        assert!(authorize_read_dir(base.to_str().unwrap()).is_ok());
+        assert!(authorize_read_path(allowed_book.to_str().unwrap(), Some(SUPPORTED_EXTENSIONS)).is_ok());
+        assert!(authorize_read_path(bad_ext_file.to_str().unwrap(), Some(SUPPORTED_EXTENSIONS)).is_err());
+        assert!(authorize_read_path(bad_ext_file.to_str().unwrap(), None).is_ok());
+
+        // Exact registered file succeeds without exposing sibling files in same folder
+        register_authorized_read_path(&picked_book);
+        assert!(authorize_read_path(picked_book.to_str().unwrap(), Some(SUPPORTED_EXTENSIONS)).is_ok());
+        assert!(authorize_read_path(unpicked_book.to_str().unwrap(), Some(SUPPORTED_EXTENSIONS)).is_err());
+
+        // Traversal and symlink bypass attempts are denied
+        let trav = format!("{}/../{}", base.display(), "secret.epub");
+        assert!(authorize_read_path(&trav, Some(SUPPORTED_EXTENSIONS)).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&unauth);
     }
 }

@@ -111,6 +111,7 @@ pub async fn dialog_open_file(
                 let items: Vec<SelectedBookItem> = paths
                     .into_iter()
                     .map(|p| {
+                        crate::commands::fs::register_authorized_read_path(&p);
                         if p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
                             let _ = crate::commands::mupdf::authorize_direct_pdf_path(&p);
                         }
@@ -173,6 +174,9 @@ pub async fn dialog_open_dict_file(#[allow(unused)] locale: Option<String>) -> R
         .await
         .map_err(|e| format!("Dialog task failed: {}", e))?;
 
+        if let Some(ref p) = file {
+            crate::commands::fs::register_authorized_read_path(p);
+        }
         Ok(file.map(|p| p.to_string_lossy().to_string()))
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -204,6 +208,7 @@ pub async fn dialog_pick_folder(
 
         if let Some(ref p) = folder {
             crate::commands::fs::register_authorized_write_dir(p);
+            crate::commands::fs::register_authorized_read_dir(p);
         }
         Ok(folder.map(|p| p.to_string_lossy().to_string()))
     }

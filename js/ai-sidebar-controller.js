@@ -2215,7 +2215,7 @@ export class AiSidebarController {
 
             const roleLabel = escapeUntrustedHtml(t(isUser ? 'aiHistory.mobileQuestion' : 'aiHistory.mobileAnswer'))
             const modelLine = !isUser && msg.model
-                ? `<div class="desktop-history-answer-meta"><span>${escapeUntrustedHtml(msg.model)}${msg.usage?.total_tokens ? ` · ${msg.usage.total_tokens} tokens` : ''}</span><button type="button" class="desktop-history-copy-btn">${escapeUntrustedHtml(t('common.copy'))}</button></div>`
+                ? `<div class="desktop-history-answer-meta"><span>${escapeUntrustedHtml(msg.model)}${msg.usage?.total_tokens ? ` · ${escapeUntrustedHtml(String(msg.usage.total_tokens))} tokens` : ''}</span><button type="button" class="desktop-history-copy-btn">${escapeUntrustedHtml(t('common.copy'))}</button></div>`
                 : ''
             const roundBadge = isUser ? `<span class="desktop-history-round-label">${escapeUntrustedHtml(isEnglish() ? `Round ${turnNum}` : `第 ${turnNum} 轮`)}</span>` : ''
 

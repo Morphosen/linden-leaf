@@ -38,6 +38,34 @@ export const escapeHTML = str => {
         .replace(/'/g, '&#39;')
 }
 
+/**
+ * Restrict cover/icon URLs to safe raster data URIs, blob URLs, HTTP(S), or local relative assets.
+ * Rejects javascript:, vbscript:, data:text/html, data:image/svg+xml, etc.
+ */
+export function sanitizeSafeImageUrl(raw) {
+    if (typeof raw !== 'string') return ''
+    const trimmed = raw.trim()
+    if (!trimmed || /[\u0000-\u001F\u007F]/.test(trimmed)) return ''
+    if (/^(?:blob:|data:image\/(?:png|jpeg|jpg|webp|gif|avif|bmp);base64,[A-Za-z0-9+/=]+$|https?:\/\/|\.\/|assets\/)/i.test(trimmed)) {
+        return trimmed
+    }
+    return ''
+}
+
+/**
+ * Restrict external navigation/feed links strictly to http(s):// (or safe optional relative paths).
+ */
+export function sanitizeSafeHttpUrl(raw) {
+    if (typeof raw !== 'string') return ''
+    const trimmed = raw.trim()
+    if (!trimmed || /[\u0000-\u001F\u007F]/.test(trimmed)) return ''
+    try {
+        const parsed = new URL(trimmed)
+        if (parsed.protocol === 'https:' || parsed.protocol === 'http:') return parsed.toString()
+    } catch (_) {}
+    return ''
+}
+
 export const formatLanguageMap = x => {
     if (!x) return ''
     if (typeof x === 'string') return x

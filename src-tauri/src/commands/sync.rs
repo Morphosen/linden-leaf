@@ -50,6 +50,8 @@ pub struct SyncConfig {
     #[serde(default)]
     pub include_user_files: Option<bool>,
     #[serde(default)]
+    pub sync_protocol: Option<String>,
+    #[serde(default)]
     pub locale: Option<String>,
 }
 
@@ -142,6 +144,7 @@ pub fn sync_get_config() -> SyncConfig {
         confirmed_endpoints: None,
         requires_review: None,
         include_user_files: None,
+        sync_protocol: Some("sck_v3".to_string()),
         locale: None,
     }
 }
@@ -993,6 +996,577 @@ pub async fn sync_webdav_write_text_file(
         "success": true,
         "etag": new_etag
     }))
+}
+
+pub fn validate_sync_subpath(sub_path: &str) -> Result<String, String> {
+    let trimmed = sub_path.trim().replace('\\', "/");
+    let clean = trimmed.trim_matches('/');
+    if clean.is_empty() || clean.len() > 512 {
+        return Err("Invalid sync subpath length".to_string());
+    }
+    if clean.contains('\0')
+        || clean.contains('%')
+        || clean.contains('?')
+        || clean.contains('#')
+        || clean.contains(':')
+        || clean.contains('*')
+        || clean.contains('"')
+        || clean.contains('<')
+        || clean.contains('>')
+        || clean.contains('|')
+    {
+        return Err(format!("Sync subpath contains disallowed characters: '{}'", sub_path));
+    }
+    let mut parts = Vec::new();
+    for seg in clean.split('/') {
+        let s = seg.trim();
+        if s.is_empty() || s == "." || s == ".." || s.starts_with('.') {
+            return Err(format!("Invalid sync subpath segment '{}'", s));
+        }
+        parts.push(s);
+    }
+    Ok(parts.join("/"))
+}
+
+async fn ensure_remote_dir_chain(
+    client: &reqwest::Client,
+    config: &SyncConfig,
+    sub_dir: &str,
+    user: &str,
+    pass: &str,
+) {
+    if let Ok(root_url) = get_sync_url(config, "") {
+        ensure_remote_dir(client, &root_url, user, pass).await;
+    }
+    let trimmed = sub_dir.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        return;
+    }
+    let mut acc = String::new();
+    for seg in trimmed.split('/').filter(|s| !s.is_empty()) {
+        if !acc.is_empty() {
+            acc.push('/');
+        }
+        acc.push_str(seg);
+        if let Ok(dir_url) = get_sync_url(config, &acc) {
+            ensure_remote_dir(client, &dir_url, user, pass).await;
+        }
+    }
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn extract_xml_tag_value(block: &str, local_name: &str) -> Option<String> {
+    let lower = block.to_ascii_lowercase();
+    let needle_close = format!("{}>", local_name.to_ascii_lowercase());
+    let mut search_idx = 0;
+    while let Some(lt) = lower[search_idx..].find('<') {
+        let abs_lt = search_idx + lt;
+        let rest = &lower[abs_lt + 1..];
+        if rest.starts_with('/') {
+            search_idx = abs_lt + 1;
+            continue;
+        }
+        if let Some(gt_rel) = rest.find('>') {
+            let open_inner = &rest[..gt_rel];
+            let tag_head = open_inner.split_whitespace().next().unwrap_or("");
+            let tag_local = tag_head.rsplit(':').next().unwrap_or(tag_head);
+            if tag_local == local_name.to_ascii_lowercase() && !open_inner.ends_with('/') {
+                let val_start = abs_lt + 1 + gt_rel + 1;
+                if let Some(end_rel) = lower[val_start..].find("</") {
+                    let close_start = val_start + end_rel + 2;
+                    if let Some(close_gt_rel) = lower[close_start..].find('>') {
+                        let close_tag = lower[close_start..close_start + close_gt_rel].trim();
+                        let close_local = close_tag.rsplit(':').next().unwrap_or(close_tag);
+                        if close_local == needle_close.trim_end_matches('>') {
+                            let raw = block[val_start..val_start + end_rel].trim();
+                            return Some(
+                                raw.replace("&amp;", "&")
+                                    .replace("&lt;", "<")
+                                    .replace("&gt;", ">")
+                                    .replace("&quot;", "\"")
+                                    .replace("&apos;", "'"),
+                            );
+                        }
+                    }
+                }
+            }
+            search_idx = abs_lt + 1 + gt_rel + 1;
+        } else {
+            break;
+        }
+    }
+    None
+}
+
+pub fn parse_webdav_propfind_xml(xml: &str, collection_path: &str, prefix: &str) -> Vec<serde_json::Value> {
+    let mut entries = Vec::new();
+    let norm_col = percent_decode_utf8(collection_path).trim_end_matches('/').to_string();
+    let norm_prefix = prefix.trim().trim_matches('/').to_string();
+    let lower = xml.to_ascii_lowercase();
+
+    let mut pos = 0;
+    while let Some(start_rel) = lower[pos..].find('<') {
+        let abs_start = pos + start_rel;
+        let after_lt = &lower[abs_start + 1..];
+        let is_response_open = if let Some(sp) = after_lt.find(|c: char| c == '>' || c.is_whitespace()) {
+            let tag_head = &after_lt[..sp];
+            !tag_head.starts_with('/') && tag_head.rsplit(':').next() == Some("response")
+        } else {
+            false
+        };
+        if !is_response_open {
+            pos = abs_start + 1;
+            continue;
+        }
+        // Find matching closing </...:response> or </response>
+        let mut end_abs = xml.len();
+        let mut scan = abs_start + 9;
+        while let Some(close_rel) = lower[scan..].find("</") {
+            let c_start = scan + close_rel + 2;
+            if let Some(c_gt) = lower[c_start..].find('>') {
+                let c_tag = lower[c_start..c_start + c_gt].trim();
+                if c_tag.rsplit(':').next() == Some("response") {
+                    end_abs = c_start + c_gt + 1;
+                    break;
+                }
+                scan = c_start + c_gt + 1;
+            } else {
+                break;
+            }
+        }
+        let block = &xml[abs_start..end_abs];
+        pos = end_abs;
+
+        let block_lower = block.to_ascii_lowercase();
+        let is_collection = block_lower.contains(":collection") || block_lower.contains("<collection");
+        if is_collection {
+            continue;
+        }
+        let Some(href_raw) = extract_xml_tag_value(block, "href") else {
+            continue;
+        };
+        let href_path = if let Ok(u) = reqwest::Url::parse(&href_raw) {
+            u.path().to_string()
+        } else {
+            href_raw
+        };
+        let decoded_href = percent_decode_utf8(&href_path).trim_end_matches('/').to_string();
+        if decoded_href == norm_col || decoded_href.is_empty() {
+            continue;
+        }
+        let rel_leaf = if !norm_col.is_empty() && decoded_href.starts_with(&norm_col) {
+            decoded_href[norm_col.len()..].trim_start_matches('/').to_string()
+        } else {
+            decoded_href.rsplit('/').next().unwrap_or("").to_string()
+        };
+        if rel_leaf.is_empty() || rel_leaf.starts_with('.') {
+            continue;
+        }
+        let full_rel_name = if norm_prefix.is_empty() {
+            rel_leaf
+        } else {
+            format!("{}/{}", norm_prefix, rel_leaf)
+        };
+        let etag = extract_xml_tag_value(block, "getetag")
+            .unwrap_or_default()
+            .trim_matches('"')
+            .to_string();
+        let size = extract_xml_tag_value(block, "getcontentlength")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        entries.push(serde_json::json!({
+            "name": full_rel_name,
+            "etag": if etag.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(etag) },
+            "size": size,
+            "modifiedTime": 0
+        }));
+    }
+    entries
+}
+
+#[tauri::command]
+pub async fn sync_webdav_list_dir(
+    app_handle: tauri::AppHandle,
+    config: SyncConfig,
+    prefix: String,
+) -> Result<serde_json::Value, String> {
+    let trimmed = prefix.trim().replace('\\', "/");
+    let clean_prefix = trimmed.trim_matches('/');
+    let valid_prefix = if clean_prefix.is_empty() {
+        String::new()
+    } else {
+        validate_sync_subpath(clean_prefix)?
+    };
+    let mut url = get_sync_url(&config, &valid_prefix)?;
+    if !url.as_str().ends_with('/') {
+        url = reqwest::Url::parse(&format!("{}/", url.as_str())).unwrap_or(url);
+    }
+    let collection_path = url.path().to_string();
+    let (user, pass) = get_credentials(Some(&app_handle), &config)?;
+    let client = create_http_client(30)?;
+
+    let propfind_body = r#"<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/><D:getetag/><D:getcontentlength/></D:prop></D:propfind>"#;
+    let res = client
+        .request(reqwest::Method::from_bytes(b"PROPFIND").unwrap(), url.as_str())
+        .basic_auth(&user, Some(&pass))
+        .header("Depth", "1")
+        .header("Content-Type", "application/xml; charset=utf-8")
+        .body(propfind_body)
+        .send()
+        .await
+        .map_err(|e| format!("Network error listing WebDAV dir '{}': {}", valid_prefix, e))?;
+
+    let status = res.status().as_u16();
+    if status == 404 || status == 410 {
+        return Ok(serde_json::json!({ "success": true, "files": [] }));
+    }
+    if status == 401 || status == 403 {
+        return Ok(serde_json::json!({ "success": false, "error": format!("WebDAV authentication failed ({})", status) }));
+    }
+    if !res.status().is_success() && status != 207 {
+        return Ok(serde_json::json!({ "success": false, "error": format!("WebDAV PROPFIND error ({})", status) }));
+    }
+    let bytes = read_response_body_limited(res, 8 * 1024 * 1024).await?;
+    let xml = String::from_utf8_lossy(&bytes);
+    let files = parse_webdav_propfind_xml(&xml, &collection_path, &valid_prefix);
+    Ok(serde_json::json!({ "success": true, "files": files }))
+}
+
+#[tauri::command]
+pub async fn sync_webdav_read_bytes(
+    app_handle: tauri::AppHandle,
+    config: SyncConfig,
+    sub_path: String,
+) -> Result<serde_json::Value, String> {
+    use base64::Engine as _;
+    const MAX_WEBDAV_BYTES: usize = 32 * 1024 * 1024;
+    let clean_sub = validate_sync_subpath(&sub_path)?;
+    let url = get_sync_url(&config, &clean_sub)?;
+    let (user, pass) = get_credentials(Some(&app_handle), &config)?;
+    let client = create_http_client(30)?;
+
+    let res = client
+        .get(url.as_str())
+        .basic_auth(&user, Some(&pass))
+        .send()
+        .await
+        .map_err(|e| format!("Network error reading remote bytes '{}': {}", clean_sub, e))?;
+
+    let status = res.status().as_u16();
+    if status == 404 || status == 410 {
+        return Ok(serde_json::json!({ "exists": false, "bytesBase64": "", "etag": serde_json::Value::Null }));
+    }
+    if status == 401 || status == 403 {
+        return Ok(serde_json::json!({ "error": format!("WebDAV authentication failed ({})", status) }));
+    }
+    if !res.status().is_success() {
+        return Ok(serde_json::json!({ "error": format!("WebDAV HTTP error ({})", status) }));
+    }
+    let etag = res.headers().get("etag").and_then(|v| v.to_str().ok()).map(|s| s.to_string());
+    let bytes = read_response_body_limited(res, MAX_WEBDAV_BYTES).await?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Ok(serde_json::json!({ "exists": true, "bytesBase64": b64, "etag": etag }))
+}
+
+#[tauri::command]
+pub async fn sync_webdav_write_bytes(
+    app_handle: tauri::AppHandle,
+    config: SyncConfig,
+    sub_path: String,
+    bytes_base64: String,
+    content_type: Option<String>,
+    etag: Option<String>,
+) -> Result<serde_json::Value, String> {
+    use base64::Engine as _;
+    const MAX_WEBDAV_BYTES: usize = 32 * 1024 * 1024;
+    let clean_sub = validate_sync_subpath(&sub_path)?;
+    let ct = sanitize_webdav_content_type(Some(content_type.as_deref().unwrap_or("application/octet-stream")))?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(bytes_base64.trim())
+        .map_err(|e| format!("Invalid Base64 sync payload: {e}"))?;
+    if bytes.len() > MAX_WEBDAV_BYTES {
+        return Err(format!("Sync payload exceeds maximum {} bytes", MAX_WEBDAV_BYTES));
+    }
+
+    let url = get_sync_url(&config, &clean_sub)?;
+    let (user, pass) = get_credentials(Some(&app_handle), &config)?;
+    let client = create_http_client(30)?;
+    let parent_sub = clean_sub.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+    ensure_remote_dir_chain(&client, &config, parent_sub, &user, &pass).await;
+
+    let mut req = client
+        .put(url.as_str())
+        .basic_auth(&user, Some(&pass))
+        .header("Content-Type", ct);
+
+    if let Some(tag) = etag.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        if tag.contains('\r') || tag.contains('\n') || tag.contains('\0') {
+            return Err("Invalid If-Match ETag header".to_string());
+        }
+        req = req.header("If-Match", tag);
+    }
+
+    let res = req
+        .body(bytes)
+        .send()
+        .await
+        .map_err(|e| format!("Network error writing remote bytes '{}': {}", clean_sub, e))?;
+
+    let status = res.status().as_u16();
+    if status == 412 {
+        return Ok(serde_json::json!({ "success": false, "isConflict": true }));
+    }
+    if status == 401 || status == 403 {
+        return Ok(serde_json::json!({ "success": false, "error": format!("WebDAV authentication failed ({})", status) }));
+    }
+    if !res.status().is_success() {
+        return Ok(serde_json::json!({ "success": false, "error": format!("WebDAV write failed ({})", status) }));
+    }
+    let new_etag = res.headers().get("etag").and_then(|v| v.to_str().ok()).map(|s| s.to_string());
+    Ok(serde_json::json!({ "success": true, "etag": new_etag }))
+}
+
+#[tauri::command]
+pub async fn sync_webdav_delete_path(
+    app_handle: tauri::AppHandle,
+    config: SyncConfig,
+    sub_path: String,
+) -> Result<bool, String> {
+    let clean_sub = validate_sync_subpath(&sub_path)?;
+    let url = get_sync_url(&config, &clean_sub)?;
+    let (user, pass) = get_credentials(Some(&app_handle), &config)?;
+    let client = create_http_client(20)?;
+    let res = client
+        .delete(url.as_str())
+        .basic_auth(&user, Some(&pass))
+        .send()
+        .await
+        .map_err(|e| format!("Network error deleting remote path '{}': {}", clean_sub, e))?;
+    Ok(res.status().is_success() || res.status().as_u16() == 404 || res.status().as_u16() == 410)
+}
+
+#[tauri::command]
+pub async fn sync_local_list_files(dir_path: String, prefix: String) -> Result<serde_json::Value, String> {
+    tokio::task::spawn_blocking(move || {
+        let base_syntax = crate::commands::fs::validate_safe_path_syntax(&dir_path)?;
+        let clean_prefix = prefix.trim().replace('\\', "/").trim_matches('/').to_string();
+        let target_dir = if clean_prefix.is_empty() {
+            base_syntax.clone()
+        } else {
+            let safe_sub = validate_sync_subpath(&clean_prefix)?;
+            let mut p = base_syntax.clone();
+            for seg in safe_sub.split('/') {
+                p.push(seg);
+            }
+            p
+        };
+        let probe = base_syntax.join("__probe__.json");
+        let _ = crate::commands::fs::authorize_write_path(&probe.to_string_lossy(), &["json"])?;
+        if !target_dir.exists() || !target_dir.is_dir() {
+            return Ok(serde_json::json!({ "success": true, "files": [] }));
+        }
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(&target_dir).map_err(|e| format!("Failed listing sync dir: {e}"))?.flatten() {
+            let p = entry.path();
+            if let Ok(sym) = std::fs::symlink_metadata(&p) {
+                if sym.file_type().is_symlink() || !sym.is_file() {
+                    continue;
+                }
+                if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+                    if fname.starts_with('.') || fname.ends_with(".lock") || fname.contains(".tmp.") {
+                        continue;
+                    }
+                    let rel_name = if clean_prefix.is_empty() {
+                        fname.to_string()
+                    } else {
+                        format!("{}/{}", clean_prefix, fname)
+                    };
+                    let mod_ms = sym
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    files.push(serde_json::json!({
+                        "name": rel_name,
+                        "size": sym.len(),
+                        "etag": format!("local_{}_{}", sym.len(), mod_ms),
+                        "modifiedTime": mod_ms
+                    }));
+                }
+            }
+        }
+        Ok(serde_json::json!({ "success": true, "files": files }))
+    })
+    .await
+    .map_err(|e| format!("Local sync list failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn sync_local_read_bytes(file_path: String) -> Result<serde_json::Value, String> {
+    tokio::task::spawn_blocking(move || {
+        use base64::Engine as _;
+        let resolved = crate::commands::fs::authorize_write_path(&file_path, &["json", "gz", "md"])?;
+        if !resolved.exists() {
+            return Ok(serde_json::json!({ "exists": false, "bytesBase64": "", "etag": serde_json::Value::Null }));
+        }
+        let meta = std::fs::symlink_metadata(&resolved).map_err(|e| format!("Stat error: {e}"))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("Refusing symlink or non-file in sync read".to_string());
+        }
+        let bytes = std::fs::read(&resolved).map_err(|e| format!("Failed reading sync bytes: {e}"))?;
+        let mod_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        Ok(serde_json::json!({
+            "exists": true,
+            "bytesBase64": b64,
+            "etag": format!("local_{}_{}", bytes.len(), mod_ms)
+        }))
+    })
+    .await
+    .map_err(|e| format!("Local sync byte read failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn sync_local_write_bytes(
+    file_path: String,
+    bytes_base64: String,
+    expected_etag: Option<String>,
+) -> Result<serde_json::Value, String> {
+    tokio::task::spawn_blocking(move || {
+        use base64::Engine as _;
+        use std::io::Write;
+        const MAX_LOCAL_SYNC_BYTES: usize = 32 * 1024 * 1024;
+        let resolved = crate::commands::fs::authorize_write_path(&file_path, &["json", "gz", "md"])?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(bytes_base64.trim())
+            .map_err(|e| format!("Invalid Base64 local sync payload: {e}"))?;
+        if bytes.len() > MAX_LOCAL_SYNC_BYTES {
+            return Err(format!("Local sync payload exceeds {} bytes", MAX_LOCAL_SYNC_BYTES));
+        }
+        if let Some(parent) = resolved.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("Cannot create sync dir: {e}"))?;
+        }
+
+        let lock_path = format!("{}.lock", resolved.to_string_lossy());
+        #[cfg(windows)]
+        let _lock_file = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .share_mode(0)
+                .open(&lock_path)
+                .map_err(|e| format!("Cannot acquire exclusive sync lock: {e}"))?
+        };
+        #[cfg(not(windows))]
+        let _lock_file = {
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)
+                .map_err(|e| format!("Cannot open lock file: {e}"))?;
+            f.lock().map_err(|e| format!("Cannot acquire POSIX exclusive lock: {e}"))?;
+            f
+        };
+
+        if let Some(exp) = expected_etag.as_deref().filter(|s| !s.is_empty() && *s != "*" && *s != "__unconditional__") {
+            let current = if resolved.exists() {
+                let m = std::fs::metadata(&resolved).ok();
+                let mod_ms = m.as_ref().and_then(|x| x.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64).unwrap_or(0);
+                m.map(|x| format!("local_{}_{}", x.len(), mod_ms))
+            } else {
+                None
+            };
+            if current.as_deref() != Some(exp) && !(exp == "__absent__" && current.is_none()) {
+                drop(_lock_file);
+                #[cfg(windows)]
+                let _ = std::fs::remove_file(&lock_path);
+                return Ok(serde_json::json!({ "success": false, "conflict": true }));
+            }
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp_path = format!("{}.tmp.{}.{}", resolved.to_string_lossy(), std::process::id(), nanos);
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)
+                .map_err(|e| format!("Cannot create sync temp file: {e}"))?;
+            f.write_all(&bytes).map_err(|e| format!("Write error: {e}"))?;
+            f.flush().map_err(|e| format!("Flush error: {e}"))?;
+            f.sync_all().map_err(|e| format!("Fsync error: {e}"))?;
+        }
+        if let Err(e) = std::fs::rename(&tmp_path, &resolved) {
+            let _ = std::fs::remove_file(&tmp_path);
+            drop(_lock_file);
+            #[cfg(windows)]
+            let _ = std::fs::remove_file(&lock_path);
+            return Err(format!("Atomic rename failed: {e}"));
+        }
+        let mod_ms = std::fs::metadata(&resolved)
+            .ok()
+            .and_then(|x| x.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        drop(_lock_file);
+        #[cfg(windows)]
+        let _ = std::fs::remove_file(&lock_path);
+        Ok(serde_json::json!({
+            "success": true,
+            "etag": format!("local_{}_{}", bytes.len(), mod_ms)
+        }))
+    })
+    .await
+    .map_err(|e| format!("Local sync byte write failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn sync_local_delete_file(file_path: String) -> Result<bool, String> {
+    tokio::task::spawn_blocking(move || {
+        let resolved = crate::commands::fs::authorize_write_path(&file_path, &["json", "gz", "md", "tmp"])?;
+        if !resolved.exists() {
+            return Ok(true);
+        }
+        std::fs::remove_file(&resolved).map_err(|e| format!("Failed removing sync file: {e}"))?;
+        Ok(true)
+    })
+    .await
+    .map_err(|e| format!("Local sync delete failed: {e}"))?
 }
 
 fn decode_base64_payload(b64: &str) -> Result<Vec<u8>, String> {
@@ -1984,5 +2558,33 @@ mod tests {
         );
         assert!(sanitize_webdav_content_type(Some("text/plain\r\nX-Injected: bad")).is_err());
         assert!(sanitize_webdav_content_type(Some("text/plain\0bad")).is_err());
+    }
+
+    #[test]
+    fn test_validate_sync_subpath_and_propfind_xml_parser() {
+        assert_eq!(
+            validate_sync_subpath("ll-sync-v3/replicas/act_abc.core.json.gz").unwrap(),
+            "ll-sync-v3/replicas/act_abc.core.json.gz"
+        );
+        assert!(validate_sync_subpath("../escape.json").is_err());
+        assert!(validate_sync_subpath("ll-sync-v3/.hidden.gz").is_err());
+        assert!(validate_sync_subpath("ll-sync-v3/a%2fb.json").is_err());
+
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+        <D:multistatus xmlns:D="DAV:">
+          <D:response>
+            <D:href>/dav/LindenLeaf/ll-sync-v3/replicas/</D:href>
+            <D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat>
+          </D:response>
+          <D:response>
+            <D:href>/dav/LindenLeaf/ll-sync-v3/replicas/act_pc%2D1.core.json.gz</D:href>
+            <D:propstat><D:prop><D:resourcetype/><D:getetag>"abc-123"</D:getetag><D:getcontentlength>4096</D:getcontentlength></D:prop></D:propstat>
+          </D:response>
+        </D:multistatus>"#;
+        let parsed = parse_webdav_propfind_xml(xml, "/dav/LindenLeaf/ll-sync-v3/replicas/", "ll-sync-v3/replicas");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0]["name"], "ll-sync-v3/replicas/act_pc-1.core.json.gz");
+        assert_eq!(parsed[0]["etag"], "abc-123");
+        assert_eq!(parsed[0]["size"], 4096);
     }
 }
