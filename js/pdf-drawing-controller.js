@@ -51,6 +51,7 @@ export class PdfDrawingController {
         this._pdfMutationQueue = new PdfDrawingMutationQueue()
         this._inFlightDrawingLoads = new Map()
         this._pdfPageStrokesCache = new Map()
+        this._pdfPageInkEdits = new Map()
         this._drawingPageGenerations = new Map()
         this._sessionGeneration = 0
     }
@@ -114,23 +115,13 @@ export class PdfDrawingController {
             const bookId = this.app.currentBookId
             const now = Date.now()
             for (const pIdx of targetPageIndices) {
-                this._clearPdfPageStrokesCache(bookId, pIdx)
-                const prefix = `${bookId}:${pIdx}`
-                const clearGen = this._drawingPageGenerations?.get(prefix) || 0
+                const key = this._getPdfDrawingCacheKey(bookId, pIdx, snapshot)
+                const basis = this._pdfPageInkEdits.get(key)
+                if (!basis) continue
+                this._pdfPageStrokesCache.set(key, [])
                 this._clearPageOverlayCanvases(pIdx)
-                this._enqueuePdfDrawingMutation(bookId, pIdx, snapshot, async () => {
-                    await db.clearPdfPageDrawing(bookId, pIdx, true, now, snapshot)
-                    if (this.app.currentBookId === bookId &&
-                        (this._drawingPageGenerations?.get(prefix) || 0) === clearGen) {
-                        const key = this._getPdfDrawingCacheKey(bookId, pIdx, snapshot)
-                        if (!this._pdfPageStrokesCache.has(key)) {
-                            this._pdfPageStrokesCache.set(key, [])
-                        }
-                        if (this.app.currentPdfPageIndex === pIdx) {
-                            this._currentPdfPageStrokes = this._pdfPageStrokesCache.get(key)
-                        }
-                    }
-                }).catch(err => console.warn('[PdfDrawing] Clear mutation error:', err))
+                this._queueInkGesture(bookId, pIdx, snapshot, activeSession, basis,
+                    observation => db.clearPdfPageDrawing(bookId, pIdx, true, now, snapshot, observation))
             }
             if (activeSession && !activeSession.isCurrent()) return
             this.app.dialogs.showToast(isTwoPage ? t('pdfInk.clearedSpread') : t('pdfInk.clearedPage'), 'delete')
@@ -144,6 +135,7 @@ export class PdfDrawingController {
         this.pdfDrawTool = null
         this._currentPdfPageStrokes = null
         this._pdfPageStrokesCache.clear()
+        this._pdfPageInkEdits.clear()
         this._drawingPageGenerations.clear()
         this._inFlightDrawingLoads.clear()
         this.setPdfOverlayDrawingActive(false)
@@ -248,6 +240,7 @@ export class PdfDrawingController {
         for (const k of Array.from(this._pdfPageStrokesCache.keys())) {
             if (k === prefix || k.startsWith(`${prefix}:`)) {
                 this._pdfPageStrokesCache.delete(k)
+                this._pdfPageInkEdits.delete(k)
             }
         }
     }
@@ -255,6 +248,31 @@ export class PdfDrawingController {
     _enqueuePdfDrawingMutation(bookId, pageIdx, snapshot, task) {
         if (!this._pdfMutationQueue) this._pdfMutationQueue = new PdfDrawingMutationQueue()
         return this._pdfMutationQueue.enqueue(bookId, pageIdx, task)
+    }
+
+    _queueInkGesture(bookId, pageIdx, snapshot, session, basis, commit) {
+        const key = this._getPdfDrawingCacheKey(bookId, pageIdx, snapshot)
+        const next = {}
+        const stillVisible = () => this._pdfPageInkEdits.get(key) === next &&
+            this.app.currentBookId === bookId && (!session || session.isCurrent())
+        next.pending = this._enqueuePdfDrawingMutation(bookId, pageIdx, snapshot, async () => {
+            const observed = basis.pending ? await basis.pending : basis.observation
+            const saved = await commit(observed)
+            if (stillVisible()) {
+                this._pdfPageInkEdits.set(key, { observation: saved.observation })
+                this._pdfPageStrokesCache.set(key, saved.strokes)
+                if (this.app.currentPdfPageIndex === pageIdx) this._currentPdfPageStrokes = saved.strokes
+                await this.redrawPdfPageOverlay()
+            }
+            return saved.ownObservation
+        })
+        this._pdfPageInkEdits.set(key, next)
+        next.pending.catch(error => {
+            console.warn('[PdfDrawing] Ink mutation error:', error)
+            if (!stillVisible()) return
+            this._clearPdfPageStrokesCache(bookId, pageIdx)
+            this.redrawPdfPageOverlay().catch(redrawError => console.warn('[PdfDrawing] Ink redraw error:', redrawError))
+        })
     }
 
     _clearPageOverlayCanvases(pageIdx) {
@@ -314,27 +332,27 @@ export class PdfDrawingController {
         const sessionGeneration = this._sessionGeneration
 
         let strokes
-        if (this._pdfPageStrokesCache.has(key)) {
+        if (this._pdfPageInkEdits.has(key)) {
             strokes = this._pdfPageStrokesCache.get(key)
         } else {
-            await this._pdfMutationQueue?.waitForPage?.(bookId, pageIdx)
+            await this._pdfMutationQueue.waitForPage(bookId, pageIdx).catch(error => console.warn('[PdfDrawing] Previous edit failed:', error))
             if (sessionGeneration !== this._sessionGeneration) return
             if (session && !session.isCurrent()) return
             if (this.app.currentBookId !== bookId) return
             if ((this._drawingPageGenerations?.get(prefix) || 0) !== startGen) return
 
-            if (this._pdfPageStrokesCache.has(key)) {
+            if (this._pdfPageInkEdits.has(key)) {
                 strokes = this._pdfPageStrokesCache.get(key)
             } else {
                 if (!this._inFlightDrawingLoads) this._inFlightDrawingLoads = new Map()
                 let loadPromise = this._inFlightDrawingLoads.get(key)
                 if (!loadPromise) {
-                    loadPromise = db.getPdfPageDrawing(bookId, pageIdx, snapshot).finally(() => {
+                    loadPromise = db.observePdfPageDrawing(bookId, pageIdx, snapshot).finally(() => {
                         if (this._inFlightDrawingLoads.get(key) === loadPromise) this._inFlightDrawingLoads.delete(key)
                     })
                     this._inFlightDrawingLoads.set(key, loadPromise)
                 }
-                const drawingRecord = await loadPromise
+                const { record: drawingRecord, observation } = await loadPromise
                 if (sessionGeneration !== this._sessionGeneration) return
                 if (session && !session.isCurrent()) return
                 if (this.app.currentBookId !== bookId) return
@@ -344,22 +362,12 @@ export class PdfDrawingController {
                     return
                 }
 
-                if (this._pdfPageStrokesCache.has(key)) {
-                    const currentCache = this._pdfPageStrokesCache.get(key) || []
-                    const diskStrokes = drawingRecord?.strokes || []
-                    const existingKeys = new Set(currentCache.map(s => s.id || JSON.stringify(s.points?.[0])))
-                    const missing = []
-                    for (const ds of diskStrokes) {
-                        const dKey = ds.id || JSON.stringify(ds.points?.[0])
-                        if (!existingKeys.has(dKey)) {
-                            missing.push(ds)
-                        }
-                    }
-                    if (missing.length) currentCache.unshift(...missing)
-                    strokes = currentCache
+                if (this._pdfPageInkEdits.has(key)) {
+                    strokes = this._pdfPageStrokesCache.get(key)
                 } else {
                     strokes = drawingRecord?.strokes || []
                     this._pdfPageStrokesCache.set(key, strokes)
+                    this._pdfPageInkEdits.set(key, { observation })
                 }
             }
         }
@@ -672,28 +680,13 @@ export class PdfDrawingController {
             const snapshot = owner?.snapshot || this.app._currentSnapshot || {}
             const isSameActiveSession = Boolean(bookId && (!session || session.isCurrent()) && this.app.currentBookId === bookId)
 
-            if (commit && strokeToSave && strokeToSave.points.length > 0 && isSameActiveSession) {
+            if (commit && strokeToSave && strokeToSave.points.length > 0 && isSameActiveSession && owner?.basis) {
                 const strokes = this._getOrInitPageStrokes(bookId, pageIdx, snapshot)
                 const isNoOpEraser = strokeToSave.tool === 'eraser' && strokes.every(s => !s || s.tool === 'eraser')
                 if (!isNoOpEraser) {
                     strokes.push(strokeToSave)
-                    this._enqueuePdfDrawingMutation(bookId, pageIdx, snapshot, async () => {
-                        let nextStrokes = null
-                        if (typeof db.appendPdfDrawingStroke === 'function') {
-                            const res = await db.appendPdfDrawingStroke(bookId, pageIdx, strokeToSave, snapshot)
-                            nextStrokes = res?.strokes || null
-                        } else {
-                            const drawingRecord = await db.getPdfPageDrawing(bookId, pageIdx, snapshot)
-                            const existingStrokes = drawingRecord?.strokes || []
-                            existingStrokes.push(strokeToSave)
-                            await db.savePdfPageDrawing(bookId, pageIdx, existingStrokes, snapshot)
-                            nextStrokes = existingStrokes
-                        }
-                        if (session && !session.isCurrent()) return
-                        if (nextStrokes && this.app.currentBookId === bookId && this.app.currentPdfPageIndex === pageIdx) {
-                            this._currentPdfPageStrokes = nextStrokes
-                        }
-                    }).catch(err => console.warn('[PdfDrawing] Save mutation error:', err))
+                    this._queueInkGesture(bookId, pageIdx, snapshot, session, owner.basis,
+                        observation => db.appendPdfDrawingStroke(bookId, pageIdx, strokeToSave, snapshot, observation))
                 }
 
                 const baseCtx = baseCanvas.getContext('2d')
@@ -726,6 +719,10 @@ export class PdfDrawingController {
             if (!this.pdfDrawTool || !this.app.currentBookId) return
             if (e.pointerType === 'mouse' && e.button !== 0) return
             if (activePointerId != null) return
+            const bookId = this.app.currentBookId
+            const snapshot = this.app._currentSnapshot || {}
+            const basis = this._pdfPageInkEdits.get(this._getPdfDrawingCacheKey(bookId, pageIdx, snapshot))
+            if (!basis) return
 
             e.preventDefault()
             e.stopPropagation()
@@ -738,13 +735,11 @@ export class PdfDrawingController {
             lastDrawnPointIndex = 0
             isDrawing = true
             strokeOwner = {
-                bookId: this.app.currentBookId,
-                snapshot: this.app._currentSnapshot || {},
+                bookId, snapshot, basis,
                 session: readerSession || this.app._activeSession
             }
             const [nx, ny] = getCoords(e)
             currentStroke = {
-                id: `stroke_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`,
                 tool: this.pdfDrawTool,
                 color: this.pdfDrawColor,
                 width: this.pdfDrawWidth,

@@ -1430,7 +1430,7 @@ test('EP-SCK+ Locks: acquireSyncLock enforces mutual exclusion & releases on err
 // =========================================================================
 // 7. Atomic IDB v13 Upgrade, Façade, Rollback, Stale Tokens, Receive/ACK, Endpoint Switch
 // =========================================================================
-test('EP-SCK+ Repository & db.js Façade: v13 upgrade, rollback, stale tokens, projection, ACK, endpoint switch', async () => {
+test('EP-SCK+ Repository & db.js Façade: v14 upgrade, rollback, stale tokens, projection, ACK, endpoint switch', async () => {
     const prevIdb = globalThis.indexedDB
     // Pre-seed a v12 database with legacy string-keyed deleted_records
     const fakeIdb = makeFakeIndexedDB({
@@ -1567,11 +1567,13 @@ test('EP-SCK+ Repository & db.js Façade: v13 upgrade, rollback, stale tokens, p
         const noteCandidates = fieldValues(finalHlState, 'note').map(x => x.value).sort()
         assert.deepEqual(noteCandidates, ['local concurrent edit', 'remote sibling'])
 
-        // 4. appendPdfDrawingStroke atomic single-tx append + commonBaseIds
+        // 4. Atomic append retains both gestures and their recorded order.
         const dRes1 = await dbMod.appendPdfDrawingStroke('book_1', 3, { id: 'stk1', tool: 'pen', points: [[0, 0]] }, { blobRevision: 'rev1' })
         const dRes2 = await dbMod.appendPdfDrawingStroke('book_1', 3, { id: 'stk2', tool: 'marker', points: [[1, 1]] }, { blobRevision: 'rev1' })
-        assert.deepEqual(dRes1.strokes.map(s => s.id), ['stk1'])
-        assert.deepEqual(dRes2.strokes.map(s => s.id), ['stk1', 'stk2'])
+        assert.match(dRes1.strokes[0].id, /^[0-9a-f]{32}:1$/)
+        assert.deepEqual(dRes2.strokes.map(s => [s.id, s.tool, s.points]), [
+            [dRes1.strokes[0].id, 'pen', [[0, 0]]], [dRes1.strokes[0].id.replace(/:1$/, ':2'), 'marker', [[1, 1]]]
+        ])
 
         // 5. freezeLaneSnapshot -> persistFrozenPending -> concurrent edit preserves dirty rev after ackPending!
         const frozen = await repo.freezeLaneSnapshot('main')

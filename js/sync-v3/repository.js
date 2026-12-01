@@ -33,6 +33,7 @@ import {
     makeTagDefKey,
     makeTranslationKey
 } from './domain.js'
+import { checkedInkEvents, InkEventWriter, needInkEvents, unionInkEvents } from './ink.js'
 
 export const V3_STORE_NAMES = Object.freeze([
     'sync_entities',
@@ -40,7 +41,9 @@ export const V3_STORE_NAMES = Object.freeze([
     'sync_pending',
     'sync_objects',
     'sync_meta',
-    'content_blocks'
+    'content_blocks',
+    'sync_events',
+    'sync_event_promotions'
 ])
 
 export const CANONICAL_TOMB_TYPES = Object.freeze({
@@ -71,6 +74,18 @@ export function generateCsprngId128() {
         return globalThis.crypto.randomUUID().replace(/-/g, '')
     }
     throw new Error('CSPRNG unavailable for EP-SCK+ identity generation')
+}
+
+export function upgradeDbToV14(db, upgradeTx, oldVersion) {
+    upgradeDbToV13(db, upgradeTx, oldVersion)
+    if (!db.objectStoreNames.contains('sync_events')) {
+        const events = db.createObjectStore('sync_events', { keyPath: 'key' })
+        events.createIndex('byPromotedPage', ['promotedEpoch', 'event.pageKey'])
+    }
+    if (!db.objectStoreNames.contains('sync_event_promotions')) {
+        const promotions = db.createObjectStore('sync_event_promotions', { keyPath: 'id' })
+        promotions.createIndex('byEndpoint', ['libraryId', 'endpointGeneration'])
+    }
 }
 
 /**
@@ -150,6 +165,29 @@ function idbReq(req) {
     })
 }
 
+const promotionId = (core, key) => canonicalJson([core.libraryId, core.endpointGeneration, core.epoch, key])
+
+export async function readInkEvents(store, keys) {
+    const entries = await Promise.all([...keys].map(key => idbReq(store.get(key))))
+    return new Map(entries.filter(Boolean).map(({ key, event }) => [key, event]))
+}
+
+async function saveInkEvents(store, events, G = new Map(), epoch = null) {
+    const stored = await Promise.all([...events.keys()].map(key => idbReq(store.get(key))))
+    const existing = new Map(stored.filter(Boolean).map(row => [row.key, row]))
+    for (const [key, event] of events) {
+        const old = existing.get(key)
+        if (old && canonicalJson(old.event) !== canonicalJson(event)) return key
+    }
+    for (const [key, event] of events) {
+        const old = existing.get(key)
+        if (G.has(key) || !old) {
+            store.put({ ...old, key, event, ...(G.has(key) && { promotedEpoch: epoch }) })
+        }
+    }
+    return null
+}
+
 function runIdbTx(db, storeNames, mode, executor) {
     return new Promise((resolve, reject) => {
         const available = storeNames.filter(s => db.objectStoreNames.contains(s))
@@ -224,6 +262,11 @@ export class SyncRepository {
 
     get streamId() {
         return this._processStreamId
+    }
+
+    createInkEvent(pageKey, stroke) {
+        this._inkEventWriter ??= new InkEventWriter(generateCsprngId128())
+        return this._inkEventWriter.create(pageKey, stroke)
     }
 
     async ensureMeta(options = {}) {
@@ -323,7 +366,8 @@ export class SyncRepository {
             return { applied: 0, skipped: true }
         }
         const extraStores = Array.isArray(options.extraStores) ? options.extraStores : []
-        const storeNames = Array.from(new Set(['sync_entities', 'sync_dirty', 'sync_meta', ...extraStores]))
+        const storeNames = Array.from(new Set(['sync_entities', 'sync_dirty', 'sync_meta', ...extraStores,
+            ...(options.inkEvents ? ['sync_events'] : [])]))
 
         return await runIdbTx(db, storeNames, 'readwrite', tx => this._mutateInTx(tx, operations, options))
     }
@@ -334,6 +378,10 @@ export class SyncRepository {
         const metaStore = tx.objectStore('sync_meta')
         const { core, actor } = await this._resolveWriterActorAndMeta(metaStore, options)
         const results = []
+        if (options.inkEvents) {
+            const conflict = await saveInkEvents(tx.objectStore('sync_events'), checkedInkEvents(options.inkEvents))
+            if (conflict) throw new Error(`Ink event ID has conflicting payloads: ${conflict}`)
+        }
 
         for (const op of operations) {
             const parsed = parseEntityKey(op.entityKey)
@@ -604,6 +652,7 @@ export class SyncRepository {
                 objectName: pendingInput.objectName,
                 bytes: pendingInput.bytes,
                 frozenDirtyRevs: pendingInput.frozenDirtyRevs || [],
+                promotedInkKeys: pendingInput.promotedInkKeys || [],
                 cover: pendingInput.cover || { mode: 'intervals', intervals: [] },
                 status: pendingInput.status || 'FROZEN',
                 purpose: pendingInput.purpose || 'data',
@@ -617,6 +666,32 @@ export class SyncRepository {
             core.pubSeqByLane[pendingInput.lane] = pendingInput.pubSeq
             metaStore.put(core)
             return record
+        })
+    }
+
+    async getInkPublicationInputs(stateMap, expected) {
+        const db = await this._openDb()
+        return await runIdbTx(db, ['sync_meta', 'sync_events', 'sync_event_promotions'], 'readonly', async tx => {
+            const core = await idbReq(tx.objectStore('sync_meta').get('core_meta'))
+            if (core.libraryId !== expected.libraryId || core.endpointGeneration !== expected.endpointGeneration ||
+                core.epoch !== expected.epoch) throw new Error('Synchronization scope changed while freezing ink')
+            const eventStore = tx.objectStore('sync_events')
+            const promotionStore = tx.objectStore('sync_event_promotions')
+            const needed = [...needInkEvents(stateMap).values()].flatMap(keys => [...keys])
+            const events = await readInkEvents(eventStore, needed)
+            const known = new Map()
+            for (const page of stateMap.keys()) {
+                const rows = await idbReq(eventStore.index('byPromotedPage').getAll([core.epoch, page]))
+                for (const row of rows) known.set(row.key, row.event)
+            }
+            const durablePromotions = new Set()
+            const candidates = [...new Set([...needed, ...known.keys()])]
+            const receipts = await Promise.all(candidates.map(key => idbReq(promotionStore.get(promotionId(core, key)))))
+            receipts.forEach((receipt, index) => {
+                if (receipt?.confirmed) durablePromotions.add(candidates[index])
+            })
+            for (const key of durablePromotions) known.delete(key)
+            return { events, durablePromotions, known }
         })
     }
 
@@ -636,7 +711,8 @@ export class SyncRepository {
         const db = await this._openDb()
         if (!db.objectStoreNames.contains('sync_entities')) return { appliedEntities: 0, equivocations: [], anomalies: [] }
         const extraStores = Array.isArray(options.extraStores) ? options.extraStores : []
-        const storeNames = Array.from(new Set(['sync_entities', 'sync_objects', 'sync_meta', ...extraStores]))
+        const storeNames = Array.from(new Set(['sync_entities', 'sync_objects', 'sync_meta', ...extraStores,
+            ...(decodedPacks.some(pack => pack?.ink) ? ['sync_events', 'sync_event_promotions'] : [])]))
 
         return await runIdbTx(db, storeNames, 'readwrite', async tx => {
             const entStore = tx.objectStore('sync_entities')
@@ -655,12 +731,16 @@ export class SyncRepository {
             const equivocations = []
             const anomalies = []
             const updatedEntities = new Map()
+            const deferredInk = []
 
             for (const pack of decodedPacks) {
                 if (!pack || !pack.header || !pack.stateMap) continue
                 if (pack.header.libraryId !== core.libraryId || pack.header.epoch !== core.epoch) {
                     continue
                 }
+                const objId = canonicalJson([
+                    libraryId, endpointGen, pack.physicalId || pack.header.streamId, pack.header.lane, pack.header.pubSeq, pack.sha256
+                ])
                 let packFailedEquivocation = false
 
                 // Pre-check anomalies & join against current DB state
@@ -699,6 +779,38 @@ export class SyncRepository {
                     }
                 }
 
+                if (pack.ink) {
+                    if (packFailedEquivocation) continue
+                    const eventStore = tx.objectStore('sync_events')
+                    const promotionStore = tx.objectStore('sync_event_promotions')
+                    const payloads = unionInkEvents(new Map(pack.ink.G), pack.ink.I)
+                    const needed = [...needInkEvents(pack.stateMap).values()].flatMap(keys => [...keys])
+                    const external = needed.filter(key => !payloads.has(key))
+                    const receipts = await Promise.all(external.map(key => idbReq(promotionStore.get(promotionId(core, key)))))
+                    const waiting = external.filter((key, i) => !receipts[i]?.available)
+                    const conflict = await saveInkEvents(eventStore, payloads, waiting.length ? undefined : pack.ink.G, core.epoch)
+                    if (conflict) {
+                        equivocations.push({ packObject: pack.fileName, eventKey: conflict })
+                        continue
+                    }
+                    if (waiting.length) {
+                        objStore.put({ id: objId, libraryId, endpointGeneration: endpointGen, epoch: core.epoch,
+                            physicalId: pack.physicalId || null, fileName: pack.fileName || null, sha256: pack.sha256,
+                            lane: pack.header.lane, streamId: pack.header.streamId, pubSeq: pack.header.pubSeq,
+                            pendingAssets: pack.pendingAssets || [],
+                            canCompact: pack.canCompact,
+                            unresolvedInk: { header: pack.header, states: [...pack.stateMap],
+                                G: [...pack.ink.G.keys()], I: [...pack.ink.I.keys()], waiting } })
+                        deferredInk.push(objId)
+                        continue
+                    }
+                    for (const key of pack.ink.G.keys()) {
+                        const id = promotionId(core, key)
+                        const existing = await idbReq(promotionStore.get(id))
+                        if (!existing) promotionStore.put({ id, libraryId, endpointGeneration: endpointGen, available: true, confirmed: false })
+                    }
+                }
+
                 // Commit merged entities even if one entity in pack had equivocation (other valid entities merge;
                 // only mark object applied if zero equivocations on that pack!)
                 for (const [k, nextRec] of stagedForPack.entries()) {
@@ -708,14 +820,6 @@ export class SyncRepository {
                 }
 
                 if (!packFailedEquivocation) {
-                    const objId = canonicalJson([
-                        libraryId,
-                        endpointGen,
-                        pack.physicalId || pack.header.streamId,
-                        pack.header.lane,
-                        pack.header.pubSeq,
-                        pack.sha256
-                    ])
                     const previous = await idbReq(objStore.get(objId))
                     objStore.put({
                         id: objId,
@@ -731,6 +835,7 @@ export class SyncRepository {
                         schemaMajor: pack.header.schemaMajor,
                         schemaMinor: pack.header.schemaMinor,
                         canCompact: pack.canCompact,
+                        inkStandalone: pack.ink?.standalone,
                         pendingAssets: pack.pendingAssets || [],
                         sha256: pack.sha256,
                         cover: pack.header.cover,
@@ -750,18 +855,18 @@ export class SyncRepository {
             }
             metaStore.put(core)
 
-            if (typeof options.projectionWriter === 'function') {
+            if (typeof options.projectionWriter === 'function' && (updatedEntities.size || appliedPacks)) {
                 await options.projectionWriter(tx, updatedEntities, core)
             }
 
-            return { appliedEntities, appliedPacks, equivocations, anomalies, updatedEntities }
+            return { appliedEntities, appliedPacks, equivocations, anomalies, updatedEntities, deferredInk }
         })
     }
 
     async ackPending(pendingId, options = {}) {
         const db = await this._openDb()
         if (!db.objectStoreNames.contains('sync_pending')) return { acked: false }
-        return await runIdbTx(db, ['sync_pending', 'sync_dirty', 'sync_meta'], 'readwrite', async tx => {
+        return await runIdbTx(db, ['sync_pending', 'sync_dirty', 'sync_meta', 'sync_event_promotions'], 'readwrite', async tx => {
             const pendingStore = tx.objectStore('sync_pending')
             const dirtyStore = tx.objectStore('sync_dirty')
             const metaStore = tx.objectStore('sync_meta')
@@ -776,6 +881,15 @@ export class SyncRepository {
                 pending.endpointGeneration !== targetEp || targetEp !== core.endpointGeneration ||
                 (pending.epoch || core.epoch) !== core.epoch) {
                 return { acked: false, reason: 'endpoint_mismatch' }
+            }
+
+            if (pending.promotedInkKeys?.length) {
+                if (options.confirmedSha256 !== pending.sha256) return { acked: false, reason: 'unverified_promotion' }
+                const promotions = tx.objectStore('sync_event_promotions')
+                const ids = pending.promotedInkKeys.map(key => promotionId(core, key))
+                const rows = await Promise.all(ids.map(id => idbReq(promotions.get(id))))
+                if (rows.some(row => !row?.available)) return { acked: false, reason: 'unverified_promotion' }
+                for (const row of rows) promotions.put({ ...row, confirmed: true })
             }
 
             let clearedDirty = 0
@@ -801,7 +915,7 @@ export class SyncRepository {
         const nextEp = String(newEndpointGeneration || '').trim()
         if (!nextEp) throw new Error('Endpoint generation identifier required')
         const db = await this._openDb()
-        return await runIdbTx(db, ['sync_meta', 'sync_entities', 'sync_dirty', 'sync_pending', 'sync_objects'], 'readwrite', async tx => {
+        return await runIdbTx(db, ['sync_meta', 'sync_entities', 'sync_dirty', 'sync_pending', 'sync_objects', 'sync_event_promotions'], 'readwrite', async tx => {
             const metaStore = tx.objectStore('sync_meta')
             const entStore = tx.objectStore('sync_entities')
             const dirtyStore = tx.objectStore('sync_dirty')
@@ -820,6 +934,12 @@ export class SyncRepository {
             for (const o of oldObjs) objStore.delete(o.id)
             const oldDirty = await idbReq(dirtyStore.index('byLibraryEndpoint').getAll([core.libraryId, prevEp])) || []
             for (const d of oldDirty) dirtyStore.delete(d.key)
+
+            const promotionStore = tx.objectStore('sync_event_promotions')
+            for (const scope of [[core.libraryId, prevEp], [targetLibraryId, nextEp]]) {
+                const receipts = await idbReq(promotionStore.index('byEndpoint').getAll(scope))
+                for (const receipt of receipts) promotionStore.delete(receipt.id)
+            }
 
             core.endpointGeneration = nextEp
             core.libraryId = targetLibraryId
@@ -920,7 +1040,7 @@ export class SyncRepository {
 
     async projectAll(projectionStores, projectionWriter) {
         const db = await this._openDb()
-        return await runIdbTx(db, ['sync_entities', 'sync_meta', 'content_blocks', ...projectionStores], 'readwrite',
+        return await runIdbTx(db, [...new Set(['sync_entities', 'sync_meta', 'content_blocks', 'sync_events', ...projectionStores])], 'readwrite',
             async tx => {
                 const core = await idbReq(tx.objectStore('sync_meta').get('core_meta'))
                 return await projectionWriter(tx, null, core)
@@ -932,12 +1052,22 @@ export class SyncRepository {
         const db = await this._openDb()
         return await runIdbTx(db, V3_STORE_NAMES, 'readonly', async tx => {
             const read = name => idbReq(tx.objectStore(name).getAll())
-            const [entities, dirty, pending, objects, meta, blocks] = await Promise.all(V3_STORE_NAMES.map(read))
+            const [entities, dirty, pending, objects, meta, blocks, events] = await Promise.all(
+                V3_STORE_NAMES.slice(0, -1).map(read))
             const { installActor, actorHighWater, pubSeqByLane, ...library } = meta.find(record => record.key === 'core_meta')
             const active = row => recordEpoch(row) === library.epoch
             const current = row => active(row) && row.libraryId === library.libraryId && row.endpointGeneration === library.endpointGeneration
-            return { library, entities: entities.filter(active), dirty: dirty.filter(current),
-                pending: pending.filter(current), objects: objects.filter(current), blocks }
+            const activeEntities = entities.filter(active)
+            const activeObjects = objects.filter(current)
+            const needed = new Set([...needInkEvents(new Map(activeEntities.map(row => [row.key, row])), Number.MAX_SAFE_INTEGER)
+                .values()].flatMap(keys => [...keys]))
+            for (const row of activeObjects) {
+                if (!row.unresolvedInk) continue
+                for (const key of [...row.unresolvedInk.G, ...row.unresolvedInk.I]) needed.add(key)
+            }
+            return { library, entities: activeEntities, dirty: dirty.filter(current),
+                pending: pending.filter(current), objects: activeObjects, blocks,
+                events: events.filter(row => needed.has(row.key) || row.promotedEpoch === library.epoch) }
         })
     }
 
@@ -992,7 +1122,8 @@ export class SyncRepository {
                 backupName, epoch: core.epoch, createdAt: Date.now(),
                 entities: active, dirty: dirtyRows.filter(row => recordEpoch(row) === core.epoch),
                 pending: pendingRows.filter(row => recordEpoch(row) === core.epoch),
-                objects: objectRows.filter(row => recordEpoch(row) === core.epoch)
+                objects: objectRows.filter(row => recordEpoch(row) === core.epoch),
+                eventKeys: (snapshot.events || []).map(row => row.key)
             })
             core.epoch = epoch
             core.installActor = actor
@@ -1039,6 +1170,18 @@ export class SyncRepository {
             const unpublished = new Set(snapshot.dirty.map(row => row.entityKey))
             const rebasing = snapshot.library.epoch < core.epoch
             for (const block of snapshot.blocks) content.put(block)
+            const snapshotEvents = snapshot.events || []
+            const events = checkedInkEvents(snapshotEvents.map(row => row.event), Number.MAX_SAFE_INTEGER)
+            const retained = new Map(snapshotEvents.filter(row => row.promotedEpoch === core.epoch).map(row => [row.key, row.event]))
+            if (await saveInkEvents(tx.objectStore('sync_events'), events, retained, core.epoch)) {
+                throw new Error('Synchronization backup contains a conflicting ink event')
+            }
+            if (!rebasing && core.endpointGeneration === snapshot.library.endpointGeneration) {
+                const objects = tx.objectStore('sync_objects')
+                for (const row of snapshot.objects) {
+                    if (row.unresolvedInk && !await idbReq(objects.get(row.id))) objects.put(row)
+                }
+            }
             for (const source of snapshot.entities) {
                 const row = await idbReq(entities.get(source.key))
                 const existing = row && recordEpoch(row) === core.epoch ? row : null
@@ -1093,7 +1236,32 @@ export class SyncRepository {
             const lib = libraryId || core?.libraryId
             const ep = endpointGeneration || core?.endpointGeneration
             if (!lib || !ep) return []
-            return await idbReq(tx.objectStore('sync_objects').index('byLibraryEndpoint').getAll([lib, ep])) || []
+            const rows = await idbReq(tx.objectStore('sync_objects').index('byLibraryEndpoint').getAll([lib, ep])) || []
+            return rows.filter(row => !row.unresolvedInk)
+        })
+    }
+
+    async getReadyInkPacks(expected) {
+        const db = await this._openDb()
+        return await runIdbTx(db, ['sync_objects', 'sync_events', 'sync_event_promotions'], 'readonly', async tx => {
+            const rows = await idbReq(tx.objectStore('sync_objects').index('byLibraryEndpoint')
+                .getAll([expected.libraryId, expected.endpointGeneration])) || []
+            const events = tx.objectStore('sync_events')
+            const promotions = tx.objectStore('sync_event_promotions')
+            const packs = []
+            let waiting = 0
+            for (const row of rows) {
+                const deferred = row.unresolvedInk
+                if (row.epoch !== expected.epoch || !deferred) continue
+                const receipts = await Promise.all(deferred.waiting.map(key => idbReq(promotions.get(promotionId(expected, key)))))
+                if (receipts.some(receipt => !receipt?.available)) {
+                    waiting++
+                    continue
+                }
+                packs.push({ ...row, header: deferred.header, stateMap: new Map(deferred.states),
+                    ink: { G: await readInkEvents(events, deferred.G), I: await readInkEvents(events, deferred.I), standalone: false } })
+            }
+            return { packs, waiting }
         })
     }
 

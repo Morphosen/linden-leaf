@@ -2,6 +2,7 @@ import { acquireSyncLock } from './locks.js'
 import { decodePack, sha256Hex } from './codec.js'
 import { canonicalEntityKey, safeJsonParse, validateEntityState } from './kernel.js'
 import { getLaneForEntityKey } from './domain.js'
+import { checkedInkEvents, keyOfInkEvent, needInkEvents } from './ink.js'
 
 const format = 'linden-ep-sck-backup-v1'
 const MAX_BYTES = 128 * 1024 * 1024
@@ -48,6 +49,18 @@ export async function decodeAuthoritySnapshot(input) {
         }
         keys.add(row.key)
         validateEntityState(row)
+    }
+    const events = checkedInkEvents((snapshot.events || []).map(row => row.event), Number.MAX_SAFE_INTEGER)
+    if ((snapshot.events || []).some(row => row.key !== keyOfInkEvent(row.event))) throw new Error('Invalid ink event key in backup')
+    const needed = needInkEvents(new Map(snapshot.entities.map(row => [row.key, row])), MAX_BYTES / 128)
+    for (const ids of needed.values()) {
+        if ([...ids].some(key => !events.has(key))) throw new Error('Ink event payload omitted from synchronization backup')
+    }
+    for (const row of snapshot.objects) {
+        const pending = row.unresolvedInk
+        if (pending && (!Array.isArray(pending.states) || [...pending.G, ...pending.I].some(key => !events.has(key)))) {
+            throw new Error('Invalid unresolved ink pack in synchronization backup')
+        }
     }
     for (const frozen of snapshot.pending) {
         frozen.bytes = fromBase64(frozen.bytesBase64)

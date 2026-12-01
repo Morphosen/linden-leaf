@@ -123,7 +123,7 @@ export function isEntityTombstoned(state) {
  *   pure `pen` / `marker` appends (no `eraser`, no `clear`), projects deterministic union.
  * - If any concurrent branch contains `eraser` or `cleared`, flags conflict for explicit UI choice.
  */
-export function projectPdfDrawingBranches(branchCandidates = []) {
+function projectLegacyDrawingBranches(branchCandidates) {
     if (!branchCandidates || branchCandidates.length === 0) {
         return { strokes: [], conflict: false, branches: [] }
     }
@@ -202,6 +202,48 @@ export function projectPdfDrawingBranches(branchCandidates = []) {
         conflict: false,
         branches: ordered
     }
+}
+
+export function projectPdfDrawingBranches(branchCandidates = [], {
+    pageKey, events = new Map(), resolveStroke = stroke => stroke
+} = {}) {
+    const ordered = [...branchCandidates].sort((a, b) => a.actor < b.actor ? -1 : a.actor > b.actor ? 1 : a.seq - b.seq)
+    const legacy = branch => Array.isArray(branch.value?.strokes) ? branch.value.strokes : []
+    const checked = strokes => {
+        const resolved = strokes.filter(Boolean).map(resolveStroke)
+        return resolved.includes(null) ? null : resolved
+    }
+    if (ordered.every(branch => !isInkBranch(branch.value))) {
+        const result = projectLegacyDrawingBranches(ordered)
+        const strokes = checked(result.strokes)
+        return { ...result, strokes, rawStrokes: result.strokes, unresolved: !strokes,
+            observed: (result.conflict ? ordered.slice(0, 1) : ordered).map(({ actor, seq }) => [actor, seq]) }
+    }
+
+    const orders = ordered.map(branch => isInkBranch(branch.value)
+        ? [...iterateInkBranch(branch.value)].map(([writer, seq]) => inkEventKey(pageKey, writer, seq)) : null)
+    if (orders.some(order => order?.some(key => !events.has(key)))) return { unresolved: true, branches: ordered }
+    const projected = orders.includes(null)
+        ? { order: orders[0], conflictReason: 'concurrent_legacy_and_event' }
+        : mergeInkOrders(orders, events)
+    let raw = legacy(ordered[0])
+    let cleared = Boolean(ordered[0].value?.cleared)
+    if (projected.order) {
+        raw = []
+        cleared = false
+        for (const key of projected.order) {
+            const event = events.get(key)
+            if (event.kind === 'clear') {
+                raw.length = 0
+                cleared = true
+            } else raw.push(inkStroke(event))
+        }
+        cleared &&= raw.length === 0
+    }
+    const strokes = checked(raw)
+    return { ...projected, strokes, rawStrokes: raw, cleared, unresolved: !strokes, branches: ordered,
+        conflict: Boolean(projected.conflictReason),
+        observed: (projected.conflictReason ? ordered.slice(0, 1) : ordered).map(({ actor, seq }) => [actor, seq]) }
 }
 
 export function sanitizeSettingsForSync(raw) {
@@ -515,7 +557,11 @@ export function projectEntityMap(stateMap, options = {}) {
         } else if (kind === 'pdf_drawing') {
             const branchVals = fieldValues(state, 'branch')
             if (branchVals.length === 0) continue
-            const proj = projectPdfDrawingBranches(branchVals)
+            const proj = options.pdfInkProjections?.get(parsed.key) || projectPdfDrawingBranches(branchVals)
+            if (proj.unresolved) {
+                unresolved.push({ entityKey: parsed.key, reason: 'missing-ink-event' })
+                continue
+            }
             const versionKey = parsed.version || 'default'
             const pageIndex = Number(parsed.subkey) || 0
             if (proj.conflict) {
@@ -664,3 +710,4 @@ export function projectEntityMap(stateMap, options = {}) {
         orphanRecovery
     }
 }
+import { inkEventKey, inkStroke, isInkBranch, iterateInkBranch, mergeInkOrders } from './ink.js'

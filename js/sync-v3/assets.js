@@ -80,20 +80,35 @@ function walk(value, onReference) {
     return Object.fromEntries(Object.entries(value).map(([key, child]) => [key, walk(child, onReference)]))
 }
 
-export function collectAssetReferences(stateMap) {
+export function collectAssetReferences(stateMap, ink = null) {
     const refs = new Map()
+    const remember = (ref, value) => {
+        const old = refs.get(ref.digest)
+        if (old && (ref.kind !== old.kind || ref.size !== old.size)) throw new Error('Conflicting synchronization block references')
+        refs.set(ref.digest, ref)
+        return value
+    }
     for (const state of stateMap.values()) {
         for (const dot of state.P) {
             if (!dot[3].includes('"$ll3Block"')) continue
-            walk(safeJsonParse(dot[3]), (ref, value) => {
-                const old = refs.get(ref.digest)
-                if (old && (ref.kind !== old.kind || ref.size !== old.size)) throw new Error('Conflicting synchronization block references')
-                refs.set(ref.digest, ref)
-                return value
-            })
+            walk(safeJsonParse(dot[3]), remember)
+        }
+    }
+    for (const events of [ink?.G, ink?.I]) {
+        for (const event of events?.values() || []) {
+            const ref = reference(event.geometry)
+            if (ref) remember(ref, event.geometry)
         }
     }
     return Array.from(refs.values())
+}
+
+export function hydrateInkStroke(stroke, blocks) {
+    const ref = reference(stroke.points)
+    if (!ref) return stroke
+    const block = blocks.get(ref.digest)
+    if (!block || block.size !== ref.size || ref.kind !== 'points') return null
+    return { ...stroke, points: safeJsonParse(decoder.decode(block.bytes)) }
 }
 
 function hydrateState(state, field, restore) {

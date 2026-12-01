@@ -10,10 +10,13 @@ import { getLocale, isEnglish, t } from './i18n.js'
 import {
     SyncRepository,
     normalizeTombstoneTypeCanonical,
-    upgradeDbToV13
+    readInkEvents,
+    upgradeDbToV14
 } from './sync-v3/repository.js'
 import { canonicalJson, fieldValues, parseEntityKey } from './sync-v3/kernel.js'
-import { collectAssetReferences, hydrateDrawingState, hydrateNoteState, noteBlockReference, prepareDrawingStrokes, prepareNoteContent, readNoteContent } from './sync-v3/assets.js'
+import { collectAssetReferences, hydrateInkStroke, hydrateNoteState, noteBlockReference, prepareDrawingStrokes, prepareNoteContent, readNoteContent } from './sync-v3/assets.js'
+import { sha256Hex } from './sync-v3/codec.js'
+import { encodeInkBranch, isInkBranch, iterateInkBranch, makeInkEvent, needInkEvents } from './sync-v3/ink.js'
 import {
     isEntityTombstoned,
     makeBookKey,
@@ -37,7 +40,7 @@ import {
 } from './sync-v3/domain.js'
 
 const DB_NAME = 'UniversalReaderDB'
-const DB_VERSION = 13
+const DB_VERSION = 14
 
 const delStoreKey = (delStore, type, id) => {
     const cleanId = String(id)
@@ -268,7 +271,7 @@ export const openDB = () => {
             }
 
             // Store for Deletion Tombstones (Cloud Sync Deletion Propagation, v13 compound key [type, id])
-            upgradeDbToV13(db, e.target.transaction, e.oldVersion || 0)
+            upgradeDbToV14(db, e.target.transaction, e.oldVersion || 0)
 
             // Store for PDF Page Drawings & Marker Annotations
             if (!db.objectStoreNames.contains('pdf_drawings')) {
@@ -3289,60 +3292,19 @@ export const setBookLists = async (bookId, listIds) => {
 
 export const savePdfPageDrawing = async (bookId, pageIndex, strokes, versionMeta = {}) => {
     if (!bookId || pageIndex == null) return false
-    const prepared = await prepareDrawingStrokes(strokes)
-    const db = await openDB()
-    const { blobRevision = null, revisionOrigin = null, documentHash = null } = versionMeta
-    const drawingId = buildPdfDrawingKey(bookId, pageIndex, versionMeta)
-
-    return new Promise((resolve, reject) => {
-        const baseStores = db.objectStoreNames.contains('deleted_records')
-            ? ['pdf_drawings', 'deleted_records']
-            : ['pdf_drawings']
-        if (db.objectStoreNames.contains('content_blocks')) baseStores.push('content_blocks')
-        const storeNames = withSyncStores(db, baseStores)
-        const tx = db.transaction(storeNames, 'readwrite')
-        const store = tx.objectStore('pdf_drawings')
-        if (storeNames.includes('content_blocks')) {
-            for (const block of prepared.blocks) tx.objectStore('content_blocks').put(block)
-        }
-        const record = {
-            id: drawingId,
-            bookId,
-            pageIndex,
-            blobRevision,
-            revisionOrigin,
-            documentHash,
-            strokes: strokes || [],
-            syncStrokes: prepared.strokes,
-            updatedAt: Date.now()
-        }
-        store.put(record)
-        if (storeNames.includes('deleted_records')) {
-            const delStore = tx.objectStore('deleted_records')
-            delStore.delete(delStoreKey(delStore, 'pdf_drawing', drawingId))
-        }
-        defaultSyncRepo.enqueueMutationInTx(tx, [{
-            entityKey: makePdfDrawingKey(bookId, blobRevision || 'default', pageIndex),
-            patch: {
-                branch: ['put', {
-                    strokes: prepared.strokes,
-                    cleared: false,
-                    commonBaseIds: record.strokes.map(s => s?.id).filter(Boolean)
-                }]
-            }
-        }])
-        tx.oncomplete = () => resolve(true)
-        tx.onerror = () => reject(tx.error || new Error('Failed to save PDF drawing'))
-        tx.onabort = () => reject(tx.error || new Error('Transaction aborted saving drawing'))
-    })
+    await commitPdfInk(bookId, pageIndex, strokes, versionMeta, { reset: true })
+    return true
 }
 
 export const getPdfPageDrawing = async (bookId, pageIndex, versionMeta = {}) => {
     if (!bookId || pageIndex == null) return null
     const db = await openDB()
+    return readPdfDrawing(db.transaction('pdf_drawings', 'readonly'), bookId, pageIndex, versionMeta)
+}
+
+function readPdfDrawing(tx, bookId, pageIndex, versionMeta) {
     const { blobRevision = null, revisionOrigin = null, documentHash = null } = versionMeta
     return new Promise((resolve, reject) => {
-        const tx = db.transaction('pdf_drawings', 'readonly')
         const store = tx.objectStore('pdf_drawings')
 
         const verifyAndResolve = (record, allowCross = false) => {
@@ -3402,94 +3364,10 @@ export const getPdfPageDrawing = async (bookId, pageIndex, versionMeta = {}) => 
     })
 }
 
-export const clearPdfPageDrawing = async (bookId, pageIndex, recordTombstone = true, tombstoneTime = Date.now(), versionMeta = {}) => {
+export const clearPdfPageDrawing = async (bookId, pageIndex, recordTombstone = true, tombstoneTime = Date.now(), versionMeta = {}, observation = null) => {
     if (!bookId || pageIndex == null) return false
-    const db = await openDB()
-    const { blobRevision = null, revisionOrigin = null, documentHash = null } = versionMeta
-
-    return new Promise((resolve, reject) => {
-        const baseStores = recordTombstone && db.objectStoreNames.contains('deleted_records')
-            ? ['pdf_drawings', 'deleted_records']
-            : ['pdf_drawings']
-        const storeNames = withSyncStores(db, baseStores)
-        const tx = db.transaction(storeNames, 'readwrite')
-        const drawStore = tx.objectStore('pdf_drawings')
-        const delStore = (recordTombstone && storeNames.includes('deleted_records'))
-            ? tx.objectStore('deleted_records')
-            : null
-
-        const candidateKeys = new Set()
-        if (blobRevision) {
-            if (revisionOrigin) {
-                candidateKeys.add(`${bookId}_orig_${revisionOrigin}_rev_${blobRevision}_page_${pageIndex}`)
-            }
-            candidateKeys.add(`${bookId}_rev_${blobRevision}_page_${pageIndex}`)
-        }
-        candidateKeys.add(`${bookId}_page_${pageIndex}`)
-
-        if (typeof drawStore.openCursor === 'function') {
-            const req = drawStore.openCursor()
-            req.onsuccess = (e) => {
-                const cursor = e.target.result
-                if (cursor) {
-                    const key = String(cursor.key)
-                    const record = cursor.value
-                    const keyMatches = (key.startsWith(`${bookId}_`) && key.endsWith(`_page_${pageIndex}`)) || candidateKeys.has(key)
-                    const recordMatches = (record?.bookId === bookId && record?.pageIndex === pageIndex)
-
-                    if (keyMatches || recordMatches) {
-                        let shouldDelete = true
-                        if (documentHash || revisionOrigin || blobRevision) {
-                            const match = isContentIdentityMatching(record, { bookId, blobRevision, revisionOrigin, documentHash })
-                            if (!match.matches && match.status !== 'legacy_migrated') {
-                                shouldDelete = false
-                            }
-                        }
-                        if (shouldDelete) {
-                            cursor.delete()
-                            if (delStore) {
-                                putTombstoneRecord(delStore, {
-                                    id: key,
-                                    type: 'pdf_drawing',
-                                    deletedAt: tombstoneTime
-                                })
-                            }
-                        }
-                    }
-                    cursor.continue()
-                }
-            }
-            req.onerror = () => reject(req.error || new Error('Failed to cursor scan PDF drawings'))
-        } else {
-            const keysToDelete = []
-            if (blobRevision) {
-                if (revisionOrigin) {
-                    keysToDelete.push(`${bookId}_orig_${revisionOrigin}_rev_${blobRevision}_page_${pageIndex}`)
-                } else {
-                    keysToDelete.push(`${bookId}_rev_${blobRevision}_page_${pageIndex}`)
-                }
-            } else {
-                keysToDelete.push(`${bookId}_page_${pageIndex}`)
-            }
-            for (const k of keysToDelete) {
-                drawStore.delete(k)
-                if (delStore) {
-                    putTombstoneRecord(delStore, {
-                        id: k,
-                        type: 'pdf_drawing',
-                        deletedAt: tombstoneTime
-                    })
-                }
-            }
-        }
-        defaultSyncRepo.enqueueMutationInTx(tx, [{
-            entityKey: makePdfDrawingKey(bookId, blobRevision || 'default', pageIndex),
-            patch: { branch: ['put', { strokes: [], cleared: true }] }
-        }])
-        tx.oncomplete = () => resolve(true)
-        tx.onerror = () => reject(tx.error || new Error('Failed to clear PDF drawing'))
-        tx.onabort = () => reject(tx.error || new Error('Transaction aborted clearing drawing'))
-    })
+    const result = await commitPdfInk(bookId, pageIndex, [], versionMeta, { reset: true, recordTombstone, tombstoneTime, observation })
+    return observation ? result : true
 }
 
 export const clearPdfDrawingById = async (drawingId, recordTombstone = false, tombstoneTime = Date.now()) => {
@@ -3521,7 +3399,7 @@ export const getAllPdfDrawings = async () => {
         const tx = db.transaction('pdf_drawings', 'readonly')
         const store = tx.objectStore('pdf_drawings')
         const req = store.getAll()
-        req.onsuccess = () => resolve(req.result || [])
+        req.onsuccess = () => resolve((req.result || []).filter(row => !row.cleared || row.strokes?.length))
         req.onerror = () => reject(req.error || new Error('Failed to get all PDF drawings'))
     })
 }
@@ -5516,89 +5394,131 @@ export const acceptRemoteProgressToken = async (sessionOrToken, remotePositionEn
     return await defaultSyncRepo.acceptRemoteProgress(sessionOrToken, remotePositionEntry)
 }
 
-export const appendPdfDrawingStroke = async (bookId, pageIndex, stroke, versionMeta = {}) => {
+export const appendPdfDrawingStroke = async (bookId, pageIndex, stroke, versionMeta = {}, observation = null) => {
     if (!bookId || pageIndex == null || !stroke) return { saved: false, strokes: [] }
-    const prepared = await prepareDrawingStrokes([stroke])
+    return commitPdfInk(bookId, pageIndex, [stroke], versionMeta || {}, { observation })
+}
+
+export async function observePdfPageDrawing(bookId, pageIndex, versionMeta = {}) {
     const db = await openDB()
-    const { blobRevision = null, revisionOrigin = null, documentHash = null } = versionMeta || {}
-    const drawingId = buildPdfDrawingKey(bookId, pageIndex, versionMeta || {})
+    const pageKey = canonicalJson(makePdfDrawingKey(bookId, versionMeta.blobRevision || 'default', pageIndex))
+    const stores = ['pdf_drawings', 'sync_entities', 'sync_meta'].filter(name => db.objectStoreNames.contains(name))
+    const tx = db.transaction(stores, 'readonly')
+    const [record, entity, core] = await Promise.all([
+        readPdfDrawing(tx, bookId, pageIndex, versionMeta),
+        stores.includes('sync_entities') && idbReqAsync(tx.objectStore('sync_entities').get(pageKey)),
+        stores.includes('sync_meta') && idbReqAsync(tx.objectStore('sync_meta').get('core_meta'))
+    ])
+    const identity = { entityKey: pageKey, libraryId: core?.libraryId || 'linden', epoch: core?.epoch || 1 }
+    const saved = record?.inkObservation
+    if (saved?.entityKey === pageKey && saved.libraryId === identity.libraryId && saved.epoch === identity.epoch) {
+        return { record, observation: saved }
+    }
+    const syncStrokes = record?.syncStrokes || record?.strokes || []
+    const legacy = record?.bookId === bookId || !record ? fieldValues(entity?.P && (entity.epoch ?? 1) === identity.epoch
+        ? entity : { V: [], P: [] }, 'branch').filter(branch => !isInkBranch(branch.value)) : []
+    const projection = projectPdfDrawingBranches(legacy)
+    // A v13 projection has no token. Verify the on-screen value before
+    // adopting legacy dots. Newer or off-screen branches remain unobserved.
+    const matches = canonicalJson(syncStrokes) === canonicalJson(projection.strokes)
+    return { record, observation: { ...identity, sourceDrawingId: record?.bookId === bookId ? record.id : null,
+        observedDotsByField: { branch: matches ? projection.observed : [] }, syncStrokes } }
+}
 
-    return new Promise((resolve, reject) => {
-        const baseStores = db.objectStoreNames.contains('deleted_records')
-            ? ['pdf_drawings', 'deleted_records']
-            : ['pdf_drawings']
-        if (db.objectStoreNames.contains('content_blocks')) baseStores.push('content_blocks')
-        const storeNames = withSyncStores(db, baseStores)
-        const tx = db.transaction(storeNames, 'readwrite')
-        const drawStore = tx.objectStore('pdf_drawings')
-        if (storeNames.includes('content_blocks')) {
-            for (const block of prepared.blocks) tx.objectStore('content_blocks').put(block)
-        }
+async function migrateVisibleInk(pageKey, strokes, basis) {
+    const occurrences = new Map()
+    const encoder = new TextEncoder()
+    const firstDot = basis.observedDotsByField.branch[0] || ['legacy-local', 0]
+    return await Promise.all(strokes.filter(stroke => stroke?.points).map(async (stroke, index) => {
+        const identity = stroke.id ? ['stroke', stroke.id] : ['branch', firstDot, index]
+        const seed = canonicalJson([pageKey, 'legacy-ink', identity])
+        const seq = (occurrences.get(seed) || 0) + 1
+        occurrences.set(seed, seq)
+        const writer = (await sha256Hex(encoder.encode(seed))).slice(0, 32)
+        return makeInkEvent(pageKey, [writer, seq], stroke)
+    }))
+}
 
-        const candidates = []
-        if (blobRevision) {
-            if (revisionOrigin) candidates.push(`${bookId}_orig_${revisionOrigin}_rev_${blobRevision}_page_${pageIndex}`)
-            candidates.push(`${bookId}_rev_${blobRevision}_page_${pageIndex}`)
-        }
-        candidates.push(drawingId, `${bookId}_page_${pageIndex}`, `${bookId}_drawing_${pageIndex}`)
-        const uniqCandidates = Array.from(new Set(candidates))
+function pdfInkProjectionRecord(meta, projection, core, pageKey) {
+    const { bookId, pageIndex, ...identity } = meta
+    const id = buildPdfDrawingKey(bookId, pageIndex, identity)
+    const inkObservation = { entityKey: pageKey, libraryId: core.libraryId, epoch: core.epoch,
+        sourceDrawingId: id, observedDotsByField: { branch: projection.observed } }
+    const record = { id, bookId, pageIndex, ...identity, strokes: projection.strokes,
+        cleared: Boolean(projection.cleared), updatedAt: Date.now(), inkObservation }
+    if (projection.order) {
+        inkObservation.branch = encodeInkBranch(projection.order.map(key => JSON.parse(key).slice(1)))
+    } else {
+        record.syncStrokes = projection.rawStrokes || projection.strokes
+        inkObservation.syncStrokes = record.syncStrokes
+    }
+    return record
+}
 
-        let nextStrokes = [stroke]
-        const commitRecord = (existingRec) => {
-            const baseStrokes = Array.isArray(existingRec?.strokes) ? [...existingRec.strokes] : []
-            const commonBaseIds = baseStrokes.map(s => s?.id).filter(Boolean)
-            nextStrokes = [...baseStrokes, stroke]
-            const record = {
-                id: drawingId,
-                bookId,
-                pageIndex,
-                blobRevision,
-                revisionOrigin,
-                documentHash,
-                strokes: nextStrokes,
-                syncStrokes: [...(existingRec?.syncStrokes || baseStrokes), ...prepared.strokes],
-                updatedAt: Date.now()
-            }
-            drawStore.put(record)
-            if (storeNames.includes('deleted_records')) {
-                const delStore = tx.objectStore('deleted_records')
-                delStore.delete(delStoreKey(delStore, 'pdf_drawing', drawingId))
-            }
-            defaultSyncRepo.enqueueMutationInTx(tx, [{
-                entityKey: makePdfDrawingKey(bookId, blobRevision || 'default', pageIndex),
-                patch: {
-                    branch: ['put', {
-                        strokes: record.syncStrokes,
-                        cleared: false,
-                        commonBaseIds
-                    }]
-                }
-            }])
-        }
-
-        const readNext = (idx) => {
-            if (idx >= uniqCandidates.length) return commitRecord(null)
-            const req = drawStore.get(uniqCandidates[idx])
-            req.onsuccess = () => {
-                const rec = req.result
-                if (rec && isContentIdentityMatching(rec, { bookId, blobRevision, revisionOrigin, documentHash }).matches) {
-                    return commitRecord(rec)
-                }
-                readNext(idx + 1)
-            }
-            req.onerror = () => readNext(idx + 1)
-        }
-
-        readNext(0)
-        tx.oncomplete = () => resolve({ saved: true, strokes: nextStrokes })
-        tx.onerror = () => reject(tx.error || new Error('Failed to append PDF drawing stroke'))
-        tx.onabort = () => reject(tx.error || new Error('Transaction aborted appending PDF drawing stroke'))
+async function projectInkStateInTx(tx, pageKey, state) {
+    const states = new Map([[pageKey, state]])
+    const needed = needInkEvents(states).get(pageKey) || []
+    const events = await readInkEvents(tx.objectStore('sync_events'), needed)
+    const refs = collectAssetReferences(states, { I: events })
+    const blocks = new Map()
+    const content = tx.objectStore('content_blocks')
+    for (const { digest } of refs) {
+        const block = await idbReqAsync(content.get(digest))
+        if (block) blocks.set(digest, block)
+    }
+    return projectPdfDrawingBranches(fieldValues(state, 'branch'), {
+        pageKey, events, resolveStroke: stroke => hydrateInkStroke(stroke, blocks)
     })
+}
+
+async function commitPdfInk(bookId, pageIndex, strokes, versionMeta, options) {
+    const { blobRevision = null, revisionOrigin = null, documentHash = null } = versionMeta
+    const pageKey = canonicalJson(makePdfDrawingKey(bookId, blobRevision || 'default', pageIndex))
+    const observation = options.observation || (await observePdfPageDrawing(bookId, pageIndex, versionMeta)).observation
+    const existingIds = !options.reset && observation.branch ? [...iterateInkBranch(observation.branch)] : []
+    const legacy = await prepareDrawingStrokes(!options.reset && !observation.branch ? observation.syncStrokes : [])
+    const prepared = await prepareDrawingStrokes(strokes)
+    const events = await migrateVisibleInk(pageKey, legacy.strokes, observation)
+    if (options.reset) events.push(defaultSyncRepo.createInkEvent(pageKey, null))
+    for (const stroke of prepared.strokes) events.push(defaultSyncRepo.createInkEvent(pageKey, stroke))
+    const branch = encodeInkBranch([...existingIds, ...events.map(event => event.eventId)])
+    const patch = { branch: ['put', branch] }
+    let result
+    await defaultSyncRepo.mutate([{ entityKey: pageKey, patch, seenByField: observation.observedDotsByField }], {
+        token: observation, inkEvents: events, extraStores: ['pdf_drawings', 'deleted_records', 'content_blocks'],
+        projectionWriter: async (tx, [updated], core) => {
+            const content = tx.objectStore('content_blocks')
+            for (const block of [...prepared.blocks, ...legacy.blocks]) content.put(block)
+            let projection = await projectInkStateInTx(tx, pageKey, updated.state)
+            if (projection.unresolved) {
+                const [[actor, seq]] = updated.newDots
+                projection = await projectInkStateInTx(tx, pageKey, { ...updated.state,
+                    P: updated.state.P.filter(dot => dot[0] === actor && dot[1] === seq) })
+            }
+            if (projection.unresolved) throw new Error('PDF drawing events are missing from the local edit')
+            const record = pdfInkProjectionRecord({ bookId, pageIndex, blobRevision, revisionOrigin, documentHash }, projection, core, pageKey)
+            const drawStore = tx.objectStore('pdf_drawings')
+            const delStore = tx.objectStore('deleted_records')
+            drawStore.put(record)
+            if (projection.cleared) {
+                const previousId = observation.sourceDrawingId
+                if (previousId && previousId !== record.id) drawStore.delete(previousId)
+                if (options.recordTombstone) {
+                    for (const id of new Set([record.id, previousId].filter(Boolean))) {
+                        putTombstoneRecord(delStore, { id, type: 'pdf_drawing', deletedAt: options.tombstoneTime })
+                    }
+                }
+            } else delStore.delete(delStoreKey(delStore, 'pdf_drawing', record.id))
+            result = { saved: true, strokes: record.strokes, observation: record.inkObservation,
+                ownObservation: { ...record.inkObservation, branch, observedDotsByField: { branch: updated.newDots } } }
+        }
+    })
+    return result
 }
 
 export const V3_PROJECTION_STORES = Object.freeze([
     'books', 'highlights', 'bookmarks', 'custom_lists', 'pdf_drawings', 'chapter_translations',
-    'portals', 'reading_sessions', 'settings', 'content_blocks'
+    'portals', 'reading_sessions', 'settings', 'content_blocks', 'sync_events'
 ])
 
 export const getSyncOrphanRecovery = async () => await getSetting('syncV3OrphanRecovery', {
@@ -5743,10 +5663,14 @@ export const applyV3ProjectionsInTx = async (tx, _updatedEntities = null, _coreM
     const unresolvedDrawingIds = new Set()
     const blocks = new Map()
     const drawingBranches = new Map()
+    const inkStates = new Map(allEntRows.filter(row => row.kind === 'pdf_drawing').map(row => [row.key, row]))
+    const inkIds = [...needInkEvents(inkStates, Number.MAX_SAFE_INTEGER).values()].flatMap(keys => [...keys])
+    const inkEvents = tx.objectStoreNames.contains('sync_events')
+        ? await readInkEvents(tx.objectStore('sync_events'), inkIds) : new Map()
     if (tx.objectStoreNames.contains('content_blocks')) {
         const content = tx.objectStore('content_blocks')
         const withResources = new Map(allEntRows.filter(row => ['pdf_drawing', 'highlight'].includes(row.kind)).map(row => [row.key, row]))
-        for (const ref of collectAssetReferences(withResources)) {
+        for (const ref of collectAssetReferences(withResources, { I: inkEvents })) {
             const block = await idbReqAsync(content.get(ref.digest))
             if (block) blocks.set(ref.digest, block)
         }
@@ -5756,8 +5680,11 @@ export const applyV3ProjectionsInTx = async (tx, _updatedEntities = null, _coreM
         if (!row?.key) continue
         let state = { V: row.V, P: row.P }
         if (row.kind === 'pdf_drawing') {
-            drawingBranches.set(row.key, projectPdfDrawingBranches(fieldValues(state, 'branch')).strokes)
-            state = hydrateDrawingState(state, blocks)
+            const drawing = projectPdfDrawingBranches(fieldValues(state, 'branch'), {
+                pageKey: row.key, events: inkEvents, resolveStroke: stroke => hydrateInkStroke(stroke, blocks)
+            })
+            drawingBranches.set(row.key, drawing)
+            if (drawing.unresolved) state = null
         }
         if (row.kind === 'highlight') state = hydrateNoteState(state, blocks)
         if (!state) {
@@ -5785,7 +5712,7 @@ export const applyV3ProjectionsInTx = async (tx, _updatedEntities = null, _coreM
     }
 
     const proj = projectEntityMap(stateMap, {
-        requireSurvivingParent: options.requireSurvivingParent !== false
+        requireSurvivingParent: options.requireSurvivingParent !== false, pdfInkProjections: drawingBranches
     })
     proj.unresolved.push(...missingResources.map(entityKey => ({ entityKey, reason: 'missing-content-block' })))
     const unresolvedKeys = new Set(proj.unresolved.map(item => item.entityKey).filter(Boolean))
@@ -5890,21 +5817,11 @@ export const applyV3ProjectionsInTx = async (tx, _updatedEntities = null, _coreM
         for (const d of proj.pdfDrawings) {
             const vMeta = d.versionKey && d.versionKey !== 'default' ? { blobRevision: d.versionKey } : {}
             const drawingId = buildPdfDrawingKey(d.bookId, d.pageIndex, vMeta)
-            if (d.cleared && (!d.strokes || d.strokes.length === 0)) {
-                drawStore.delete(drawingId)
-                drawStore.delete(`${d.bookId}_page_${d.pageIndex}`)
-            } else {
-                activeDrawingIds.add(drawingId)
-                drawStore.put({
-                    id: drawingId,
-                    bookId: d.bookId,
-                    pageIndex: d.pageIndex,
-                    blobRevision: d.versionKey && d.versionKey !== 'default' ? d.versionKey : null,
-                    strokes: d.strokes || [],
-                    syncStrokes: drawingBranches.get(JSON.stringify(makePdfDrawingKey(d.bookId, d.versionKey, d.pageIndex))) || d.strokes || [],
-                    updatedAt: Date.now()
-                })
-            }
+            const key = canonicalJson(makePdfDrawingKey(d.bookId, d.versionKey, d.pageIndex))
+            const previous = await idbReqAsync(drawStore.get(drawingId))
+            activeDrawingIds.add(drawingId)
+            drawStore.put(pdfInkProjectionRecord({ bookId: d.bookId, pageIndex: d.pageIndex, ...vMeta,
+                documentHash: previous?.documentHash || null }, drawingBranches.get(key), _coreMeta, key))
         }
         if (options.pruneMissing && _coreMeta?.selectiveSync?.ink !== false) {
             const existingDrawings = await idbReqAsync(drawStore.getAll()) || []

@@ -1,11 +1,12 @@
 import { acquireSyncLock } from './locks.js'
-import { PackCodecError, SCHEMA_MAJOR, SCHEMA_MINOR, coverContainsObject, decodePack, encodePack, parsePackObjectName } from './codec.js'
+import { PackCodecError, SCHEMA_MAJOR, coverContainsObject, decodePack, encodePack, gzipCompressBytes, parsePackObjectName, supportsPackMinor } from './codec.js'
 import { assertEntityInLane } from './domain.js'
-import { canonicalJson, dominatesPackMap } from './kernel.js'
+import { canonicalJson, dominatesPackMap, joinPackMaps } from './kernel.js'
 import { VERIFIED_DELETE } from './transport.js'
 import { checkpointPlan, chooseCompactionBatch, compactionThreshold, deletionGrace, isDeletionWitness, progressBook } from './compactor.js'
 import { collectAssetReferences, fetchAssetReferences, uploadAssetReferences } from './assets.js'
 import { generateCsprngId128 } from './repository.js'
+import { INK_SCHEMA_MINOR, needInkEvents, planInkPublication } from './ink.js'
 
 const COLD_INTERVAL_MS = 20 * 60 * 1000
 const LANE_ORDER = ['main', 'hot', 'trans', 'ink']
@@ -37,13 +38,14 @@ export function findSlotConflicts(entries, previous = []) {
 
 export function isCovered(ref, witness, quarantined) {
     return witness.epoch === ref.epoch && witness.lane === ref.lane && witness.height > ref.height &&
-        witness.canCompact !== false && witness.schemaMajor === SCHEMA_MAJOR && witness.schemaMinor === SCHEMA_MINOR &&
+        witness.canCompact !== false && witness.schemaMajor === SCHEMA_MAJOR && supportsPackMinor(witness.lane, witness.schemaMinor) &&
+        (witness.lane !== 'ink' || witness.schemaMinor !== INK_SCHEMA_MINOR || witness.inkStandalone === true) &&
         coverContainsObject(witness.cover, ref, quarantined)
 }
 
 export class SyncV3Engine {
     constructor({ repo, store, projectionStores = [], projectionWriter = null, nativeCodec = null,
-        initialize = null, now = Date.now, mobile = false, lock = acquireSyncLock }) {
+        initialize = null, now = Date.now, mobile = false, lock = acquireSyncLock, inkPromotionPolicy }) {
         this.repo = repo
         this.store = store
         this.projectionStores = [...new Set([...projectionStores, 'content_blocks'])]
@@ -53,6 +55,7 @@ export class SyncV3Engine {
         this.now = now
         this.mobile = mobile
         this.lock = lock
+        this.inkPromotionPolicy = inkPromotionPolicy
         this.cache = new Map()
     }
 
@@ -121,7 +124,8 @@ export class SyncV3Engine {
         return raw.flatMap(ref => {
             const parsed = parsePackObjectName(ref.name)
             return parsed?.libraryId === context.core.libraryId && parsed.lane === lane ? [{ ...ref, ...parsed }] : []
-        }).sort((a, b) => b.height - a.height || a.name.localeCompare(b.name))
+        }).sort((a, b) => b.height - a.height || (lane === 'ink' ?
+            a.streamId.localeCompare(b.streamId) || a.pubSeq - b.pubSeq : a.name.localeCompare(b.name)))
     }
 
     async verifyPack(bytes, ref) {
@@ -130,7 +134,7 @@ export class SyncV3Engine {
         })
         for (const key of pack.stateMap.keys()) assertEntityInLane(key, ref.lane)
         let required
-        try { required = collectAssetReferences(pack.stateMap) } catch (error) {
+        try { required = collectAssetReferences(pack.stateMap, pack.ink) } catch (error) {
             throw new PackCodecError(error.message, 'INVALID_BLOB_REF')
         }
         const advertised = new Map(pack.header.blobs.map(blob => [blob.digest, blob]))
@@ -159,8 +163,12 @@ export class SyncV3Engine {
     }
 
     async applyPack(pack, context) {
+        if (pack.ink && !pack.canCompact) {
+            context.counts.deferred++
+            return false
+        }
         let pendingAssets = []
-        const required = collectAssetReferences(pack.stateMap).filter(blob => blob.kind !== 'book')
+        const required = collectAssetReferences(pack.stateMap, pack.ink).filter(blob => blob.kind !== 'book')
         if (required.length) {
             const { missing } = await fetchAssetReferences(this.repo, this.store, context.core, required, context.signal)
             pendingAssets = missing
@@ -195,7 +203,7 @@ export class SyncV3Engine {
             for (const ref of refs) {
                 if (ref.epoch < context.core.epoch) continue
                 const future = ref.epoch > context.core.epoch
-                if (!future && (digests.has(ref.sha256) || applied.some(w => isCovered(ref, w, context.quarantine)))) continue
+                if (!future && (digests.has(ref.sha256) || lane !== 'ink' && applied.some(w => isCovered(ref, w, context.quarantine)))) continue
                 const corruptCount = context.counts.corrupt.length
                 const pack = await this.readPack(ref, context)
                 if (!pack) {
@@ -210,11 +218,26 @@ export class SyncV3Engine {
                 }
                 if (await this.applyPack(pack, context)) {
                     digests.add(pack.sha256)
-                    applied.push({ ...pack.header, sha256: pack.sha256, canCompact: pack.canCompact })
+                    applied.push({ ...pack.header, sha256: pack.sha256, canCompact: pack.canCompact, inkStandalone: pack.ink?.standalone })
                 }
             }
             if (!needsRefresh || attempt > 0) break
             refs = await this.list(lane, context, true)
+        }
+        if (lane === 'ink') {
+            for (;;) {
+                const { packs, waiting } = await this.repo.getReadyInkPacks(context.core)
+                let progress = false
+                for (const pack of packs) {
+                    if (await this.applyPack(pack, context)) {
+                        progress = true
+                        applied.push({ ...pack.header, sha256: pack.sha256, canCompact: pack.canCompact, inkStandalone: false })
+                    }
+                }
+                if (progress) continue
+                context.counts.deferred += waiting + packs.length
+                break
+            }
         }
         if (needsRefresh) context.counts.deferred++
         return { refs: refs.filter(r => r.epoch === context.core.epoch), applied }
@@ -223,7 +246,7 @@ export class SyncV3Engine {
     async freezePack(lane, plan, context, { purpose = 'data', streamId = this.repo.streamId, byteBudget = Infinity, replacesId = null } = {}) {
         const meta = await this.repo.ensureMeta()
         const pubSeq = (meta.pubSeqByLane?.[lane] || 0) + 1
-        const refs = collectAssetReferences(plan.stateMap)
+        const refs = collectAssetReferences(plan.stateMap, plan.ink)
         const packed = await encodePack({ ...context.core, lane, streamId, pubSeq, ...plan, blobs: refs }, { nativeCodec: this.nativeCodec })
         if (packed.bytes.byteLength > byteBudget) return null
         if (refs.length) await uploadAssetReferences(this.repo, this.store, context.core, refs, context)
@@ -232,7 +255,8 @@ export class SyncV3Engine {
         return await this.repo.persistFrozenPending({
             ...context.core, lane, streamId, pubSeq, purpose, height: packed.header.height, cover: packed.header.cover,
             sha256: packed.sha256, objectName: packed.fileName, bytes: packed.bytes,
-            frozenDirtyRevs: plan.frozenDirtyRevs, remotePhysicalId, replacesId
+            frozenDirtyRevs: plan.frozenDirtyRevs, remotePhysicalId, replacesId,
+            promotedInkKeys: plan.ink ? [...plan.ink.G.keys()] : []
         })
     }
 
@@ -255,14 +279,14 @@ export class SyncV3Engine {
             const frozen = await this.verifyPack(pending.bytes, ref)
             const witness = await this.witnessFor(frozen, scan, context)
             if (witness && await this.applyPack(witness, context)) {
-                await this.repo.ackPending(pending.id, context.core)
-                return witness
+                const ack = await this.repo.ackPending(pending.id, { ...context.core, confirmedSha256: pending.sha256 })
+                return ack.acked ? witness : null
             }
             if (this.store.deletePolicy === VERIFIED_DELETE && pending.retryCount >= 2 &&
                 this.now() - pending.attemptedAt >= 30 * 60 * 1000 && pending.purpose === 'data') {
-                const { height, cover } = frozen.header
+                const { height, cover, schemaMinor } = frozen.header
                 const replacement = await this.freezePack(pending.lane, {
-                    height, cover, stateMap: frozen.stateMap, frozenDirtyRevs: pending.frozenDirtyRevs
+                    height, cover, schemaMinor, ink: frozen.ink, stateMap: frozen.stateMap, frozenDirtyRevs: pending.frozenDirtyRevs
                 }, context, { streamId: generateCsprngId128(), replacesId: pending.id })
                 return await this.publishPending(replacement, scan, context)
             }
@@ -279,7 +303,8 @@ export class SyncV3Engine {
         if (!confirmed) { context.counts.deferred++; return null }
         const verified = { ...await this.verifyPack(confirmed, ref), physicalId: physical.id, ref: physical }
         if (!await this.applyPack(verified, context)) return null
-        await this.repo.ackPending(pending.id, context.core)
+        const ack = await this.repo.ackPending(pending.id, { ...context.core, confirmedSha256: verified.sha256 })
+        if (!ack.acked) return null
         context.counts.published++
         return verified
     }
@@ -308,6 +333,13 @@ export class SyncV3Engine {
             let pending
             for (;;) {
                 try {
+                    if (lane === 'ink') {
+                        const { events, durablePromotions, known } = await this.repo.getInkPublicationInputs(plan.stateMap, context.core)
+                        const ink = await planInkPublication(plan.stateMap, events, durablePromotions, known,
+                            gzipCompressBytes, this.inkPromotionPolicy)
+                        if (!ink) { context.counts.deferred++; return }
+                        plan = { ...plan, ink, schemaMinor: INK_SCHEMA_MINOR }
+                    }
                     pending = await this.freezePack(lane, plan, context)
                     break
                 } catch (error) {
@@ -336,11 +368,36 @@ export class SyncV3Engine {
             if (pack?.canCompact) packs.push(pack)
         }
         if (packs.length < threshold) return
-        const plan = checkpointPlan(packs, context.quarantine, { crossBook: hot })
+        let plan = checkpointPlan(packs, context.quarantine, { crossBook: hot })
+        let byteBudget = selected.maxCompressedBytes
+        if (!plan && lane === 'ink') {
+            const merged = joinPackMaps(packs.map(pack => pack.stateMap), { quarantineOnEquivocation: true })
+            if (merged.equivocations.length) return
+            const needed = new Set([...needInkEvents(merged.stateMap).values()].flatMap(keys => [...keys]))
+            const removeProvided = pack => {
+                for (const map of [pack.ink?.G, pack.ink?.I]) for (const key of map?.keys() || []) needed.delete(key)
+            }
+            for (const pack of packs) removeProvided(pack)
+            const selectedNames = new Set(packs.map(pack => pack.fileName))
+            const donors = roots.filter(ref => live.has(ref.id + '\0' + ref.name) && !selectedNames.has(ref.name))
+                .sort((a, b) => b.height - a.height || b.size - a.size).slice(0, 64)
+            for (const ref of donors) {
+                if (!needed.size) break
+                if (ref.height > 0 && ref.size > 64 * 1024 && this.now() - (ref.modifiedAt || this.now()) < 30 * 60 * 1000) continue
+                const pack = await this.readPack(ref, context)
+                if (!pack?.canCompact) continue
+                const before = needed.size
+                removeProvided(pack)
+                if (needed.size === before) continue
+                packs.push(pack)
+                byteBudget += Math.floor(pack.compressedByteLength * 0.9)
+            }
+            if (!needed.size) plan = checkpointPlan(packs, context.quarantine)
+        }
         if (!plan) return
         try {
             const pending = await this.freezePack(lane, plan, context, {
-                purpose: 'checkpoint', byteBudget: selected.maxCompressedBytes
+                purpose: 'checkpoint', byteBudget
             })
             if (pending && await this.publishPending(pending, scan, context)) context.counts.compacted++
         } catch (error) {

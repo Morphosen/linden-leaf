@@ -12,6 +12,7 @@ import {
     safeJsonParse,
     validateEntityState
 } from './kernel.js'
+import { checkedInkEvents, INK_SCHEMA_MINOR, needInkEvents, unionInkEvents } from './ink.js'
 
 export const PACK_MAGIC = 'LL3'
 export const SCHEMA_MAJOR = 1
@@ -627,6 +628,27 @@ const KNOWN_ENVELOPE_KEYS = new Set([
     'lane', 'streamId', 'pubSeq', 'height', 'cover', 'blobs', 'state'
 ])
 
+export function supportsPackMinor(lane, minor) {
+    return minor === SCHEMA_MINOR || lane === 'ink' && minor === INK_SCHEMA_MINOR
+}
+
+function decodeInkEnvelope(wire, lane, schemaMinor, stateMap, limit = DEFAULT_PACK_LIMITS.maxRecords) {
+    const needed = lane === 'ink' ? needInkEvents(stateMap, limit) : new Map()
+    if (lane !== 'ink' || schemaMinor < INK_SCHEMA_MINOR) {
+        if (wire !== undefined || needed.size > 0) throw new PackCodecError('Unexpected ink event data for pack schema', 'INVALID_INK')
+        return null
+    }
+    if (!wire || Object.keys(wire).length !== 2) throw new PackCodecError('Missing ink event data', 'INVALID_INK')
+    const G = checkedInkEvents(wire.G, limit)
+    const I = checkedInkEvents(wire.I, limit - G.size)
+    for (const [key, event] of I) {
+        if (!needed.get(event.pageKey)?.has(key)) throw new PackCodecError('Unreferenced inline ink event', 'INVALID_INK')
+    }
+    const payloads = unionInkEvents(new Map(G), I)
+    const standalone = [...needed.values()].every(keys => [...keys].every(key => payloads.has(key)))
+    return { G, I, standalone }
+}
+
 export async function encodePack({
     libraryId,
     epoch,
@@ -639,6 +661,7 @@ export async function encodePack({
     stateMap,
     codec = 'runs',
     schemaMinor = SCHEMA_MINOR,
+    ink = null,
     extraMeta = null
 }, options = {}) {
     if (!SAFE_ASCII_ID_RE.test(libraryId || '')) {
@@ -683,6 +706,11 @@ export async function encodePack({
         blobs: cleanBlobs,
         state: encodePackState(stateMap, codec)
     }
+    if (ink) {
+        const sortedValues = map => [...map].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([, value]) => value)
+        envelope.ink = { G: sortedValues(ink.G), I: sortedValues(ink.I) }
+    }
+    decodeInkEnvelope(envelope.ink, lane, envelope.schemaMinor, stateMap)
 
     const rawText = canonicalJson(envelope)
     const rawBytes = new TextEncoder().encode(rawText)
@@ -845,9 +873,10 @@ export async function decodePack(bytes, options = {}) {
     }
 
     const stateMap = decodePackState(doc.state, limits)
+    const ink = decodeInkEnvelope(doc.ink, doc.lane, doc.schemaMinor, stateMap, limits.maxRecords)
     const unknownFields = {}
     for (const [k, v] of Object.entries(doc)) {
-        if (!KNOWN_ENVELOPE_KEYS.has(k)) {
+        if (!KNOWN_ENVELOPE_KEYS.has(k) && (k !== 'ink' || doc.schemaMinor > INK_SCHEMA_MINOR)) {
             unknownFields[k] = v
         }
     }
@@ -856,7 +885,7 @@ export async function decodePack(bytes, options = {}) {
         sha256: actualSha256,
         compressedByteLength: u8.byteLength,
         rawByteLength: rawBytes.byteLength,
-        canCompact: doc.schemaMinor === SCHEMA_MINOR && Object.keys(unknownFields).length === 0,
+        canCompact: supportsPackMinor(doc.lane, doc.schemaMinor) && Object.keys(unknownFields).length === 0,
         header: {
             magic: doc.magic,
             schemaMajor: doc.schemaMajor,
@@ -870,6 +899,7 @@ export async function decodePack(bytes, options = {}) {
             cover,
             blobs
         },
+        ink,
         unknownFields,
         stateMap
     }
