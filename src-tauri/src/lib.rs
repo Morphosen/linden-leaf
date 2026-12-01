@@ -187,6 +187,10 @@ pub fn run() {
             app.manage(AiState::default());
             app.manage(CompanionState::default());
             app.manage(SiwcState::default());
+            match SearchDb::open(app.path().app_cache_dir().ok()) {
+                Ok(index) => { app.manage(index); }
+                Err(error) => eprintln!("[Search] Native index unavailable: {error}"),
+            }
 
             let args: Vec<String> = std::env::args().collect();
             let file_paths = extract_book_paths_from_args(&args);
@@ -322,6 +326,13 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             app_write_debug_log,
+            search_index_replace_book,
+            search_index_query,
+            search_index_remove_book,
+            search_index_prune,
+            opds_fetch_feed,
+            opds_download_book,
+            opds_fetch_cover,
             // Dialog & FS
             dialog_open_file,
             dialog_open_dict_file,

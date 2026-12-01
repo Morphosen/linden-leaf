@@ -11,6 +11,8 @@ pub mod ocr_models;
 pub mod txt_stream;
 pub mod android;
 pub mod security;
+pub mod search_db;
+pub mod opds;
 
 pub use dialog::*;
 pub use fs::*;
@@ -25,6 +27,8 @@ pub use ocr_models::*;
 pub use txt_stream::*;
 pub use android::*;
 pub use security::*;
+pub use search_db::*;
+pub use opds::*;
 
 /// Normalizes an optional locale string into `"en"` or `"zh-CN"`.
 /// Defaults to `"zh-CN"` when `locale` is `None`, empty, or unrecognized.

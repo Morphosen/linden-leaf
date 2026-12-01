@@ -1,7 +1,7 @@
 {
   "name": "linden-leaf",
   "productName": "Linden Leaf",
-  "version": "1.0.0",
+  "version": "1.2.0",
   "description": "Linden Leaf - Cross-platform eBook reader (Windows & Android)",
   "author": "Linden Leaf Contributors",
   "license": "GPL-3.0-or-later",
@@ -30,6 +30,7 @@
     "test:sync-v3:ink": "node --test scripts/test-sync-v3-ink-fusion.mjs",
     "test:sync-v3:browser": "node scripts/test-sync-v3-browser.mjs",
     "test:sync-chaos": "node scripts/test-sync-v3-chaos.mjs --rounds=10000",
+    "test:phase2": "node --test scripts/test-phase2-features.mjs",
     "verify": "node scripts/run-verify.mjs"
   },
   "devDependencies": {

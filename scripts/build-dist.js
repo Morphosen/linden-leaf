@@ -6,7 +6,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { execSync } = require('child_process');
+const { execFileSync } = require('child_process');
 const hashResources = process.env.LINDEN_SKIP_RESOURCE_HASH !== '1';
 
 const rootDir = path.resolve(__dirname, '..');
@@ -23,6 +23,9 @@ if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
 
 const requiredWhitelist = [
     'index.html',
+    'manifest.webmanifest',
+    'sw.js',
+    'offline-shell.js',
     'js',
     'css',
     'assets',
@@ -49,6 +52,36 @@ for (const item of requiredWhitelist) {
     } catch (err) {
         console.error(`[build-dist] FATAL: Cannot resolve realpath for ${item}:`, err);
         process.exit(1);
+    }
+}
+
+function validatePwa(root) {
+    const manifest = JSON.parse(fs.readFileSync(path.join(root, 'manifest.webmanifest'), 'utf8'));
+    if (!manifest.name || manifest.start_url !== './' || manifest.scope !== './' || manifest.display !== 'standalone') {
+        throw new Error('Invalid offline app manifest');
+    }
+    const sizes = new Set();
+    for (const icon of manifest.icons) {
+        if (!/^\.\/assets\/[a-z0-9_-]+\.png$/i.test(icon.src) || icon.type !== 'image/png') throw new Error('Invalid app icon path');
+        const png = fs.readFileSync(path.join(root, icon.src));
+        if (png.toString('hex', 0, 8) !== '89504e470d0a1a0a' || png.length < 24) throw new Error('Invalid app icon');
+        const width = png.readUInt32BE(16);
+        const height = png.readUInt32BE(20);
+        if (icon.sizes !== `${width}x${height}` || width !== height) throw new Error('Incorrect app icon dimensions');
+        sizes.add(width);
+    }
+    if (![...sizes].some(size => size >= 192 && size < 512) || !sizes.has(512)) throw new Error('App manifest needs small and 512px icons');
+    const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
+    if (!html.includes('rel="manifest" href="./manifest.webmanifest"') || !html.includes('./js/pwa-register.js')) {
+        throw new Error('Offline app shell is not registered by index.html');
+    }
+}
+
+validatePwa(rootDir);
+let esbuild;
+if (process.argv.includes('--esbuild')) {
+    try { esbuild = require('esbuild'); } catch (error) {
+        throw new Error('The optional --esbuild mode needs a local esbuild installation', { cause: error });
     }
 }
 
@@ -112,6 +145,47 @@ for (const item of requiredWhitelist) {
     console.log(`[build-dist] Copied ${item} -> dist-tauri/${item}`);
 }
 
+function listFiles(dir, accept, prefix = dir) {
+    return fs.readdirSync(path.join(distDir, dir), { withFileTypes: true }).flatMap(entry => {
+        const file = `${prefix}/${entry.name}`;
+        if (entry.isDirectory()) return listFiles(`${dir}/${entry.name}`, accept, file);
+        return entry.isFile() && accept(file) ? [file] : [];
+    });
+}
+
+const jsFiles = listFiles('js', file => file.endsWith('.js'));
+const cssFiles = listFiles('css', file => file.endsWith('.css'));
+if (esbuild) {
+    // Keep all public module and worker paths stable for dynamic import and import.meta.url users.
+    for (const file of [...jsFiles, ...cssFiles]) {
+        const fullPath = path.join(distDir, file);
+        const loader = file.endsWith('.css') ? 'css' : 'js';
+        const result = esbuild.transformSync(fs.readFileSync(fullPath, 'utf8'), { loader, sourcefile: file, minify: true });
+        fs.writeFileSync(fullPath, result.code, 'utf8');
+    }
+    console.log('[build-dist] Compressed first-party JS and CSS with local esbuild');
+}
+
+const assets = listFiles('assets', file => /\.(?:css|png|svg|woff2)$/i.test(file));
+const readers = listFiles('foliate-js-main', file => {
+    if (/^foliate-js-main\/[^/]+\.js$/.test(file)) return !/\/(?:eslint|rollup)\.config\.js$/.test(file);
+    return /^foliate-js-main\/(?:ui|vendor)\/.+\.(?:js|mjs|css|wasm|bcmap|ttf|pfb|woff2|svg)$/.test(file);
+});
+const shellFiles = ['index.html', 'manifest.webmanifest', 'services/webdav.js', 'vendor/mammoth/mammoth.browser.min.js',
+    ...jsFiles, ...cssFiles, ...assets, ...readers].sort();
+const shellHash = crypto.createHash('sha256');
+let shellBytes = 0;
+for (const file of [...shellFiles, 'sw.js']) {
+    const data = fs.readFileSync(path.join(distDir, file));
+    shellBytes += data.byteLength;
+    shellHash.update(file + '\0').update(crypto.createHash('sha256').update(data).digest());
+}
+if (shellFiles.length > 768 || shellBytes > 40 * 1024 * 1024) throw new Error('Offline shell exceeds its asset budget');
+const shell = { revision: shellHash.digest('hex').slice(0, 24), files: shellFiles };
+fs.writeFileSync(path.join(distDir, 'offline-shell.js'), `self.LINDEN_OFFLINE_SHELL = ${JSON.stringify(shell)};\n`, 'utf8');
+validatePwa(distDir);
+console.log(`[build-dist] Offline shell ${shell.revision} includes ${shellFiles.length} files (${shellBytes} bytes)`);
+
 // Compute resource digest across all files copied to dist-tauri (excluding build-info itself)
 function hashDirectory(dir, baseDir = dir) {
     const entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -144,8 +218,10 @@ function runGit(args) {
     ];
     for (const gitBin of candidateGitPaths) {
         try {
-            return execSync(`"${gitBin}" ${args}`, { cwd: rootDir, stdio: ['pipe', 'pipe', 'ignore'] }).toString().trim();
-        } catch (e) {}
+            return execFileSync(gitBin, args, { cwd: rootDir, stdio: ['pipe', 'pipe', 'ignore'] }).toString().trim();
+        } catch (error) {
+            if (error.code !== 'ENOENT' && error.status == null) throw error;
+        }
     }
     return null;
 }
@@ -153,11 +229,11 @@ function runGit(args) {
 // Get git commit and dirty status
 let commitHash = 'dev-baseline';
 let isDirty = false;
-const rev = runGit('rev-parse --short HEAD');
+const rev = runGit(['rev-parse', '--short', 'HEAD']);
 if (rev) {
     commitHash = rev;
 }
-const status = runGit('status --porcelain');
+const status = runGit(['status', '--porcelain']);
 if (status !== null && status.length > 0) {
     isDirty = true;
     if (!commitHash.endsWith('-dirty')) {
@@ -165,11 +241,7 @@ if (status !== null && status.length > 0) {
     }
 }
 
-let pkgVersion = '1.0.0';
-try {
-    const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'));
-    pkgVersion = pkg.version || pkgVersion;
-} catch (e) {}
+const pkgVersion = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8')).version;
 
 const buildTimestamp = new Date().toISOString();
 const buildId = `ll-${pkgVersion}-${commitHash}-${Date.now().toString(36)}`;

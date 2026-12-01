@@ -19,6 +19,18 @@ export function translationIdentity(value) {
  * Robust linear scanner that recovers complete, closed JSON objects from a truncated JSON array.
  * Correctly distinguishes braces inside string literals vs real JSON structural delimiters.
  */
+/**
+ * @overload
+ * @param {string} text
+ * @param {{details: true}} options
+ * @returns {{items: object[], complete: boolean, closed: boolean} | null}
+ */
+/**
+ * @overload
+ * @param {string} text
+ * @param {{details?: false}} [options]
+ * @returns {object[] | null}
+ */
 export function parseTruncatedJsonArray(text, { details = false } = {}) {
   if (!text || typeof text !== 'string') return null;
   const trimmed = text.trim();
@@ -259,7 +271,8 @@ export class TranslationJobCoordinator {
     this.#active.wake?.();
   }
 
-  async run({ identity, chunks, request, commit, onProgress = () => {}, cooldownMs = 0, getCooldownRemainingMs = null }) {
+  async run({ identity, chunks, request, commit, onProgress = /** @type {(progress: object) => void} */ (() => {}),
+    cooldownMs = 0, getCooldownRemainingMs = null }) {
     if (this.busy) throw new Error('Translation task is still active');
     const snapshot = structuredClone(identity);
     const key = translationIdentity(snapshot);
@@ -270,8 +283,9 @@ export class TranslationJobCoordinator {
     if (ids.some(id => typeof id !== 'string' || !id) || new Set(ids).size !== ids.length)
       throw new Error('Invalid or duplicated paragraph IDs');
 
+    /** @type {(() => void) | undefined} */
     let resolveFinalize;
-    this.#finalizePromise = new Promise(resolve => { resolveFinalize = resolve; });
+    this.#finalizePromise = new Promise(resolve => { resolveFinalize = () => resolve(undefined); });
 
     const job = { sequence: ++this.#sequence, state: 'running', controller: new AbortController(), wake: null };
     this.#active = job;
@@ -355,7 +369,8 @@ export class TranslationJobCoordinator {
         }
         if (translated.length < chunk.length || inspected.diagnostic.recovered) {
           const damaged = inspected.diagnostic.recovered;
-          const code = damaged ? (diagnostic.arrayClosed ? 'invalid_json' : 'truncated_json') : 'missing_ids';
+          const arrayClosed = 'arrayClosed' in diagnostic && diagnostic.arrayClosed;
+          const code = damaged ? (arrayClosed ? 'invalid_json' : 'truncated_json') : 'missing_ids';
           throw translationError(code, damaged ? t('transJobError.damagedJsonPartial') : t('transJobError.missingIds'), diagnostic);
         }
       }
@@ -397,9 +412,12 @@ export const READER_OVERRIDE_ALLOWED_KEYS = [
 // A pure overlay. UI must edit the selected layer, never an effective merged object.
 export function resolveReaderSettings(globalSettings, bookOverride, allowedKeys = READER_OVERRIDE_ALLOWED_KEYS) {
   const result = structuredClone(globalSettings);
-  const isMobileRuntime = typeof window !== 'undefined' && (
-    Boolean(window.platformBridge?.isAndroid) ||
-    Boolean(window.mobileShell?.isMobileViewport?.()) ||
+  const runtime = typeof window !== 'undefined' ? /** @type {Window & {
+    platformBridge?: {isAndroid?: boolean}, mobileShell?: {isMobileViewport?: () => boolean}
+  }} */ (window) : null;
+  const isMobileRuntime = runtime && (
+    Boolean(runtime.platformBridge?.isAndroid) ||
+    Boolean(runtime.mobileShell?.isMobileViewport?.()) ||
     Boolean(typeof document !== 'undefined' && document.documentElement?.classList?.contains('is-mobile-viewport'))
   );
   for (const key of allowedKeys) {

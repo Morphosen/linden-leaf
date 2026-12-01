@@ -2910,6 +2910,34 @@ class PlatformBridge {
         return await this._normalizeBinaryArrayBuffer(await this._invokeTauri('fs_read_app_backup_snapshot', { name }));
     }
 
+    async searchIndexQuery(bookId, revision, version, terms) {
+        return this._invokeTauri('search_index_query', { bookId, revision, version, terms });
+    }
+
+    async searchIndexReplaceBook(bookId, revision, version, sections) {
+        return this._invokeTauri('search_index_replace_book', { bookId, revision, version, sections });
+    }
+
+    async searchIndexRemoveBook(bookId) {
+        return this._invokeTauri('search_index_remove_book', { bookId });
+    }
+
+    async searchIndexPrune(validIds) {
+        return this._invokeTauri('search_index_prune', { validIds });
+    }
+
+    async opdsFetchFeed(url) {
+        return this._invokeTauri('opds_fetch_feed', { url });
+    }
+
+    async opdsDownloadBook(url, extension) {
+        return this._normalizeBinaryArrayBuffer(await this._invokeTauri('opds_download_book', { url, extension }));
+    }
+
+    async opdsFetchCover(url) {
+        return this._normalizeBinaryArrayBuffer(await this._invokeTauri('opds_fetch_cover', { url }));
+    }
+
     // Legacy compatibility aliases on platformBridge
     get syncGetConfig() { return this.getSyncConfig.bind(this); }
     get syncSaveConfig() { return this.saveSyncConfig.bind(this); }

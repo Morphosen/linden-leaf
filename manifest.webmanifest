@@ -1,0 +1,15 @@
+{
+  "id": "./",
+  "name": "Linden Leaf",
+  "short_name": "Linden Leaf",
+  "description": "A local ebook library and reader. The web interface and local books are available offline after setup.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#f4efe7",
+  "theme_color": "#f4efe7",
+  "icons": [
+    { "src": "./assets/icon.png", "sizes": "256x256", "type": "image/png", "purpose": "any" },
+    { "src": "./assets/logo-leaf.png", "sizes": "512x512", "type": "image/png", "purpose": "any" }
+  ]
+}

@@ -60,13 +60,14 @@ async function withLocalLock(name, fn, ifAvailable) {
         if (ifAvailable) return { acquired: false, reason: 'busy_local' }
         await localLocks.get(name)
     }
+    /** @type {(() => void) | undefined} */
     let release
-    localLocks.set(name, new Promise(resolve => { release = resolve }))
+    localLocks.set(name, new Promise(resolve => { release = () => resolve(undefined) }))
     try {
         return { acquired: true, value: await fn({ assertHeld: async () => {} }) }
     } finally {
         localLocks.delete(name)
-        release()
+        release?.()
     }
 }
 

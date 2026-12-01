@@ -1,0 +1,19 @@
+{
+  "extends": "./jsconfig.json",
+  "compilerOptions": {
+    "checkJs": true,
+    "noEmit": true,
+    "noResolve": true,
+    "skipLibCheck": true,
+    "types": []
+  },
+  "include": [
+    "js/sync-v3/*.js",
+    "js/reading-data.js",
+    "js/document-identity.js",
+    "js/markdown-sidecar.js",
+    "js/txt-purifier.js",
+    "js/ocr-layout.js",
+    "js/translation-job-core.js"
+  ]
+}

@@ -205,7 +205,7 @@ function projectLegacyDrawingBranches(branchCandidates) {
 }
 
 export function projectPdfDrawingBranches(branchCandidates = [], {
-    pageKey, events = new Map(), resolveStroke = stroke => stroke
+    pageKey = null, events = new Map(), resolveStroke = stroke => stroke
 } = {}) {
     const ordered = [...branchCandidates].sort((a, b) => a.actor < b.actor ? -1 : a.actor > b.actor ? 1 : a.seq - b.seq)
     const legacy = branch => Array.isArray(branch.value?.strokes) ? branch.value.strokes : []

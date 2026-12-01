@@ -33,16 +33,16 @@ if (process.argv.includes('--check-runner')) {
     process.exit(found.length ? 1 : 0);
 }
 let failures = 0;
-function collectJsFiles(dir, prefix = '') {
+function collectFiles(dir, extension, prefix = '') {
     const out = [];
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
         const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
-        if (entry.isDirectory()) out.push(...collectJsFiles(path.join(dir, entry.name), rel));
-        else if (entry.name.endsWith('.js')) out.push(rel);
+        if (entry.isDirectory()) out.push(...collectFiles(path.join(dir, entry.name), extension, rel));
+        else if (entry.name.endsWith(extension)) out.push(rel);
     }
     return out.sort();
 }
-const files = collectJsFiles(path.join(root, 'js'));
+const files = collectFiles(path.join(root, 'js'), '.js');
 for (const file of files) {
     const ast = parse(fs.readFileSync(path.join(root, 'js', file), 'utf8'));
     for (const duplicate of duplicateMembers(ast)) {
@@ -60,7 +60,7 @@ for (const file of files) {
 }
 const pure = [
     'sync-model.js', 'book-metadata.js', 'reading-data.js', 'document-identity.js',
-    'sync-v3/kernel.js', 'sync-v3/codec.js', 'sync-v3/domain.js', 'sync-v3/compactor.js'
+    'sync-v3/kernel.js', 'sync-v3/codec.js', 'sync-v3/domain.js', 'sync-v3/compactor.js', 'sync-v3/ink.js'
 ];
 for (const file of pure) {
     const ast = parse(fs.readFileSync(path.join(root, 'js', file), 'utf8'));
@@ -69,6 +69,84 @@ for (const file of pure) {
             failures++;
             console.error(`[FAIL] pure model ${file} depends on ${node.source.value}`);
         }
+    }
+}
+
+// v1.2.0 file ceilings. Lower a ceiling when its file is reduced.
+const largeFileCeilings = {
+    'index.html': 3738,
+    'js/advanced-settings.js': 1932,
+    'js/ai-sidebar-controller.js': 2576,
+    'js/annotations-drawer-controller.js': 2632,
+    'js/app.js': 5506,
+    'js/bookshelf-controller.js': 3749,
+    'js/db.js': 5877,
+    'js/i18n-en.js': 3234,
+    'js/i18n-zh.js': 3234,
+    'js/mobile-shell.js': 3268,
+    'js/page-turn-controller.js': 2339,
+    'js/pdf-tools-controller.js': 1822,
+    'js/pdf-viewport.js': 5070,
+    'js/platformBridge.js': 2964,
+    'js/reader-appearance-controller.js': 2206,
+    'js/tts-player.js': 2028,
+    'css/desktop-ui.css': 3327,
+    'css/main.css': 11863,
+    'css/mobile-shell.css': 3991,
+    'src-tauri/src/commands/ai_companion.rs': 2292,
+    'src-tauri/src/commands/dictionary.rs': 2456,
+    'src-tauri/src/commands/fs.rs': 1532,
+    'src-tauri/src/commands/mupdf.rs': 2995,
+    'src-tauri/src/commands/sync.rs': 2800,
+};
+const sources = ['index.html', 'sw.js', ...files.map(file => `js/${file}`),
+    ...collectFiles(path.join(root, 'css'), '.css', 'css'),
+    ...collectFiles(path.join(root, 'services'), '.js', 'services'),
+    ...collectFiles(path.join(root, 'src-tauri/src'), '.rs', 'src-tauri/src')];
+for (const file of sources) {
+    const lines = fs.readFileSync(path.join(root, file), 'utf8').replace(/\r?\n$/, '').split(/\r?\n/).length;
+    const maxLines = largeFileCeilings[file] ?? 1500;
+    if (lines > maxLines) {
+        failures++;
+        console.error(`[structure] ${file} has ${lines} lines (ceiling ${maxLines}).`);
+    }
+}
+
+const ioLayer = /^(?:js\/(?:db|platformBridge|fulltext-search|syncEngine|storage-providers|backup-service|book-source|document-identity|import-queue|import-folder-controller|ocr-service|ocr-model-manager|opds-browser|pwa-register)\.js|js\/sync-v3\/.*\.js|services\/.*\.js|sw\.js)$/;
+const emptyCatchCeilings = {
+    'js/book-source.js': 1,
+    'js/db.js': 17,
+    'js/fulltext-search.js': 12,
+    'js/import-folder-controller.js': 6,
+    'js/import-queue.js': 6,
+    'js/ocr-model-manager.js': 2,
+    'js/ocr-service.js': 4,
+    'js/platformBridge.js': 13,
+    'js/storage-providers.js': 11,
+    'js/syncEngine.js': 1,
+    'js/sync-v3/codec.js': 1,
+    'js/sync-v3/repository.js': 1,
+    'services/webdav.js': 1,
+};
+function countEmptyCatches(ast) {
+    let count = 0;
+    function visit(node) {
+        if (!node?.type) return;
+        if (node.type === 'CatchClause' && node.body.body.length === 0) count++;
+        for (const child of Object.values(node)) {
+            if (Array.isArray(child)) child.forEach(visit);
+            else if (child?.type) visit(child);
+        }
+    }
+    visit(ast);
+    return count;
+}
+for (const file of sources.filter(file => ioLayer.test(file))) {
+    const emptyCatches = countEmptyCatches(parse(fs.readFileSync(path.join(root, file), 'utf8')));
+    const ceiling = emptyCatchCeilings[file] ?? 0;
+    if (emptyCatches > ceiling) {
+        failures++;
+        console.error(`[structure] ${file} has ${emptyCatches} empty catch blocks (ceiling ${ceiling}).`);
     }
 }
 (() => {

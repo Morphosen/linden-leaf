@@ -298,6 +298,18 @@ export function joinEntity(a, b) {
     return { V, P }
 }
 
+/**
+ * @overload
+ * @param {any[]} packs
+ * @param {{quarantineOnEquivocation: true}} options
+ * @returns {{stateMap: Map<string, ReturnType<typeof makeEntityState>>, equivocations: object[]}}
+ */
+/**
+ * @overload
+ * @param {any[]} [packs]
+ * @param {{quarantineOnEquivocation?: false}} [options]
+ * @returns {Map<string, ReturnType<typeof makeEntityState>>}
+ */
 export function joinPackMaps(packs = [], options = {}) {
     const quarantine = Boolean(options.quarantineOnEquivocation)
     const out = new Map()

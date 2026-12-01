@@ -163,12 +163,12 @@ export function purifyTxtContent(text, config = {}) {
     }
 
     for (const rule of customRules) {
-        const replacer = rule.isRegex ? rule.replace : () => rule.replace
+        const replace = text => rule.isRegex ? text.replace(rule.regex, rule.replace) : text.replace(rule.regex, () => rule.replace)
         if (rule.multiline) {
-            const joined = lines.join('\n').replace(rule.regex, replacer)
+            const joined = replace(lines.join('\n'))
             lines = joined.split('\n')
         } else {
-            lines = lines.map(line => (line.length > 4096 ? line : line.replace(rule.regex, replacer)))
+            lines = lines.map(line => (line.length > 4096 ? line : replace(line)))
         }
     }
 

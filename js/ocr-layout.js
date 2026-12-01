@@ -312,6 +312,7 @@ export function projectCharRects(rect, charTimesteps, effectiveTimesteps, isVert
     }
     const [x0, y0, x1, y1] = rect
     const denom = Math.max(1, effectiveTimesteps)
+    /** @type {Array<[number, number, number, number]>} */
     const out = []
 
     if (isVertical) {

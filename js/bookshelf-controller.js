@@ -80,6 +80,7 @@ export class BookshelfController {
             shelfSearch: document.getElementById('shelf-search'),
             btnClearShelfSearch: document.getElementById('btn-clear-shelf-search'),
             btnOpenCrossSearch: document.getElementById('btn-open-cross-search'),
+            btnOpenOpds: document.getElementById('btn-open-opds'),
             btnHeaderFavorite: document.getElementById('btn-header-favorite'),
             btnSortToggle: document.getElementById('btn-sort-toggle'),
             sortDropdownMenu: document.getElementById('sort-dropdown-menu'),
@@ -191,6 +192,13 @@ export class BookshelfController {
         if (this._bound) return
         this._bound = true;
         this.initShelfDelegatedListeners();
+        this.events.on(this.dom.btnOpenOpds, 'click', async () => {
+            if (!this.opdsBrowser) {
+                const { OpdsBrowser } = await import('./opds-browser.js')
+                this.opdsBrowser ??= new OpdsBrowser(this.app)
+            }
+            this.opdsBrowser.open()
+        })
         this.events.on(this.dom.btnHeaderFavorite, 'click', () => {
             if (this.shelfCategory === 'favorite') {
                 this.switchShelfCategory('all', { landOnShelf: true })

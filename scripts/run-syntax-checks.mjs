@@ -36,7 +36,9 @@ const files = collectJsRelPaths(path.join(root, 'js'), 'js')
     'foliate-js-main/paginator.js',
     'foliate-js-main/view.js',
     'foliate-js-main/epub.js',
-    'services/webdav.js'
+    'services/webdav.js',
+    'sw.js',
+    'offline-shell.js'
   ]);
 
 console.log('--- Single-Process Node Syntax Checks (vm.SourceTextModule) ---');

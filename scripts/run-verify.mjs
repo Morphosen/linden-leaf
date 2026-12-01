@@ -2,6 +2,7 @@
 // Unified cross-platform verification entrypoint for Linden Leaf (local dev & CI).
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
+import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -28,7 +29,19 @@ const steps = [
   { name: 'EP-SCK+ Sync v3 Core', args: ['--test', 'scripts/test-sync-v3-core.mjs'] },
   { name: 'EP-SCK+ PDF Ink Fusion', args: ['--test', 'scripts/test-sync-v3-ink-fusion.mjs'] },
   { name: 'EP-SCK+ Deterministic Chaos', args: ['scripts/test-sync-v3-chaos.mjs'] },
+  { name: 'Phase 2 Features', args: ['--test', 'scripts/test-phase2-features.mjs'] },
 ];
+
+let tscPath = process.env.LINDEN_TSC_PATH;
+if (!tscPath) {
+  try {
+    tscPath = createRequire(import.meta.url).resolve('typescript/bin/tsc');
+  } catch (error) {
+    if (error.code !== 'MODULE_NOT_FOUND') throw error;
+  }
+}
+if (tscPath) steps.push({ name: 'Core JavaScript Type Check', args: [tscPath, '-p', 'tsconfig.check.json'] });
+else console.log('[verify] Optional TypeScript compiler unavailable. Checked projects are configured by tsconfig.check.json.');
 
 const results = [];
 let failed = false;

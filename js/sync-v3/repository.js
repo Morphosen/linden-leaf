@@ -246,7 +246,7 @@ function buildEntityRecord(entityKey, state, prevRev = 0, extra = {}) {
 }
 
 export class SyncRepository {
-    constructor({ openDbFn, actorMode = 'normal', defaultLibraryId = null } = {}) {
+    constructor({ openDbFn = null, actorMode = 'normal', defaultLibraryId = null } = {}) {
         if (typeof openDbFn !== 'function') {
             throw new Error('SyncRepository requires openDbFn')
         }
@@ -254,6 +254,7 @@ export class SyncRepository {
         this._actorMode = actorMode === 'strict' ? 'strict' : 'normal'
         this._defaultLibraryId = defaultLibraryId
         this._queuedMutations = new WeakMap()
+        this._inkEventWriter = null
         // Transport streamId is ALWAYS ephemeral 128-bit CSPRNG per writer process!
         this._processStreamId = generateCsprngId128()
         // Strict-mode business actor is ephemeral per writer process (reused within same process)
@@ -1086,7 +1087,7 @@ export class SyncRepository {
         })
     }
 
-    async advanceEpoch(epoch, snapshot, { initialize = false, backupName } = {}) {
+    async advanceEpoch(epoch, snapshot, { initialize = false, backupName = null } = {}) {
         if (!backupName) throw new Error('A verified backup is required to advance the epoch')
         const db = await this._openDb()
         const actor = 'act_' + generateCsprngId128()

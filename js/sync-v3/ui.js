@@ -83,18 +83,19 @@ export class SyncV3Controls {
 
     bind(events) {
         const find = id => document.getElementById('sync-v3-' + id)
+        const checkbox = id => /** @type {HTMLInputElement} */ (find(id))
         const run = async task => {
             try { await task() } catch (error) {
                 if (error.name !== 'AbortError') this.dialogs.showToast(t('syncCtrl.syncFailedToast', { error: error.message }), 'error')
             }
         }
         for (const lane of ['trans', 'ink']) {
-            const input = find(lane)
+            const input = checkbox(lane)
             if (input) events.on(input, 'change', () => run(() => this.repo.setSyncOptions({ selectiveSync: { [lane]: input.checked } })))
         }
-        const cleanup = find('cleanup')
+        const cleanup = checkbox('cleanup')
         if (cleanup) events.on(cleanup, 'change', () => run(() => this.repo.setSyncOptions({ autoCleanup: cleanup.checked })))
-        const actor = find('actor')
+        const actor = /** @type {HTMLSelectElement} */ (find('actor'))
         if (actor) events.on(actor, 'change', () => run(() => this.repo.setActorMode(actor.value)))
         const actions = {
             export: () => this.exportBackup(),
@@ -107,7 +108,7 @@ export class SyncV3Controls {
             const button = find(id)
             if (button) events.on(button, 'click', () => run(handler))
         }
-        const file = find('restore')
+        const file = checkbox('restore')
         if (file) events.on(file, 'change', () => run(async () => {
             const selected = file.files?.[0]
             file.value = ''
@@ -119,16 +120,17 @@ export class SyncV3Controls {
         if (typeof indexedDB === 'undefined') return
         const core = await this.repo.ensureMeta()
         const find = id => document.getElementById('sync-v3-' + id)
+        const checkbox = id => /** @type {HTMLInputElement} */ (find(id))
         for (const lane of ['trans', 'ink']) {
-            const input = find(lane)
+            const input = checkbox(lane)
             if (input) input.checked = core.selectiveSync?.[lane] !== false
         }
-        const cleanup = find('cleanup')
+        const cleanup = checkbox('cleanup')
         if (cleanup) {
             cleanup.disabled = providerType === 'local_folder'
             cleanup.checked = !cleanup.disabled && core.autoCleanup !== false
         }
-        const actor = find('actor')
+        const actor = /** @type {HTMLSelectElement} */ (find('actor'))
         if (actor) actor.value = core.actorMode || 'normal'
         if (find('list')) find('list').hidden = !platformBridge.isTauri
     }

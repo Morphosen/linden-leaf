@@ -83,7 +83,10 @@
   <link rel="stylesheet" href="./css/main.css"/>
   <link rel="stylesheet" href="./css/desktop-settings.css"/>
   <link rel="stylesheet" href="./css/desktop-ui.css"/>
+  <link rel="stylesheet" href="./css/opds-browser.css"/>
   <link rel="icon" type="image/png" href="./assets/icon.png"/>
+  <link rel="manifest" href="./manifest.webmanifest"/>
+  <meta name="theme-color" content="#f4efe7"/>
 </head>
 <body>
   <div id="startup-loading" role="status" aria-live="polite"><span id="startup-loading-label" data-i18n="app.startupOpening">正在打开…</span><button id="startup-retry" type="button" data-i18n="app.startupReopen" hidden>重新打开</button></div>
@@ -226,6 +229,9 @@
               <button id="btn-open-cross-search" type="button" class="leaf-field-action header-cross-search-trigger" title="跨书全文检索" data-i18n-title="shelf.crossSearchTitle" data-i18n="shelf.crossSearchShort">全文</button>
             </div>
 
+            <button class="btn-header-action" type="button" id="btn-open-opds" title="OPDS 书源" data-i18n-title="opds.title" aria-label="OPDS 书源" data-i18n-aria-label="opds.title">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18 15 15 0 0 1 0-18Z"/></svg>
+            </button>
             <!-- Import Book Button -->
             <button class="btn-header-action" id="btn-import" title="添加图书" data-i18n-title="shelf.importTitle">
               <svg class="icon" viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
@@ -3712,7 +3718,21 @@
     </div>
   </div>
 
+  <dialog id="opds-dialog" class="opds-dialog" aria-labelledby="opds-heading">
+    <header class="opds-heading">
+      <h2 id="opds-heading" data-i18n="opds.title">OPDS 书源</h2>
+      <form method="dialog"><button class="btn-secondary-action" data-i18n="opds.close">关闭</button></form>
+    </header>
+    <form class="opds-form">
+      <button type="button" class="btn-secondary-action opds-back" disabled data-i18n="opds.back">返回</button>
+      <input class="opds-address" type="url" required autocomplete="off" placeholder="https://…" aria-label="书源地址" data-i18n-aria-label="opds.address"/>
+      <button class="btn-primary-action" type="submit" data-i18n="opds.open">打开</button>
+    </form>
+    <p class="opds-status" role="status" aria-live="polite"></p>
+    <div class="opds-results"></div>
+  </dialog>
   <script defer src="./services/webdav.js"></script>
   <script type="module" src="./js/app.js"></script>
+  <script type="module" src="./js/pwa-register.js"></script>
 </body>
 </html>

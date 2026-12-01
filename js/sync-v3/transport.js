@@ -1,5 +1,8 @@
 import { DEFAULT_PACK_LIMITS, parseBlobObjectName, sha256Hex } from './codec.js'
 
+/** @typedef {{signal?: AbortSignal, id?: string, fresh?: boolean}} ObjectStoreOptions */
+/** @typedef {RequestInit & {accept?: number[], withAuth?: boolean}} StoreRequestOptions */
+
 const MAX_BLOB_BYTES = 32 * 1024 * 1024
 const objectNamePattern = /^[a-z0-9][a-z0-9_.-]{0,240}$/
 const supportedLanes = new Set(['hot', 'main', 'trans', 'ink', 'assets'])
@@ -177,7 +180,7 @@ class FolderStore extends ScopedStore {
         return url
     }
 
-    request(method, path, options = {}) {
+    request(method, path, options = /** @type {StoreRequestOptions} */ ({})) {
         const { accept = [], signal = this.signal, ...init } = options
         return this.budget.run(async () => {
             const headers = new Headers(init.headers)
@@ -193,7 +196,7 @@ class FolderStore extends ScopedStore {
         })
     }
 
-    async list(lane, { signal } = {}) {
+    async list(lane, { signal } = /** @type {ObjectStoreOptions} */ ({})) {
         const path = this.path(lane)
         if (this.local || this.bridge.isTauri) {
             const data = await this.native(async () => checkedNative(this.local
@@ -227,7 +230,7 @@ class FolderStore extends ScopedStore {
         return files
     }
 
-    async get(lane, ref, { signal } = {}) {
+    async get(lane, ref, { signal } = /** @type {ObjectStoreOptions} */ ({})) {
         const path = this.path(lane, ref.name)
         if (this.local || this.bridge.isTauri) {
             const result = await this.native(async () => checkedNative(this.local
@@ -239,7 +242,7 @@ class FolderStore extends ScopedStore {
         return isMissing(response.status) ? null : await readBytes(response, lane)
     }
 
-    async put(lane, name, bytes, { signal } = {}) {
+    async put(lane, name, bytes, { signal } = /** @type {ObjectStoreOptions} */ ({})) {
         const path = this.path(lane, name)
         const ref = descriptor(name, path)
         if (this.local || this.bridge.isTauri) {
@@ -268,7 +271,7 @@ class FolderStore extends ScopedStore {
         return descriptor(name, path, { etag: response.headers.get('ETag') })
     }
 
-    async remove(lane, ref, { signal } = {}) {
+    async remove(lane, ref, { signal } = /** @type {ObjectStoreOptions} */ ({})) {
         if (this.local || lane === 'assets') throw new ObjectStoreError('This sync namespace is append-only')
         const path = this.path(lane, ref.name)
         if (ref.id !== path) throw new ObjectStoreError('Refusing deletion with a different WebDAV identity')
@@ -286,7 +289,7 @@ class OAuthStore extends ScopedStore {
         this.provider = provider
     }
 
-    async request(url, { accept = [], signal = this.signal, withAuth = true, ...options } = {}) {
+    async request(url, { accept = [], signal = this.signal, withAuth = true, ...options } = /** @type {StoreRequestOptions} */ ({})) {
         const headers = new Headers(options.headers)
         if (withAuth) {
             const auth = await this.provider.authenticate()
@@ -300,7 +303,7 @@ class OAuthStore extends ScopedStore {
 }
 
 class DriveStore extends OAuthStore {
-    async find(lane, name, { signal } = {}) {
+    async find(lane, name, { signal } = /** @type {ObjectStoreOptions} */ ({})) {
         this.path(lane, name ?? null)
         const prefix = 'll3-' + this.libraryId + '-e'
         const query = name ? "trashed = false and name = '" + requireName(name) + "'"
@@ -329,14 +332,14 @@ class DriveStore extends OAuthStore {
 
     list(lane, options) { return this.find(lane, null, options) }
 
-    async reserve(_lane, _name, { signal } = {}) {
+    async reserve(_lane, _name, { signal } = /** @type {ObjectStoreOptions} */ ({})) {
         const response = await this.request(this.provider.endpoint + '/files/generateIds?count=1&space=appDataFolder', { signal })
         const [id] = (await response.json()).ids || []
         if (!id) throw new ObjectStoreError('Google Drive did not reserve a file ID')
         return id
     }
 
-    async get(lane, ref, { signal } = {}) {
+    async get(lane, ref, { signal } = /** @type {ObjectStoreOptions} */ ({})) {
         const ids = ref.id ? [ref.id] : (await this.find(lane, ref.name, { signal })).map(file => file.id)
         const blob = !ref.id && lane === 'assets' ? parseBlobObjectName(ref.name) : null
         for (const id of ids) {
@@ -350,7 +353,7 @@ class DriveStore extends OAuthStore {
         return null
     }
 
-    async put(lane, name, bytes, { id, signal } = {}) {
+    async put(lane, name, bytes, { id, signal } = /** @type {ObjectStoreOptions} */ ({})) {
         this.path(lane, name)
         if (!id) throw new ObjectStoreError('Google Drive immutable create requires a reserved ID')
         const meta = { id, name, parents: ['appDataFolder'], mimeType: 'application/octet-stream', appProperties: { lindenLane: lane } }
@@ -371,7 +374,7 @@ class DriveStore extends OAuthStore {
         return ref
     }
 
-    async remove(lane, ref, { signal } = {}) {
+    async remove(lane, ref, { signal } = /** @type {ObjectStoreOptions} */ ({})) {
         if (lane === 'assets') throw new ObjectStoreError('The asset namespace is append-only')
         if (!ref.id) throw new ObjectStoreError('Google Drive deletion requires a physical file ID')
         await this.request(this.provider.endpoint + '/files/' + encodeURIComponent(ref.id), {
@@ -425,7 +428,7 @@ class OneDriveStore extends OAuthStore {
         return id
     }
 
-    async list(lane, { signal, fresh = false } = {}) {
+    async list(lane, { signal, fresh = false } = /** @type {ObjectStoreOptions} */ ({})) {
         const id = await this.folder(lane, false, signal)
         if (!id) return []
         const path = this.provider.endpoint + '/me/drive/items/' + encodeURIComponent(id)
@@ -471,7 +474,7 @@ class OneDriveStore extends OAuthStore {
         return url
     }
 
-    async get(lane, ref, { signal } = {}) {
+    async get(lane, ref, { signal } = /** @type {ObjectStoreOptions} */ ({})) {
         const parent = this.provider.endpoint + '/me/drive/items/'
         const folder = ref.id ? null : await this.folder(lane, false, signal)
         if (!ref.id && !folder) return null
@@ -489,7 +492,7 @@ class OneDriveStore extends OAuthStore {
         return isMissing(download.status) ? null : await readBytes(download, lane)
     }
 
-    async put(lane, name, bytes, { signal } = {}) {
+    async put(lane, name, bytes, { signal } = /** @type {ObjectStoreOptions} */ ({})) {
         const folder = await this.folder(lane, true, signal)
         const path = this.provider.endpoint + '/me/drive/items/' + encodeURIComponent(folder) + ':/' + encodeURIComponent(requireName(name))
         const existing = await this.graph(path, { signal, accept: [404] })
@@ -520,7 +523,7 @@ class OneDriveStore extends OAuthStore {
         throw new ObjectStoreError('OneDrive did not confirm immutable creation')
     }
 
-    async remove(lane, ref, { signal } = {}) {
+    async remove(lane, ref, { signal } = /** @type {ObjectStoreOptions} */ ({})) {
         if (lane === 'assets') throw new ObjectStoreError('The asset namespace is append-only')
         if (!ref.id) throw new ObjectStoreError('OneDrive deletion requires a physical item ID')
         await this.graph(this.provider.endpoint + '/me/drive/items/' + encodeURIComponent(ref.id), {
@@ -533,7 +536,7 @@ class OneDriveStore extends OAuthStore {
 const budgets = new Map()
 
 export function createObjectStore(type, config, provider, bridge, {
-    libraryId, fetchFn = globalThis.fetch?.bind(globalThis), signal, now = Date.now
+    libraryId = undefined, fetchFn = globalThis.fetch?.bind(globalThis), signal = undefined, now = Date.now
 } = {}) {
     const options = { libraryId, fetchFn, signal }
     if (type === 'google_drive') return new DriveStore(provider, options)

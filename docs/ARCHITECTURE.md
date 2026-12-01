@@ -1,6 +1,13 @@
 # Linden Leaf：模块职责与验证入口
 
-当前跨平台（Windows x64 & Android arm64）版本为 1.0.0。Windows 端以 Tauri + MuPDF（支持可选双页多线程渲染）为 PDF 主路径，PDF.js 为同一驱动接口下的备用后端；Android Release 包内置 PDF.js（默认）与 MuPDF 双引擎并支持原位切换；流式电子书统一使用 Foliate。`app.js` 负责界面编排，不应重新实现持久化、内容判等或合并算法。
+当前源码版本为 1.2.0，原生目标包括 Windows x64 与 Android arm64。Windows 的 PDF 主路径使用 Tauri + MuPDF，支持可选的双页多线程渲染，PDF.js 提供备用后端。Android 可在默认 PDF.js 和 MuPDF 之间切换。流式电子书由 Foliate 打开，`app.js` 负责界面编排。
+
+## 桌面搜索、书源和离线 Web
+
+- 桌面全库搜索先按图书内容版本查询 FTS5，随后沿用现有 JavaScript 代码计算命中和定位。`search_index.db` 位于应用缓存目录，由一条独占、互斥的 WAL 连接管理，可从 IndexedDB 和本地图书重建。Web 端沿用 JavaScript 搜索。
+- 原生 OPDS 支持公开 HTTPS 目录、Atom 与 JSON 馈送，以及可直接取得的书籍链接。下载沿用书架导入队列。Web 端支持本地文件导入。
+- 发布目录通过 `node scripts/build-dist.js` 生成。在 HTTPS 或 localhost 上完成首次在线加载后，注册的 Service Worker 可离线重开书架和浏览器拥有的本地图书。浏览器存储按站点和配置文件隔离。云同步、在线 AI 和远程书源需要相应服务，MuPDF、原生文件授权与本地 FTS5 需要原生应用。
+- `node scripts/build-dist.js --esbuild` 可用本机安装的 esbuild 压缩第一方脚本与样式。源码类型检查使用 `tsconfig.check.json`，完整验证会使用本地 TypeScript，或 `LINDEN_TSC_PATH` 指定的编译器。
 
 ## 修改一个功能时应到哪里
 

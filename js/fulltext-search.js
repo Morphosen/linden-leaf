@@ -5,6 +5,7 @@
 import * as db from './db.js'
 import { escapeHTML } from './ui-format.js'
 import { t } from './i18n.js'
+import { platformBridge } from './platformBridge.js'
 
 export { escapeHTML }
 
@@ -181,6 +182,7 @@ export function extractCleanTextFromDoc(doc) {
 export class FullTextSearchEngine {
     constructor(options = {}) {
         this.db = options.db || db
+        this.bridge = options.bridge || platformBridge
         this.index = new Map() // bookId -> { meta, sections: Array<{ id, sectionIndex, sectionTitle, location, text, tokens }> }
         this.maxConcurrent = 2
         this.maxCacheEntries = 200
@@ -626,7 +628,7 @@ export class FullTextSearchEngine {
         const queryTokens = isExactPhrase ? null : tokenizeText(q)
         const maxSnippetsToKeep = (previewLimit !== null && previewLimit !== undefined) ? Math.max(1, previewLimit) : ((limit === Infinity) ? Infinity : Math.max(1, limit))
 
-        for (const [bookId, entry] of this.index.entries()) {
+        for (const [bookId, entry] of (options.entries || this.index)) {
             if (bookIds && !bookIds.includes(bookId)) continue
             const bookTitle = entry.meta.title
 
@@ -729,7 +731,33 @@ export class FullTextSearchEngine {
         return results
     }
 
-    // Search all supported books with 100% full traversal and streaming callbacks
+    async _nativeShelfMatches(book, query, signal, entry = null) {
+        const revision = book.blobRevision || entry?.meta?.blobRevision
+        if (!this.bridge.isTauri || !revision || signal?.aborted) return null
+        const raw = (query || '').trim()
+        const exact = (raw.startsWith('"') && raw.endsWith('"') || raw.startsWith('“') && raw.endsWith('”')) && raw.length >= 2
+        const lower = (exact ? raw.slice(1, -1) : raw).trim().toLowerCase()
+        if (!lower) return []
+        const terms = exact || !lower.includes(' ') ? [lower] : lower.split(/\s+/).filter(Boolean)
+        try {
+            if (entry) {
+                const sections = entry.sections.map(({ tokens, ...section }) => ({
+                    foldedText: section.text.toLowerCase(), section: { ...section, tokens: [...tokens] }
+                }))
+                await this.bridge.searchIndexReplaceBook(book.id, revision, EXTRACTOR_VERSION, sections)
+            }
+            const rows = await this.bridge.searchIndexQuery(book.id, revision, EXTRACTOR_VERSION, terms)
+            if (!Array.isArray(rows)) return null
+            const sections = rows.map(section => ({ ...section, tokens: new Set(section.tokens) }))
+            const entries = [[book.id, { meta: { title: book.title }, sections }]]
+            return this.search(query, { entries, previewLimit: 3 })
+        } catch (error) {
+            console.warn('[FullTextSearch] Native index unavailable:', error)
+            return null
+        }
+    }
+
+    // Preserve streaming callbacks and JS snippet/location semantics for both indexes.
     async searchBooks(query, books, { signal, limit = Infinity, concurrency = this.maxConcurrent, onProgress = () => {}, onBookResult = null } = {}) {
         const supported = []
         const unsupportedBooks = []
@@ -772,9 +800,14 @@ export class FullTextSearchEngine {
                     const book = queue[queueIdx++]
                     if (!book) break
                     try {
-                        if (await this.indexBook(book.id, signal)) {
+                        let matches = await this._nativeShelfMatches(book, query, signal)
+                        if (matches === null && await this.indexBook(book.id, signal)) {
+                            const entry = this.index.get(book.id)
+                            matches = await this._nativeShelfMatches(book, query, signal, entry) ??
+                                this.search(query, { bookIds: [book.id], previewLimit: 3 })
+                        }
+                        if (matches !== null) {
                             if (signal?.aborted) return
-                            const matches = this.search(query, { bookIds: [book.id], previewLimit: 3 })
                             const totalHits = matches.totalHits != null ? matches.totalHits : matches.length
                             if (totalHits > 0) {
                                 for (let i = 0; i < matches.length; i++) {
@@ -1201,7 +1234,14 @@ export class FullTextSearchEngine {
                     }
                 }
             }
-        } catch (e) {}
+        } catch (error) {
+            console.warn('[FullTextSearch] Could not prune stored indexes:', error)
+        }
+        if (this.bridge.isTauri) {
+            try { await this.bridge.searchIndexPrune(validBookIds) } catch (error) {
+                console.warn('[FullTextSearch] Could not prune the native index:', error)
+            }
+        }
 
         return pruned
     }
@@ -1217,6 +1257,11 @@ export class FullTextSearchEngine {
     async invalidate(bookId) {
         if (!bookId) return
         this.index.delete(bookId)
+        if (this.bridge.isTauri) {
+            try { await this.bridge.searchIndexRemoveBook(bookId) } catch (error) {
+                console.warn('[FullTextSearch] Could not invalidate the native index:', error)
+            }
+        }
         try {
             if (this.db?.deleteBookSearchIndex) {
                 await this.db.deleteBookSearchIndex(bookId)
@@ -1227,13 +1272,7 @@ export class FullTextSearchEngine {
     }
 
     async removeBookIndex(bookId) {
-        if (!bookId) return
-        this.index.delete(bookId)
-        try {
-            if (this.db.deleteBookSearchIndex) {
-                await this.db.deleteBookSearchIndex(bookId)
-            }
-        } catch (e) {}
+        await this.invalidate(bookId)
     }
 }
 

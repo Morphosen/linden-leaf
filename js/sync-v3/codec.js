@@ -264,6 +264,9 @@ export function expandIntervalsCoverBounded(intervals, maxExpand = 250000) {
     return out
 }
 
+/** @typedef {{mode: 'intervals', intervals: any[][], exact?: any[][]} | {mode: 'exact', exact: any[][]}} PackCover */
+
+/** @returns {PackCover} */
 export function validateCoverObject(cover, limits = DEFAULT_PACK_LIMITS) {
     if (!cover || typeof cover !== 'object') {
         throw new PackCodecError('Cover must be an object', 'INVALID_COVER')
@@ -306,6 +309,7 @@ function validateExactEntries(exact, limits = DEFAULT_PACK_LIMITS) {
     return exact
 }
 
+/** @returns {PackCover} */
 export function mergeCovers(covers = [], options = {}) {
     const quarantinedStreams = options.quarantinedStreams instanceof Set ? options.quarantinedStreams : new Set()
     const intervalCovers = []

@@ -10,6 +10,7 @@ import { INK_SCHEMA_MINOR, needInkEvents, planInkPublication } from './ink.js'
 
 const COLD_INTERVAL_MS = 20 * 60 * 1000
 const LANE_ORDER = ['main', 'hot', 'trans', 'ink']
+/** @type {{mode: 'intervals', intervals: any[][]}} */
 const EMPTY_COVER = { mode: 'intervals', intervals: [] }
 const slotKey = obj => canonicalJson([obj.epoch, obj.lane, obj.streamId, obj.pubSeq])
 const scopeMatches = (a, b) => a.libraryId === b.libraryId && a.epoch === b.epoch && a.endpointGeneration === b.endpointGeneration
@@ -317,7 +318,8 @@ export class SyncV3Engine {
         for (let pass = 0; pass < (bookGen ? 1 : 16); pass++) {
             const frozen = await this.repo.freezeLaneSnapshot(lane, { bookGen, maxEntities: 64 })
             if (!frozen?.stateMap.size) break
-            let plan = { height: 0, cover: EMPTY_COVER, stateMap: frozen.stateMap, frozenDirtyRevs: frozen.frozenDirtyRevs }
+            let plan = { height: 0, cover: /** @type {import('./codec.js').PackCover} */ (EMPTY_COVER),
+                stateMap: frozen.stateMap, frozenDirtyRevs: frozen.frozenDirtyRevs }
             if (lane === 'hot') {
                 const book = progressBook(frozen.stateMap)
                 const previous = []
