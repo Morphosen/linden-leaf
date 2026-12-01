@@ -1,7 +1,7 @@
 import { acquireSyncLock } from './locks.js'
 import { PackCodecError, SCHEMA_MAJOR, SCHEMA_MINOR, coverContainsObject, decodePack, encodePack, parsePackObjectName } from './codec.js'
 import { assertEntityInLane } from './domain.js'
-import { canonicalJson, dominatesPackMap, parseEntityKey } from './kernel.js'
+import { canonicalJson, dominatesPackMap } from './kernel.js'
 import { VERIFIED_DELETE } from './transport.js'
 import { checkpointPlan, chooseCompactionBatch, compactionThreshold, deletionGrace, isDeletionWitness, progressBook } from './compactor.js'
 import { collectAssetReferences, fetchAssetReferences, uploadAssetReferences } from './assets.js'
@@ -336,10 +336,6 @@ export class SyncV3Engine {
             if (pack?.canCompact) packs.push(pack)
         }
         if (packs.length < threshold) return
-        if (hot) {
-            const books = new Set(packs.flatMap(pack => Array.from(pack.stateMap.keys(), key => parseEntityKey(key).generationId)))
-            if (books.size < threshold) return
-        }
         const plan = checkpointPlan(packs, context.quarantine, { crossBook: hot })
         if (!plan) return
         try {
@@ -365,6 +361,7 @@ export class SyncV3Engine {
         for (const stream of detected) context.quarantine.add(stream)
         if (detected.size) await this.repo.setSyncOptions({ quarantinedStreams: [...detected] }, context.core)
         const byId = new Map(listing.filter(ref => ref.id).map(ref => [ref.id, ref]))
+        const verifiedWitnesses = new Map()
 
         for (const candidate of listing) {
             if (context.counts.removed >= 8) return
@@ -376,7 +373,11 @@ export class SyncV3Engine {
                     isCovered(candidate, w, context.quarantine)
             })
             if (!durable) continue
-            const witness = await this.readPack(byId.get(durable.physicalId), context, { fresh: true })
+            let witness = verifiedWitnesses.get(durable.physicalId)
+            if (witness === undefined) {
+                witness = await this.readPack(byId.get(durable.physicalId), context, { fresh: true })
+                verifiedWitnesses.set(durable.physicalId, witness)
+            }
             const input = await this.readPack(candidate, context, { fresh: true })
             if (!witness || !input || !isDeletionWitness(witness, input, context.quarantine)) continue
             await this.assertScope(context)

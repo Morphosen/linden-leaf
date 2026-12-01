@@ -76,7 +76,8 @@ import { acquireSyncLock } from '../js/sync-v3/locks.js'
 import { SyncRepository, V3_STORE_NAMES } from '../js/sync-v3/repository.js'
 import { EpochRecoveryRequired, SyncV3Engine } from '../js/sync-v3/engine.js'
 import { NO_AUTO_DELETE, VERIFIED_DELETE, createObjectStore } from '../js/sync-v3/transport.js'
-import { decodeAuthoritySnapshot, encodeAuthoritySnapshot } from '../js/sync-v3/migration.js'
+import { decodeAuthoritySnapshot, encodeAuthoritySnapshot, recoverNewEpoch, rotateEpoch } from '../js/sync-v3/migration.js'
+import { prepareBookAsset, readBookAsset } from '../js/sync-v3/assets.js'
 
 test('C1 provider adapters use isolated paginated discovery and immutable provider IDs', async () => {
     const googleCalls = []
@@ -216,6 +217,7 @@ class TestObjectStore {
         this.removed = []
         this.missingReads = new Set()
         this.listed = []
+        this.getById = new Map()
         this.counts = { assetWritten: 0, assetReads: 0, packWritten: 0 }
     }
 
@@ -236,7 +238,11 @@ class TestObjectStore {
         if (lane === 'assets') this.counts.assetReads++
         if (this.missingReads.delete(ref.name)) return null
         const row = ref.id ? this.rows.get(ref.id) : [...this.rows.values()].find(row => row.name === ref.name)
-        return row?.lane === lane ? row.bytes : null
+        if (row?.lane === lane) {
+            this.getById.set(row.id, (this.getById.get(row.id) || 0) + 1)
+            return row.bytes
+        }
+        return null
     }
 
     async put(lane, name, bytes, { id }) {
@@ -389,6 +395,163 @@ test('SyncV3Engine detects a sealed future epoch in main before looking at hot',
     await assert.rejects(engine.sync(), error => error instanceof EpochRecoveryRequired && error.remoteEpoch === 2)
     assert.deepEqual(store.listed, ['main'])
     assert.equal(store.counts.packWritten, 0)
+})
+
+test('Cloud book assets stay lazy during peer metadata edits and remain readable across epoch rotation', async () => {
+    let tick = 500000000
+    const now = () => tick
+    const cloud = new TestObjectStore(now)
+    const uploader = await runtimeReplica()
+    const peer = await runtimeReplica()
+    const uploaderSync = runtimeEngine(uploader, cloud, now)
+    const peerSync = runtimeEngine(peer, cloud, now)
+
+    const bookBytes = new Uint8Array(64 * 1024)
+    for (let i = 0; i < bookBytes.length; i++) bookBytes[i] = (i * 31 + 7) & 0xff
+    const longNote = Array.from({ length: 2000 }, (_, i) => 'epoch-note-' + i.toString(16) + ';').join('')
+    await uploader.db.saveBook({ id: 'book-cloud', title: 'Cloud Book', format: 'epub' })
+    const prepared = await prepareBookAsset(new Blob([bookBytes], { type: 'application/epub+zip' }))
+    await uploader.db.setSyncBookAsset('book-cloud', prepared.manifest, prepared.blocks)
+    await uploader.db.saveHighlight({ id: 'hl-long', bookId: 'book-cloud', text: 'q', note: longNote })
+    assert.equal((await uploaderSync.sync()).success, true)
+    const assetsAfterUpload = cloud.counts.assetWritten
+    assert.equal(assetsAfterUpload, 2, 'Should upload 1 book chunk and 1 long note block')
+
+    assert.equal((await peerSync.sync()).success, true)
+    const peerBooks = await peer.db.getAllBooks()
+    assert.equal(peerBooks.length, 1)
+    assert.ok(peerBooks[0].syncAsset)
+    assert.equal((await peer.db.getAllHighlights())[0].note, longNote)
+    const peerAssetBlocks = await peer.repo.getContentBlocks(prepared.blocks.map(b => b.digest))
+    assert.equal(peerAssetBlocks.size, 0, 'Syncing metadata must not eagerly download book binaries')
+
+    // Peer renames the cloud-only book without holding its binary chunks.
+    const readsBeforeRename = cloud.counts.assetReads
+    await peer.db.saveBook({ ...peerBooks[0], customTitle: 'Renamed Cloud Book' })
+    assert.equal((await peerSync.sync()).success, true)
+    assert.equal(cloud.counts.assetReads, readsBeforeRename, 'Editing metadata on a cloud-only book must not GET book chunks')
+    assert.equal(cloud.counts.assetWritten, assetsAfterUpload)
+
+    // Peer rotates epoch 1 -> 2 without holding local copies of cloud-only book chunks.
+    const memoryBackup = async (bytes, digest) => ({ name: 'mem-' + digest.slice(0, 8) + '.llbackup', size: bytes.byteLength })
+    const rotated = await rotateEpoch(peer.repo, options => peerSync.sync(options), memoryBackup)
+    assert.equal(rotated.epoch, 2)
+    assert.equal(rotated.sealed, true)
+    assert.equal(cloud.counts.assetWritten, assetsAfterUpload, 'Rotating epochs must not duplicate content-addressed assets')
+
+    // On-demand book download in epoch 2 must still resolve the epoch-1 canonical asset block.
+    const downloadedBlob = await readBookAsset(peer.repo, cloud, await peer.repo.ensureMeta(), peerBooks[0].syncAsset)
+    assert.ok(downloadedBlob, 'Book asset must remain downloadable after epoch rotation')
+    assert.deepEqual(new Uint8Array(await downloadedBlob.arrayBuffer()), bookBytes)
+})
+
+test('recoverNewEpoch prunes pre-rotation deleted projections while preserving unpublished offline notes', async () => {
+    let tick = 600000000
+    const now = () => tick
+    const cloud = new TestObjectStore(now)
+    const primary = await runtimeReplica()
+    const offline = await runtimeReplica()
+    const primarySync = runtimeEngine(primary, cloud, now)
+    const offlineSync = runtimeEngine(offline, cloud, now)
+
+    await primary.db.saveBook({ id: 'keep-book', title: 'Keep Me', format: 'epub' })
+    await primary.db.saveBook({ id: 'gone-book', title: 'Delete Me', format: 'epub' })
+    await primary.db.saveHighlight({ id: 'keep-hl', bookId: 'keep-book', text: 'a', note: 'stay' })
+    await primary.db.saveHighlight({ id: 'gone-hl', bookId: 'gone-book', text: 'b', note: 'remove' })
+    assert.equal((await primarySync.sync()).success, true)
+    assert.equal((await offlineSync.sync()).success, true)
+    assert.deepEqual((await offline.db.getAllBooks()).map(b => b.id).sort(), ['gone-book', 'keep-book'])
+
+    // Primary deletes gone-book & gone-hl, then rotates to epoch 2 (dropping epoch 1 tombstones).
+    await primary.db.deleteHighlight('gone-hl')
+    await primary.db.deleteBook('gone-book')
+    assert.equal((await primarySync.sync()).success, true)
+    const memoryBackup = async (bytes, digest) => ({ name: 'mem-' + digest.slice(0, 8) + '.llbackup', size: bytes.byteLength })
+    const rotated = await rotateEpoch(primary.repo, options => primarySync.sync(options), memoryBackup)
+    assert.equal(rotated.epoch, 2)
+    assert.equal(rotated.sealed, true)
+
+    // Offline peer writes a new unpublished note on keep-book before discovering epoch 2.
+    await offline.db.saveHighlight({ id: 'offline-new-hl', bookId: 'keep-book', text: 'c', note: 'offline rescue' })
+    await assert.rejects(offlineSync.sync(), error => error instanceof EpochRecoveryRequired && error.remoteEpoch === 2)
+
+    const recovered = await recoverNewEpoch(offline.repo, 2, options => offlineSync.sync(options), memoryBackup, {
+        projectionStores: offline.db.V3_PROJECTION_STORES,
+        projectionWriter: offline.db.applyV3ProjectionsInTx
+    })
+    assert.equal(recovered.restored, true)
+    assert.deepEqual((await offline.db.getAllBooks()).map(b => b.id), ['keep-book'], 'Deleted pre-rotation book must not remain a local zombie')
+    assert.deepEqual(
+        (await offline.db.getAllHighlights()).map(h => h.id).sort(),
+        ['keep-hl', 'offline-new-hl'],
+        'Deleted pre-rotation highlight must be pruned while unpublished offline highlight survives'
+    )
+})
+
+test('SyncV3Engine compacts single-book hot divergence roots and caches fresh witness reads per sweep', async () => {
+    const hour = 60 * 60 * 1000
+    let tick = 300 * hour
+    const now = () => tick
+    const store = new TestObjectStore(now)
+    const replica = await runtimeReplica()
+    const engine = runtimeEngine(replica, store, now)
+    const key = canonicalEntityKey(makeProgressKey('single-book', 'r1'))
+    for (let index = 0; index < 24; index++) {
+        const state = editEntity(EMPTY_ENTITY, 'reader-' + index, {
+            position: ['put', { fraction: (index + 1) / 30, page: index + 1 }]
+        }).state
+        const pack = await encodePack({
+            libraryId: 'linden', epoch: 1, lane: 'hot', streamId: 'stream-' + index,
+            pubSeq: 1, stateMap: new Map([[key, state]])
+        })
+        store.seed('hot', pack.fileName, pack.bytes)
+    }
+    const first = await engine.sync()
+    assert.equal(first.compacted, 1, 'Single-book hot divergence roots must still compact once threshold is reached')
+    const checkpoint = [...store.rows.values()].find(row => row.lane === 'hot' && parsePackObjectName(row.name).height === 1)
+    assert.ok(checkpoint)
+
+    tick += 24 * hour
+    store.getById.clear()
+    const swept = await engine.sync()
+    assert.equal(swept.removed, 8)
+    assert.equal(store.getById.get(checkpoint.id), 1, 'Sweep pass should fetch and verify a shared witness pack once, not once per candidate')
+})
+
+test('previewSyncPayload detects pure-v3 remote packs when legacy linden_sync_data.json is absent', async () => {
+    const prevIdb = globalThis.indexedDB
+    const prevFetch = globalThis.fetch
+    globalThis.indexedDB = makeFakeIndexedDB()
+    const samplePack = await encodePack({
+        libraryId: 'linden', epoch: 1, lane: 'main', streamId: 'peer1',
+        pubSeq: 1, stateMap: new Map()
+    })
+    globalThis.fetch = async input => {
+        const url = new URL(input)
+        const query = url.searchParams.get('q') || ''
+        if (query.includes("value='main'")) {
+            return Response.json({ files: [{ id: 'f1', name: samplePack.fileName }] })
+        }
+        return Response.json({ files: [] })
+    }
+    try {
+        const syncEngine = await import('../js/syncEngine.js?v3preview=' + ++testDatabases)
+        const provider = {
+            id: 'google_drive',
+            endpoint: 'https://www.googleapis.com/drive/v3',
+            accessToken: 'simulated',
+            authenticate: async () => ({ success: true }),
+            readFile: async () => ({ missing: true, status: 'missing' })
+        }
+        const preview = await syncEngine.previewSyncPayload({ providerType: 'google_drive' }, provider)
+        assert.equal(preview.remoteExists, true)
+        assert.equal(preview.remoteV3Packs, 1)
+    } finally {
+        if (prevIdb === undefined) delete globalThis.indexedDB
+        else globalThis.indexedDB = prevIdb
+        if (prevFetch === undefined) delete globalThis.fetch
+        else globalThis.fetch = prevFetch
+    }
 })
 
 // =========================================================================

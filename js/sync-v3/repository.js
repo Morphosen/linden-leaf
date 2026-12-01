@@ -900,7 +900,11 @@ export class SyncRepository {
         const db = await this._openDb()
         await runIdbTx(db, ['content_blocks'], 'readwrite', async tx => {
             const store = tx.objectStore('content_blocks')
-            for (const block of blocks) store.put(block)
+            for (const block of blocks) {
+                const current = await idbReq(store.get(block.digest))
+                const mergedScopes = [...new Set([...(current?.publishedScopes || []), ...(block.publishedScopes || [])])]
+                store.put(mergedScopes.length ? { ...block, publishedScopes: mergedScopes } : block)
+            }
         })
     }
 
@@ -1021,7 +1025,7 @@ export class SyncRepository {
         return next
     }
 
-    async restoreAuthority(snapshot, { projectionStores = [], projectionWriter = null, allowOlder = false } = {}) {
+    async restoreAuthority(snapshot, { projectionStores = [], projectionWriter = null, allowOlder = false, pruneMissing = false } = {}) {
         const db = await this._openDb()
         const actor = 'act_' + generateCsprngId128()
         const result = await runIdbTx(db, [...new Set([...V3_STORE_NAMES, ...projectionStores])], 'readwrite', async tx => {
@@ -1058,7 +1062,7 @@ export class SyncRepository {
             core.installActor = actor
             core.actorHighWater = {}
             meta.put(core)
-            if (projectionWriter) await projectionWriter(tx, null, core)
+            if (projectionWriter) await projectionWriter(tx, null, core, { pruneMissing: Boolean(pruneMissing) })
             return core
         })
         this._processStreamId = generateCsprngId128()

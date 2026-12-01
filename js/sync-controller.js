@@ -1011,12 +1011,15 @@ export class SyncController {
             const preview = await syncEngine.previewSyncPayload(cfg, provider)
             if (!confirmed) {
                 const describe = x => t('syncCtrl.previewCount', { books: x.books, highlights: x.highlights, bookmarks: x.bookmarks, sessions: x.sessions })
+                const remoteText = preview.remoteV3Packs > 0
+                    ? t('syncV3.remotePacksCount', { count: preview.remoteV3Packs })
+                    : describe(preview.remote)
                 const accepted = await this.app.dialogs.showConfirmDialog(
                     t('syncCtrl.firstSyncConfirmTitle'),
                     t('syncCtrl.firstSyncConfirmMsg', {
                         local: describe(preview.local),
                         remoteSuffix: preview.remoteExists ? '' : t('syncCtrl.remoteNoDataSuffix'),
-                        remote: describe(preview.remote)
+                        remote: remoteText
                     })
                 )
                 if (!accepted) return { shouldProceed: false, cancelled: true, endpointIdentity }

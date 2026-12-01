@@ -127,6 +127,8 @@ export async function recoverNewEpoch(repo, remoteEpoch, sync, writeVerified, pr
     if (!result.acquired) throw new Error('Synchronization is active in another window')
     const received = await sync({ force: true })
     if (!received?.success || received.deferred) return { backupName: result.value.name, restored: false }
-    await repo.restoreAuthority(result.value.snapshot, { ...projectionOptions, allowOlder: true })
+    await repo.restoreAuthority(result.value.snapshot, {
+        ...projectionOptions, allowOlder: true, pruneMissing: !(received.corrupt?.length)
+    })
     return { backupName: result.value.name, restored: true }
 }

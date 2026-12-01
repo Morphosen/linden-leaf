@@ -10,7 +10,7 @@ import { SYNC_STORAGE_KEYS, stripSensitiveConfigFields } from './sync-config-con
 import { getLocale, t } from './i18n.js'
 import { platformBridge } from './platformBridge.js'
 import { SyncV3Engine } from './sync-v3/engine.js'
-import { sha256Hex } from './sync-v3/codec.js'
+import { parsePackObjectName, sha256Hex } from './sync-v3/codec.js'
 import { migrateLegacyData } from './sync-v3/migration.js'
 import { acquireSyncLock } from './sync-v3/locks.js'
 
@@ -845,9 +845,25 @@ export const previewSyncPayload = async (config, provider) => {
             remoteData = parseAndValidateSyncPayload(res.data)
         }
     }
+    let remoteV3Packs = 0
+    if (config && (config.providerType || provider)) {
+        try {
+            const { getSyncObjectStore } = await import('./storage-providers.js')
+            const store = getSyncObjectStore(config, { provider, libraryId: 'linden' })
+            const [mainRefs, hotRefs] = await Promise.all([store.list('main'), store.list('hot')])
+            remoteV3Packs = [...mainRefs, ...hotRefs].filter(ref => parsePackObjectName(ref.name)).length
+        } catch (error) {
+            console.warn('[Sync] Could not inspect remote v3 packs for preview', error)
+        }
+    }
     const localData = await exportSyncPayload()
     const summarize = data => ({ books: data?.booksMeta?.length || 0, highlights: data?.highlights?.length || 0, bookmarks: data?.bookmarks?.length || 0, sessions: data?.readingSessions?.length || 0 })
-    return { local: summarize(localData), remote: summarize(remoteData), remoteExists: remoteData !== null }
+    return {
+        local: summarize(localData),
+        remote: summarize(remoteData),
+        remoteExists: remoteData !== null || remoteV3Packs > 0,
+        remoteV3Packs
+    }
 }
 
 export function syncEndpointIdentity(config = {}) {

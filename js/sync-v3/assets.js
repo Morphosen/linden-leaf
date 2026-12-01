@@ -125,11 +125,16 @@ export function hydrateNoteState(state, blocks) {
     })
 }
 
+const ASSET_NAMESPACE_EPOCH = 1
 const nameFor = (scope, digest) =>
+    buildBlobObjectName({ libraryId: scope.libraryId, epoch: ASSET_NAMESPACE_EPOCH, digest, unique: 'content' })
+const legacyEpochNameFor = (scope, digest) =>
     buildBlobObjectName({ libraryId: scope.libraryId, epoch: scope.epoch, digest, unique: 'content' })
+const assetScopeKey = scope =>
+    canonicalJson([scope.libraryId, scope.endpointGeneration || null])
 
-async function tryReadBlock(store, scope, ref, signal) {
-    const bytes = await store.get('assets', { name: nameFor(scope, ref.digest) }, { signal })
+async function readNamedBlock(store, name, ref, signal) {
+    const bytes = await store.get('assets', { name }, { signal })
     if (!bytes) return null
     if (bytes.length !== ref.size || await sha256Hex(bytes) !== ref.digest) {
         throw new Error('Synchronization content block digest mismatch')
@@ -137,12 +142,25 @@ async function tryReadBlock(store, scope, ref, signal) {
     return { ...ref, bytes }
 }
 
+async function tryReadBlock(store, scope, ref, signal) {
+    const canonical = await readNamedBlock(store, nameFor(scope, ref.digest), ref, signal)
+    if (canonical) return canonical
+    if (scope.epoch > ASSET_NAMESPACE_EPOCH) {
+        return await readNamedBlock(store, legacyEpochNameFor(scope, ref.digest), ref, signal)
+    }
+    return null
+}
+
 export async function uploadAssetReferences(repo, store, scope, refs, context) {
     const blocks = await repo.getContentBlocks(refs.map(ref => ref.digest))
-    const scopeKey = canonicalJson([scope.libraryId, scope.epoch, scope.endpointGeneration])
+    const scopeKey = assetScopeKey(scope)
     for (const ref of refs) {
         const local = blocks.get(ref.digest)
         if (local?.publishedScopes?.includes(scopeKey)) continue
+        // Book binaries are fetched on demand. Metadata edits, compaction, and
+        // epoch rotation on a device without local book chunks must neither pull
+        // whole books from the cloud nor fail because those chunks are absent.
+        if (ref.kind === 'book' && !local) continue
         const current = await tryReadBlock(store, scope, ref, context.signal)
         if (current) {
             await repo.markPublishedBlock(current, scopeKey)
@@ -153,7 +171,7 @@ export async function uploadAssetReferences(repo, store, scope, refs, context) {
         await context.assertHeld()
         const id = await store.reserve('assets', name, context)
         await store.put('assets', name, local.bytes, { id, signal: context.signal })
-        if (!await tryReadBlock(store, scope, ref, context.signal)) throw new Error('Content block upload is awaiting verification')
+        if (!await readNamedBlock(store, name, ref, context.signal)) throw new Error('Content block upload is awaiting verification')
         await repo.markPublishedBlock(local, scopeKey)
     }
 }
@@ -161,12 +179,13 @@ export async function uploadAssetReferences(repo, store, scope, refs, context) {
 export async function fetchAssetReferences(repo, store, scope, refs, signal) {
     const requested = Array.from(refs)
     const known = await repo.getContentBlocks(requested.map(ref => ref.digest))
+    const scopeKey = scope?.endpointGeneration ? assetScopeKey(scope) : null
     const downloaded = []
     const missing = []
     for (const ref of requested) {
         if (known.get(ref.digest)?.size === ref.size) continue
         const block = await tryReadBlock(store, scope, ref, signal)
-        if (block) downloaded.push(block)
+        if (block) downloaded.push(scopeKey ? { ...block, publishedScopes: [scopeKey] } : block)
         else missing.push(ref)
     }
     await repo.putContentBlocks(downloaded)

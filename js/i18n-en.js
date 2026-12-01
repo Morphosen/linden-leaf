@@ -2275,6 +2275,7 @@ export const EN = {
     'syncV3.noteAlternatives': "Concurrent note versions",
     'syncV3.queuedBook': "The book is saved locally and queued for cloud synchronization.",
     'syncV3.pendingSync': "Some synchronized objects are still awaiting verification.",
+    'syncV3.remotePacksCount': "Detected v3 sync library ({count} sync packs)",
     'syncCtrl.syncingTitle': 'Syncing...',
     'syncCtrl.statBooks': '{count} book progresses',
     'syncCtrl.statHighlights': '{count} highlights',

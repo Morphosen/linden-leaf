@@ -2275,6 +2275,7 @@ export const ZH_CN = {
     'syncV3.noteAlternatives': "并发笔记版本",
     'syncV3.queuedBook': "书籍已保存在本机，等待上传到云端。",
     'syncV3.pendingSync': "部分同步对象仍待校验。",
+    'syncV3.remotePacksCount': "已检测到 v3 同步库（{count} 个同步包）",
     'syncCtrl.syncingTitle': '正在同步中...',
     'syncCtrl.statBooks': '对齐 {count} 本进度',
     'syncCtrl.statHighlights': '合并 {count} 条划线',

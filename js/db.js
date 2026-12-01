@@ -5739,6 +5739,8 @@ export const applyV3ProjectionsInTx = async (tx, _updatedEntities = null, _coreM
     const retiredPortals = new Set()
     const retiredLists = new Set()
     const missingResources = []
+    const unresolvedHighlightIds = new Set()
+    const unresolvedDrawingIds = new Set()
     const blocks = new Map()
     const drawingBranches = new Map()
     if (tx.objectStoreNames.contains('content_blocks')) {
@@ -5758,7 +5760,20 @@ export const applyV3ProjectionsInTx = async (tx, _updatedEntities = null, _coreM
             state = hydrateDrawingState(state, blocks)
         }
         if (row.kind === 'highlight') state = hydrateNoteState(state, blocks)
-        if (!state) { missingResources.push(row.key); continue }
+        if (!state) {
+            missingResources.push(row.key)
+            const unresolvedParsed = parseEntityKey(row.key)
+            if (unresolvedParsed.kind === 'highlight') {
+                unresolvedHighlightIds.add(unresolvedParsed.generationId)
+            } else if (unresolvedParsed.kind === 'pdf_drawing') {
+                const versionKey = unresolvedParsed.version || 'default'
+                const pageIndex = Number(unresolvedParsed.subkey) || 0
+                const vMeta = versionKey !== 'default' ? { blobRevision: versionKey } : {}
+                unresolvedDrawingIds.add(buildPdfDrawingKey(unresolvedParsed.generationId, pageIndex, vMeta))
+                unresolvedDrawingIds.add(`${unresolvedParsed.generationId}_page_${pageIndex}`)
+            }
+            continue
+        }
         stateMap.set(row.key, state)
         const parsed = parseEntityKey(row.key)
         if (isEntityTombstoned(state)) {
@@ -5825,24 +5840,42 @@ export const applyV3ProjectionsInTx = async (tx, _updatedEntities = null, _coreM
         for (const retiredId of proj.retiredBookIds) {
             bookStore.delete(retiredId)
         }
+        if (options.pruneMissing) {
+            const activeBookIds = new Set(proj.booksMeta.map(b => b.id))
+            for (const existing of existingBooks) {
+                if (existing?.id != null && !activeBookIds.has(existing.id)) {
+                    bookStore.delete(existing.id)
+                }
+            }
+        }
     }
 
-    const syncSimpleStore = (storeName, items, retiredIds) => {
+    const syncSimpleStore = async (storeName, items, retiredIds, keepIds = null) => {
         if (!tx.objectStoreNames.contains(storeName)) return
         const store = tx.objectStore(storeName)
+        const activeIds = new Set()
         for (const item of items) {
             const clean = { ...item }
             delete clean._entityKey
+            if (clean.id != null) activeIds.add(clean.id)
             store.put(clean)
         }
         for (const id of retiredIds) {
             store.delete(id)
         }
+        if (options.pruneMissing) {
+            const existingRows = await idbReqAsync(store.getAll()) || []
+            for (const row of existingRows) {
+                if (row?.id != null && !activeIds.has(row.id) && !keepIds?.has(row.id)) {
+                    store.delete(row.id)
+                }
+            }
+        }
     }
-    syncSimpleStore('highlights', proj.highlights, retiredHighlights)
-    syncSimpleStore('bookmarks', proj.bookmarks, retiredBookmarks)
-    syncSimpleStore('portals', proj.portals, retiredPortals)
-    syncSimpleStore('custom_lists', proj.customLists, retiredLists)
+    await syncSimpleStore('highlights', proj.highlights, retiredHighlights, unresolvedHighlightIds)
+    await syncSimpleStore('bookmarks', proj.bookmarks, retiredBookmarks)
+    await syncSimpleStore('portals', proj.portals, retiredPortals)
+    await syncSimpleStore('custom_lists', proj.customLists, retiredLists)
 
     if (tx.objectStoreNames.contains('reading_sessions')) {
         const sessStore = tx.objectStore('reading_sessions')
@@ -5853,6 +5886,7 @@ export const applyV3ProjectionsInTx = async (tx, _updatedEntities = null, _coreM
 
     if (tx.objectStoreNames.contains('pdf_drawings')) {
         const drawStore = tx.objectStore('pdf_drawings')
+        const activeDrawingIds = new Set()
         for (const d of proj.pdfDrawings) {
             const vMeta = d.versionKey && d.versionKey !== 'default' ? { blobRevision: d.versionKey } : {}
             const drawingId = buildPdfDrawingKey(d.bookId, d.pageIndex, vMeta)
@@ -5860,6 +5894,7 @@ export const applyV3ProjectionsInTx = async (tx, _updatedEntities = null, _coreM
                 drawStore.delete(drawingId)
                 drawStore.delete(`${d.bookId}_page_${d.pageIndex}`)
             } else {
+                activeDrawingIds.add(drawingId)
                 drawStore.put({
                     id: drawingId,
                     bookId: d.bookId,
@@ -5871,18 +5906,35 @@ export const applyV3ProjectionsInTx = async (tx, _updatedEntities = null, _coreM
                 })
             }
         }
+        if (options.pruneMissing && _coreMeta?.selectiveSync?.ink !== false) {
+            const existingDrawings = await idbReqAsync(drawStore.getAll()) || []
+            for (const row of existingDrawings) {
+                if (row?.id != null && !activeDrawingIds.has(row.id) && !unresolvedDrawingIds.has(row.id)) {
+                    drawStore.delete(row.id)
+                }
+            }
+        }
     }
 
     if (tx.objectStoreNames.contains('chapter_translations')) {
         const ctStore = tx.objectStore('chapter_translations')
+        const activeTranslationIds = new Set()
         for (const ct of proj.chapterTranslations) {
             const id = ct.bookId + '::' + ct.chapterKey
             const existing = await idbReqAsync(ctStore.get(id))
             const previousVariant = existing && buildTranslationParagraphOps(existing)[0]?.patch.variantMeta[1].variantKey
-            if (!existing || previousVariant === ct.variantKey) {
-                ctStore.put({ ...existing, ...ct, id, updatedAt: Date.now() })
-            } else {
-                ctStore.put({ ...ct, updatedAt: Date.now() })
+            const nextRecord = (!existing || previousVariant === ct.variantKey)
+                ? { ...existing, ...ct, id, updatedAt: Date.now() }
+                : { ...ct, updatedAt: Date.now() }
+            if (nextRecord.id != null) activeTranslationIds.add(nextRecord.id)
+            ctStore.put(nextRecord)
+        }
+        if (options.pruneMissing && _coreMeta?.selectiveSync?.trans !== false) {
+            const existingTranslations = await idbReqAsync(ctStore.getAll()) || []
+            for (const row of existingTranslations) {
+                if (row?.id != null && !activeTranslationIds.has(row.id)) {
+                    ctStore.delete(row.id)
+                }
             }
         }
     }
