@@ -12,23 +12,27 @@ import {
     normalizeTombstoneTypeCanonical,
     upgradeDbToV13
 } from './sync-v3/repository.js'
-import { parseEntityKey } from './sync-v3/kernel.js'
+import { canonicalJson, fieldValues, parseEntityKey } from './sync-v3/kernel.js'
+import { collectAssetReferences, hydrateDrawingState, hydrateNoteState, noteBlockReference, prepareDrawingStrokes, prepareNoteContent, readNoteContent } from './sync-v3/assets.js'
 import {
     isEntityTombstoned,
     makeBookKey,
     makeBookTagKey,
     makeBookmarkKey,
+    makeBookSettingsKey,
     makeCustomListKey,
     makeHighlightKey,
     makeListMemberKey,
     makePdfDrawingKey,
     makePortalKey,
     makeProgressKey,
+    makeReadingPresetKey,
     makeSessionKey,
     makeSettingsKey,
     makeTagDefKey,
     makeTranslationKey,
     projectEntityMap,
+    projectPdfDrawingBranches,
     sanitizeSettingsForSync
 } from './sync-v3/domain.js'
 
@@ -177,7 +181,7 @@ const buildHighlightCrdtOps = (hl, options = {}) => {
             chapterTitle: hl.chapterTitle || '',
             createdAt: hl.createdAt || 0
         }],
-        note: ['put', hl.note || ''],
+        note: ['put', options.noteValue ?? (hl.note || '')],
         style: ['put', {
             color: hl.color || '#facc15',
             style: hl.style || 'highlight'
@@ -186,6 +190,7 @@ const buildHighlightCrdtOps = (hl, options = {}) => {
     return [{
         entityKey: makeHighlightKey(hl.id),
         patch,
+        token: options?.editorToken,
         seenByField: options?.editorToken?.observedDotsByField ?? null,
         onMutated: options?.onMutated || null
     }]
@@ -193,7 +198,7 @@ const buildHighlightCrdtOps = (hl, options = {}) => {
 
 let dbInstance = null
 let _openPromise = null
-const defaultSyncRepo = new SyncRepository({ openDbFn: () => openDB() })
+const defaultSyncRepo = new SyncRepository({ openDbFn: () => openDB(), defaultLibraryId: 'linden' })
 
 // Helper: Normalize any timestamp format (epoch ms number, Date object, ISO string) to numerical epoch ms (LL-29)
 
@@ -1140,6 +1145,7 @@ export const updateBookProgress = async (id, progressData, options = {}) => {
                 defaultSyncRepo.enqueueMutationInTx(tx, [{
                     entityKey: progKey,
                     patch: { position: ['put', progressData] },
+                    token: progressToken,
                     seenByField: progressToken?.observedDotsByField ?? null,
                     onMutated: info => { mutatedProgress = info }
                 }])
@@ -1821,19 +1827,23 @@ export const deleteBook = async (id, recordTombstone = true, tombstoneTime = Dat
 // Highlights & Notes
 export const saveHighlight = async (highlight, options = {}) => {
     if (!highlight || !highlight.id) return null
+    const note = await prepareNoteContent(highlight.note)
     const db = await openDB()
     return new Promise((resolve, reject) => {
         const baseStores = db.objectStoreNames.contains('deleted_records') ? ['highlights', 'deleted_records'] : ['highlights']
+        if (note.block && db.objectStoreNames.contains('content_blocks')) baseStores.push('content_blocks')
         const storeNames = withSyncStores(db, baseStores)
         const tx = db.transaction(storeNames, 'readwrite')
         const store = tx.objectStore('highlights')
         let latestMutated = null
         store.put(highlight)
+        if (storeNames.includes('content_blocks')) tx.objectStore('content_blocks').put(note.block)
         if (storeNames.includes('deleted_records')) {
             const delStore = tx.objectStore('deleted_records')
             delStore.delete(delStoreKey(delStore, 'highlight', highlight.id))
         }
         defaultSyncRepo.enqueueMutationInTx(tx, buildHighlightCrdtOps(highlight, {
+            noteValue: note.value,
             editorToken: options?.editorToken,
             onMutated: info => { latestMutated = info }
         }))
@@ -1841,7 +1851,9 @@ export const saveHighlight = async (highlight, options = {}) => {
             if (options?.editorToken && latestMutated) {
                 const nextObs = { ...(options.editorToken.observedDotsByField || {}) }
                 for (const f of ['presence', 'bookRef', 'anchor', 'note', 'style']) {
-                    nextObs[f] = (latestMutated.state?.P || []).filter(r => r[2] === f).map(r => [r[0], r[1]])
+                    nextObs[f] = (latestMutated.state?.P || [])
+                        .filter(r => r[2] === f && latestMutated.newDots.some(dot => dot[0] === r[0] && dot[1] === r[1]))
+                        .map(r => [r[0], r[1]])
                 }
                 options.editorToken.observedDotsByField = nextObs
                 options.editorToken.stateRev = latestMutated.stateRev
@@ -1857,18 +1869,22 @@ export const saveHighlight = async (highlight, options = {}) => {
 export const saveHighlightsBatch = async (highlights = []) => {
     const valid = (highlights || []).filter(h => h && h.id)
     if (valid.length === 0) return []
+    const prepared = await Promise.all(valid.map(async highlight => ({ highlight, ...await prepareNoteContent(highlight.note) })))
     const db = await openDB()
     return new Promise((resolve, reject) => {
         const hasDeleted = db.objectStoreNames.contains('deleted_records')
-        const storeNames = withSyncStores(db, hasDeleted ? ['highlights', 'deleted_records'] : ['highlights'])
+        const baseStores = hasDeleted ? ['highlights', 'deleted_records'] : ['highlights']
+        if (db.objectStoreNames.contains('content_blocks')) baseStores.push('content_blocks')
+        const storeNames = withSyncStores(db, baseStores)
         const tx = db.transaction(storeNames, 'readwrite')
         const store = tx.objectStore('highlights')
         const delStore = hasDeleted ? tx.objectStore('deleted_records') : null
         const ops = []
-        for (const hl of valid) {
+        for (const { highlight: hl, value, block } of prepared) {
+            if (block && storeNames.includes('content_blocks')) tx.objectStore('content_blocks').put(block)
             store.put(hl)
             if (delStore) delStore.delete(delStoreKey(delStore, 'highlight', hl.id))
-            ops.push(...buildHighlightCrdtOps(hl))
+            ops.push(...buildHighlightCrdtOps(hl, { noteValue: value }))
         }
         defaultSyncRepo.enqueueMutationInTx(tx, ops)
         tx.oncomplete = () => {
@@ -2328,7 +2344,7 @@ export const clearSettingsByPrefix = async (prefix) => {
 // Reading Sessions & Reading Analytics
 // ==========================================
 
-export const recordReadingSession = async (session, updateBookTotal = true) => {
+export const recordReadingSession = async (session, updateBookTotal = true, { finalizeSync = true } = {}) => {
     if (!session || !session.id) return null
     const db = await openDB()
     return new Promise((resolve, reject) => {
@@ -2363,7 +2379,7 @@ export const recordReadingSession = async (session, updateBookTotal = true) => {
                 endTime: Math.max(existing?.endTime || 0, session.endTime || 0) || Date.now(),
             }
             sessStore.put(mergedSession)
-            defaultSyncRepo.enqueueMutationInTx(tx, [{
+            if (finalizeSync) defaultSyncRepo.enqueueMutationInTx(tx, [{
                 entityKey: makeSessionKey(mergedSession.id),
                 patch: { segment: ['put', mergedSession] }
             }])
@@ -3273,6 +3289,7 @@ export const setBookLists = async (bookId, listIds) => {
 
 export const savePdfPageDrawing = async (bookId, pageIndex, strokes, versionMeta = {}) => {
     if (!bookId || pageIndex == null) return false
+    const prepared = await prepareDrawingStrokes(strokes)
     const db = await openDB()
     const { blobRevision = null, revisionOrigin = null, documentHash = null } = versionMeta
     const drawingId = buildPdfDrawingKey(bookId, pageIndex, versionMeta)
@@ -3281,9 +3298,13 @@ export const savePdfPageDrawing = async (bookId, pageIndex, strokes, versionMeta
         const baseStores = db.objectStoreNames.contains('deleted_records')
             ? ['pdf_drawings', 'deleted_records']
             : ['pdf_drawings']
+        if (db.objectStoreNames.contains('content_blocks')) baseStores.push('content_blocks')
         const storeNames = withSyncStores(db, baseStores)
         const tx = db.transaction(storeNames, 'readwrite')
         const store = tx.objectStore('pdf_drawings')
+        if (storeNames.includes('content_blocks')) {
+            for (const block of prepared.blocks) tx.objectStore('content_blocks').put(block)
+        }
         const record = {
             id: drawingId,
             bookId,
@@ -3292,6 +3313,7 @@ export const savePdfPageDrawing = async (bookId, pageIndex, strokes, versionMeta
             revisionOrigin,
             documentHash,
             strokes: strokes || [],
+            syncStrokes: prepared.strokes,
             updatedAt: Date.now()
         }
         store.put(record)
@@ -3303,7 +3325,7 @@ export const savePdfPageDrawing = async (bookId, pageIndex, strokes, versionMeta
             entityKey: makePdfDrawingKey(bookId, blobRevision || 'default', pageIndex),
             patch: {
                 branch: ['put', {
-                    strokes: record.strokes,
+                    strokes: prepared.strokes,
                     cleared: false,
                     commonBaseIds: record.strokes.map(s => s?.id).filter(Boolean)
                 }]
@@ -3802,15 +3824,20 @@ export const recoverInterruptedAiMessages = async (maxAgeMs = 120000) => {
 // ==========================================
 const buildTranslationParagraphOps = (item, isRemove = false) => {
     if (!item?.bookId || !Array.isArray(item.paragraphs)) return []
-    const variantKey = item.variantKey || `${item.chapterKey || 'ch'}::${item.sourceHash || 's'}::${item.targetLanguage || 'zh'}::p${item.parserVersion || 1}::pr${item.promptVersion || 1}`
+    const variantKey = item.variantKey || canonicalJson([
+        item.documentHash || item.contentHash || item.blobRevision || item.contentVersion || null,
+        item.chapterSourceKey || item.chapterKey || 'chapter', item.sourceHash || null, item.parserVersion || 1,
+        item.targetLanguage || 'zh', item.promptVersion || 1, item.modelPolicy || item.model || null
+    ])
     const variantMeta = {
         variantKey,
         chapterSourceKey: item.chapterKey || variantKey,
+        contentHash: item.contentHash || item.documentHash || '',
         sourceHash: item.sourceHash || null,
         parserVersion: item.parserVersion || 1,
         targetLanguage: item.targetLanguage || 'zh',
         promptVersion: item.promptVersion || 1,
-        modelPolicy: item.modelPolicy || null,
+        modelPolicy: item.modelPolicy || item.model || null,
         totalParagraphs: item.totalParagraphs || item.paragraphs.length
     }
     const ops = []
@@ -3830,9 +3857,11 @@ const buildTranslationParagraphOps = (item, isRemove = false) => {
                     variantMeta: ['put', variantMeta],
                     [isHuman ? 'human' : 'machine']: ['put', {
                         translation: p.translation || '',
+                        sourceText: p.sourceText || p.text || '',
+                        sourceHash: p.sourceHash || '',
                         status: p.status || 'completed',
                         model: p.model || null,
-                        updatedAt: p.updatedAt || item.updatedAt
+                        updatedAt: p.updatedAt || item.updatedAt || 0
                     }]
                 }
             })
@@ -5186,11 +5215,14 @@ export const relinkBookAnnotations = async (targetBookId, sourceBookId, options 
     }
 
     const db = await openDB()
-    const candidateStores = ['books', 'highlights', 'bookmarks', 'pdf_drawings', 'portals']
+    const recovery = await getSyncOrphanRecovery()
+    const orphanDrawings = await Promise.all(recovery.pdfDrawings.filter(row => row.bookId === srcId && !row.cleared)
+        .map(async row => ({ ...row, prepared: await prepareDrawingStrokes(row.strokes) })))
+    const candidateStores = ['books', 'highlights', 'bookmarks', 'pdf_drawings', 'portals', 'content_blocks']
         .filter(name => db.objectStoreNames.contains(name))
 
     return new Promise((resolve, reject) => {
-        const tx = db.transaction(candidateStores, 'readwrite')
+        const tx = db.transaction(withSyncStores(db, candidateStores), 'readwrite')
         const nowMs = Number.isFinite(options?.nowMs) ? options.nowMs : Date.now()
         const stats = {
             targetBookId: tgtId,
@@ -5242,15 +5274,27 @@ export const relinkBookAnnotations = async (targetBookId, sourceBookId, options 
                 }
                 targetBook.updatedAt = Math.max(nowMs, targetBook.updatedAt || 0)
                 booksStore.put(targetBook)
+                defaultSyncRepo.enqueueMutationInTx(tx, buildBookCrdtOperations(tgtId, { title: targetBook.title, ...targetBook }, targetBook))
             }
 
             if (db.objectStoreNames.contains('highlights')) {
                 const hlStore = tx.objectStore('highlights')
                 const req = hlStore.indexNames.contains('bookId') ? hlStore.index('bookId').getAll(srcId) : hlStore.getAll()
                 req.onsuccess = () => {
-                    for (const hl of (req.result || [])) {
+                    const rows = new Map((req.result || []).map(row => [row.id, row]))
+                    for (const row of recovery.highlights) if (row.bookId === srcId && !rows.has(row.id)) rows.set(row.id, row)
+                    for (const hl of rows.values()) {
                         if (!hl || String(hl.bookId) !== srcId) continue
-                        hlStore.put({ ...hl, bookId: tgtId, updatedAt: Math.max(nowMs, hl.updatedAt || 0) })
+                        const linked = { ...hl, bookId: tgtId, updatedAt: Math.max(nowMs, hl.updatedAt || 0) }
+                        delete linked._entityKey
+                        hlStore.put(linked)
+                        const [create] = buildHighlightCrdtOps(linked)
+                        defaultSyncRepo.enqueueMutationInTx(tx, [{
+                            entityKey: create.entityKey,
+                            patch: (state, existing) => ({
+                                patch: existing ? { presence: create.patch.presence, bookRef: create.patch.bookRef } : create.patch
+                            })
+                        }])
                         stats.migratedHighlights++
                     }
                 }
@@ -5260,9 +5304,19 @@ export const relinkBookAnnotations = async (targetBookId, sourceBookId, options 
                 const bmStore = tx.objectStore('bookmarks')
                 const req = bmStore.indexNames.contains('bookId') ? bmStore.index('bookId').getAll(srcId) : bmStore.getAll()
                 req.onsuccess = () => {
-                    for (const bm of (req.result || [])) {
+                    const rows = new Map((req.result || []).map(row => [row.id, row]))
+                    for (const row of recovery.bookmarks) if (row.bookId === srcId && !rows.has(row.id)) rows.set(row.id, row)
+                    for (const bm of rows.values()) {
                         if (!bm || String(bm.bookId) !== srcId) continue
-                        bmStore.put({ ...bm, bookId: tgtId, updatedAt: Math.max(nowMs, bm.updatedAt || 0) })
+                        const linked = { ...bm, bookId: tgtId, updatedAt: Math.max(nowMs, bm.updatedAt || 0) }
+                        delete linked._entityKey
+                        bmStore.put(linked)
+                        defaultSyncRepo.enqueueMutationInTx(tx, [{
+                            entityKey: makeBookmarkKey(linked.id),
+                            patch: { presence: ['put', true], anchor: ['put', linked],
+                                bookRef: ['put', { bookGen: tgtId, blobRevision: linked.blobRevision || null,
+                                    revisionOrigin: linked.revisionOrigin || null, documentHash: linked.documentHash || null }] }
+                        }])
                         stats.migratedBookmarks++
                     }
                 }
@@ -5274,15 +5328,31 @@ export const relinkBookAnnotations = async (targetBookId, sourceBookId, options 
                 const loadDrawings = () => {
                     const srcReq = drawStore.indexNames.contains('bookId') ? drawStore.index('bookId').getAll(srcId) : drawStore.getAll()
                     srcReq.onsuccess = () => {
-                        for (const dr of (srcReq.result || [])) {
+                        const rows = new Map((srcReq.result || []).map(row => [row.pageIndex, row]))
+                        for (const row of orphanDrawings) if (!rows.has(row.pageIndex)) rows.set(row.pageIndex, row)
+                        for (const dr of rows.values()) {
                             if (!dr || String(dr.bookId) !== srcId) continue
                             if (!options?.overwriteDrawings && existingPages.has(dr.pageIndex)) continue
+                            const version = targetBook.blobRevision || dr.blobRevision || dr.versionKey || 'default'
+                            const versionMeta = { blobRevision: version === 'default' ? null : version,
+                                revisionOrigin: targetBook.revisionOrigin || null, documentHash: targetBook.documentHash || null }
+                            const { prepared, ...original } = dr
+                            const synced = prepared?.strokes || dr.syncStrokes || dr.strokes
+                            if (prepared && candidateStores.includes('content_blocks')) {
+                                for (const block of prepared.blocks) tx.objectStore('content_blocks').put(block)
+                            }
                             drawStore.put({
-                                ...dr,
+                                ...original,
+                                id: buildPdfDrawingKey(tgtId, dr.pageIndex, versionMeta),
                                 bookId: tgtId,
-                                ...(targetBook.documentHash ? { documentHash: targetBook.documentHash } : {}),
+                                ...versionMeta,
+                                syncStrokes: synced,
                                 updatedAt: Math.max(nowMs, dr.updatedAt || 0)
                             })
+                            defaultSyncRepo.enqueueMutationInTx(tx, [{
+                                entityKey: makePdfDrawingKey(tgtId, version, dr.pageIndex),
+                                patch: { branch: ['put', { strokes: synced || [], cleared: false }] }
+                            }])
                             stats.migratedDrawings++
                         }
                     }
@@ -5390,8 +5460,19 @@ export const commitBookEditorToken = async (token, patch, options = {}) => {
 export const openHighlightEditorToken = async (highlightId, fields = null) => {
     if (!highlightId) return null
     try {
-        return await defaultSyncRepo.openEditor(makeHighlightKey(highlightId), fields)
-    } catch (_) {
+        const token = await defaultSyncRepo.openEditor(makeHighlightKey(highlightId), fields)
+        const candidates = token?.baselineValues.note
+        if (!candidates?.length) return token
+        const refs = candidates.map(candidate => noteBlockReference(candidate.value)).filter(Boolean)
+        if (!refs.length) return token
+        const blocks = await defaultSyncRepo.getContentBlocks(refs.map(ref => ref.digest))
+        token.baselineValues.note = candidates
+            .map(candidate => ({ ...candidate, value: readNoteContent(candidate.value, blocks) }))
+            .filter(candidate => candidate.value !== null)
+        token.observedDotsByField.note = token.baselineValues.note.map(candidate => [candidate.actor, candidate.seq])
+        return token
+    } catch (error) {
+        console.warn('[Sync] Could not open highlight editor', error)
         return null
     }
 }
@@ -5399,13 +5480,17 @@ export const openHighlightEditorToken = async (highlightId, fields = null) => {
 export const commitHighlightEditorToken = async (token, patch, options = {}) => {
     if (!token) throw new Error('Highlight editor token required')
     const parsed = parseEntityKey(token.entityKey)
-    return await defaultSyncRepo.commitEditor(token, patch, {
+    const specs = patch instanceof Map ? Object.fromEntries(patch) : { ...patch }
+    const note = specs.note?.[0] === 'put' && typeof specs.note[1] === 'string' ? await prepareNoteContent(specs.note[1]) : null
+    if (note) specs.note = ['put', note.value]
+    return await defaultSyncRepo.commitEditor(token, specs, {
         ...options,
-        extraStores: ['highlights'],
+        extraStores: ['highlights', 'content_blocks'],
         projectionWriter: async (tx, results) => {
             if (!tx.objectStoreNames.contains('highlights') || !results?.length) return
             const store = tx.objectStore('highlights')
             const existing = await idbReqAsync(store.get(parsed.generationId))
+            if (note?.block) tx.objectStore('content_blocks').put(note.block)
             if (!existing) return
             const recordPatch = options.recordPatch || {}
             store.put({
@@ -5433,6 +5518,7 @@ export const acceptRemoteProgressToken = async (sessionOrToken, remotePositionEn
 
 export const appendPdfDrawingStroke = async (bookId, pageIndex, stroke, versionMeta = {}) => {
     if (!bookId || pageIndex == null || !stroke) return { saved: false, strokes: [] }
+    const prepared = await prepareDrawingStrokes([stroke])
     const db = await openDB()
     const { blobRevision = null, revisionOrigin = null, documentHash = null } = versionMeta || {}
     const drawingId = buildPdfDrawingKey(bookId, pageIndex, versionMeta || {})
@@ -5441,9 +5527,13 @@ export const appendPdfDrawingStroke = async (bookId, pageIndex, stroke, versionM
         const baseStores = db.objectStoreNames.contains('deleted_records')
             ? ['pdf_drawings', 'deleted_records']
             : ['pdf_drawings']
+        if (db.objectStoreNames.contains('content_blocks')) baseStores.push('content_blocks')
         const storeNames = withSyncStores(db, baseStores)
         const tx = db.transaction(storeNames, 'readwrite')
         const drawStore = tx.objectStore('pdf_drawings')
+        if (storeNames.includes('content_blocks')) {
+            for (const block of prepared.blocks) tx.objectStore('content_blocks').put(block)
+        }
 
         const candidates = []
         if (blobRevision) {
@@ -5466,6 +5556,7 @@ export const appendPdfDrawingStroke = async (bookId, pageIndex, stroke, versionM
                 revisionOrigin,
                 documentHash,
                 strokes: nextStrokes,
+                syncStrokes: [...(existingRec?.syncStrokes || baseStrokes), ...prepared.strokes],
                 updatedAt: Date.now()
             }
             drawStore.put(record)
@@ -5477,7 +5568,7 @@ export const appendPdfDrawingStroke = async (bookId, pageIndex, stroke, versionM
                 entityKey: makePdfDrawingKey(bookId, blobRevision || 'default', pageIndex),
                 patch: {
                     branch: ['put', {
-                        strokes: nextStrokes,
+                        strokes: record.syncStrokes,
                         cleared: false,
                         commonBaseIds
                     }]
@@ -5505,18 +5596,169 @@ export const appendPdfDrawingStroke = async (bookId, pageIndex, stroke, versionM
     })
 }
 
+export const V3_PROJECTION_STORES = Object.freeze([
+    'books', 'highlights', 'bookmarks', 'custom_lists', 'pdf_drawings', 'chapter_translations',
+    'portals', 'reading_sessions', 'settings', 'content_blocks'
+])
+
+export const getSyncOrphanRecovery = async () => await getSetting('syncV3OrphanRecovery', {
+    books: [], highlights: [], bookmarks: [], pdfDrawings: []
+})
+
+export async function setSyncPreferenceScope(scope, value) {
+    if (typeof indexedDB === 'undefined') return
+    const patch = { data: ['put', sanitizeSettingsForSync(value)] }
+    await defaultSyncRepo.mutate([{ entityKey: makeSettingsKey(scope), patch }])
+}
+
+export async function setSyncBookSettings(bookId, value) {
+    if (typeof indexedDB === 'undefined') return
+    const patch = { data: ['put', sanitizeSettingsForSync(value)] }
+    await defaultSyncRepo.mutate([{ entityKey: makeBookSettingsKey(bookId), patch }])
+}
+
+export async function setSyncReadingPresets(before, after) {
+    if (typeof indexedDB === 'undefined') return
+    const oldById = new Map(before.map(preset => [preset.id, JSON.stringify(preset)]))
+    const nextIds = new Set(after.map(preset => preset.id))
+    const operations = before.filter(preset => !nextIds.has(preset.id)).map(preset => ({
+        entityKey: makeReadingPresetKey(preset.id), patch: { presence: ['remove'], data: ['remove'] }
+    }))
+    for (const preset of after) {
+        if (oldById.get(preset.id) === JSON.stringify(preset)) continue
+        operations.push({ entityKey: makeReadingPresetKey(preset.id), patch: {
+            presence: ['put', true], data: ['put', sanitizeSettingsForSync(preset)]
+        } })
+    }
+    if (operations.length) await defaultSyncRepo.mutate(operations)
+}
+
+export const prepareLegacySyncOperations = async (payload = {}) => {
+    const operations = []
+    const blocks = new Map()
+    const add = (entityKey, patch) => operations.push({ entityKey, patch })
+    const live = { presence: ['put', true] }
+    for (const book of payload.booksMeta || []) {
+        const meta = { ...book, title: book.title || book.filename || '' }
+        operations.push(...buildBookCrdtOperations(book.id, meta))
+        if (book.progress) {
+            add(makeProgressKey(book.id, book.progress.blobRevision || book.blobRevision || 'default'), {
+                position: ['put', book.progress]
+            })
+        }
+    }
+    for (const highlight of payload.highlights || []) {
+        const note = await prepareNoteContent(highlight.note)
+        if (note.block) blocks.set(note.block.digest, note.block)
+        operations.push(...buildHighlightCrdtOps(highlight, { noteValue: note.value }))
+    }
+    for (const bookmark of payload.bookmarks || []) {
+        add(makeBookmarkKey(bookmark.id), {
+            ...live,
+            bookRef: ['put', { bookGen: bookmark.bookId || '', blobRevision: bookmark.blobRevision || null,
+                revisionOrigin: bookmark.revisionOrigin || null, documentHash: bookmark.documentHash || null }],
+            anchor: ['put', bookmark]
+        })
+    }
+    for (const list of payload.customLists || []) {
+        add(makeCustomListKey(list.id), { ...live, name: ['put', list.name || ''],
+            description: ['put', list.description || ''], createdAt: ['put', list.createdAt || 0] })
+        for (const [index, bookId] of (list.bookIds || []).entries()) {
+            add(makeListMemberKey(list.id, bookId), { ...live, order: ['put', index] })
+        }
+    }
+    for (const portal of payload.portals || []) add(makePortalKey(portal.id), { ...live, endpoints: ['put', portal] })
+    for (const session of payload.readingSessions || []) add(makeSessionKey(session.id), { segment: ['put', session] })
+    for (const translation of payload.chapterTranslations || []) operations.push(...buildTranslationParagraphOps(translation))
+    for (const drawing of payload.pdfDrawings || []) {
+        const prepared = await prepareDrawingStrokes(drawing.strokes)
+        for (const block of prepared.blocks) blocks.set(block.digest, block)
+        add(makePdfDrawingKey(drawing.bookId, drawing.blobRevision || 'default', drawing.pageIndex), {
+            branch: ['put', { strokes: prepared.strokes, cleared: !prepared.strokes.length }]
+        })
+    }
+    for (const [scope, data] of [['global', payload.settings], ['advanced', payload.advancedSettings],
+        ['shelf', { userName: payload.userName || '', customPalette: payload.customPalette || null }]]) {
+        if (data && Object.keys(data).length) add(makeSettingsKey(scope), { data: ['put', sanitizeSettingsForSync(data)] })
+    }
+    for (const preset of payload.readingPresets || []) {
+        add(makeReadingPresetKey(preset.id), { ...live, data: ['put', sanitizeSettingsForSync(preset)] })
+    }
+    for (const [bookId, data] of Object.entries(payload.bookSettingsOverrides || {})) {
+        add(makeBookSettingsKey(bookId), { data: ['put', sanitizeSettingsForSync(data)] })
+    }
+    const tombstoneBuilders = { book: makeBookKey, highlight: makeHighlightKey, bookmark: makeBookmarkKey,
+        portal: makePortalKey, custom_list: makeCustomListKey, reading_session: makeSessionKey }
+    for (const tombstone of payload.deletedRecords || []) {
+        const build = tombstoneBuilders[normalizeTombstoneTypeCanonical(tombstone.type || tombstone.recordType)]
+        if (build && tombstone.id != null) {
+            operations.push({ entityKey: build(tombstone.id), tombstone: true, patch: { presence: ['remove'] } })
+        }
+    }
+    const unique = new Map()
+    for (const operation of operations) unique.set(canonicalJson(operation.entityKey), operation)
+    return { operations: [...unique.values()], blocks: [...blocks.values()] }
+}
+
+export const setSyncBookAsset = async (bookId, manifest, blocks, expected = null) => {
+    const existingBook = await getBook(bookId)
+    if (!existingBook) throw new Error('Cannot attach a synchronization asset to a missing book')
+    return await defaultSyncRepo.mutate([{
+        entityKey: makeBookKey(bookId),
+        patch: (state, existing) => {
+            if (existing && !fieldValues(state, 'presence').some(dot => dot.value === true)) {
+                throw new Error('Cannot attach a synchronization asset to a retired book')
+            }
+            const patch = { asset: ['put', manifest] }
+            if (!existing) Object.assign(patch, { presence: ['put', true], coreMeta: ['put', buildCoreBookMeta(existingBook)] })
+            return { patch }
+        }
+    }], {
+    extraStores: ['books', 'content_blocks'],
+    projectionWriter: async tx => {
+        const books = tx.objectStore('books')
+        const book = await idbReqAsync(books.get(bookId))
+        if (!book) throw new Error('Cannot attach a synchronization asset to a missing book')
+        if (expected && ((book.blobRevision || null) !== (expected.blobRevision || null) ||
+            (book.documentHash || null) !== (expected.documentHash || null))) {
+            throw new Error('This book changed while its backup was prepared')
+        }
+        for (const block of blocks) tx.objectStore('content_blocks').put(block)
+        books.put({ ...book, syncAsset: manifest })
+    }
+    })
+}
+
 export const applyV3ProjectionsInTx = async (tx, _updatedEntities = null, _coreMeta = null, options = {}) => {
     if (!tx || !tx.objectStoreNames?.contains?.('sync_entities')) return null
-    const allEntRows = await idbReqAsync(tx.objectStore('sync_entities').getAll()) || []
+    const allEntRows = (await idbReqAsync(tx.objectStore('sync_entities').getAll()) || [])
+        .filter(row => (row.epoch ?? 1) === (_coreMeta?.epoch ?? 1))
     const stateMap = new Map()
     const retiredHighlights = new Set()
     const retiredBookmarks = new Set()
     const retiredPortals = new Set()
     const retiredLists = new Set()
+    const missingResources = []
+    const blocks = new Map()
+    const drawingBranches = new Map()
+    if (tx.objectStoreNames.contains('content_blocks')) {
+        const content = tx.objectStore('content_blocks')
+        const withResources = new Map(allEntRows.filter(row => ['pdf_drawing', 'highlight'].includes(row.kind)).map(row => [row.key, row]))
+        for (const ref of collectAssetReferences(withResources)) {
+            const block = await idbReqAsync(content.get(ref.digest))
+            if (block) blocks.set(ref.digest, block)
+        }
+    }
 
     for (const row of allEntRows) {
         if (!row?.key) continue
-        const state = { V: row.V, P: row.P }
+        let state = { V: row.V, P: row.P }
+        if (row.kind === 'pdf_drawing') {
+            drawingBranches.set(row.key, projectPdfDrawingBranches(fieldValues(state, 'branch')).strokes)
+            state = hydrateDrawingState(state, blocks)
+        }
+        if (row.kind === 'highlight') state = hydrateNoteState(state, blocks)
+        if (!state) { missingResources.push(row.key); continue }
         stateMap.set(row.key, state)
         const parsed = parseEntityKey(row.key)
         if (isEntityTombstoned(state)) {
@@ -5530,6 +5772,12 @@ export const applyV3ProjectionsInTx = async (tx, _updatedEntities = null, _coreM
     const proj = projectEntityMap(stateMap, {
         requireSurvivingParent: options.requireSurvivingParent !== false
     })
+    proj.unresolved.push(...missingResources.map(entityKey => ({ entityKey, reason: 'missing-content-block' })))
+    const unresolvedKeys = new Set(proj.unresolved.map(item => item.entityKey).filter(Boolean))
+    for (const row of allEntRows) {
+        const unresolved = unresolvedKeys.has(row.key)
+        if (Boolean(row.unresolved) !== unresolved) tx.objectStore('sync_entities').put({ ...row, unresolved })
+    }
 
     if (tx.objectStoreNames.contains('books')) {
         const bookStore = tx.objectStore('books')
@@ -5618,6 +5866,7 @@ export const applyV3ProjectionsInTx = async (tx, _updatedEntities = null, _coreM
                     pageIndex: d.pageIndex,
                     blobRevision: d.versionKey && d.versionKey !== 'default' ? d.versionKey : null,
                     strokes: d.strokes || [],
+                    syncStrokes: drawingBranches.get(JSON.stringify(makePdfDrawingKey(d.bookId, d.versionKey, d.pageIndex))) || d.strokes || [],
                     updatedAt: Date.now()
                 })
             }
@@ -5627,10 +5876,22 @@ export const applyV3ProjectionsInTx = async (tx, _updatedEntities = null, _coreM
     if (tx.objectStoreNames.contains('chapter_translations')) {
         const ctStore = tx.objectStore('chapter_translations')
         for (const ct of proj.chapterTranslations) {
-            ctStore.put({ ...ct, updatedAt: Date.now() })
+            const id = ct.bookId + '::' + ct.chapterKey
+            const existing = await idbReqAsync(ctStore.get(id))
+            const previousVariant = existing && buildTranslationParagraphOps(existing)[0]?.patch.variantMeta[1].variantKey
+            if (!existing || previousVariant === ct.variantKey) {
+                ctStore.put({ ...existing, ...ct, id, updatedAt: Date.now() })
+            } else {
+                ctStore.put({ ...ct, updatedAt: Date.now() })
+            }
         }
     }
 
+    if (tx.objectStoreNames.contains('settings')) {
+        tx.objectStore('settings').put({
+            key: 'syncV3OrphanRecovery', value: { books: proj.retiredBooksMeta, ...proj.orphanRecovery }
+        })
+    }
     if (tx.objectStoreNames.contains('settings') && proj.settings && Object.keys(proj.settings).length > 0) {
         const setStore = tx.objectStore('settings')
         const recA = await idbReqAsync(setStore.get('readerSettings'))

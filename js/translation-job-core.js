@@ -492,6 +492,7 @@ export function buildTranslationRevisionArchive(data = {}) {
       id: p.id,
       sourceText: p.sourceText || p.text || '',
       translation: p.translation || '',
+      sourceOrigin: p.sourceOrigin === 'human' ? 'human' : 'machine',
       sourceHash: p.sourceHash || '',
       status: p.status || 'pending',
       subChunks: Array.isArray(p.subChunks) ? p.subChunks.map(sc => ({

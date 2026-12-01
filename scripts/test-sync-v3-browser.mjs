@@ -22,6 +22,7 @@ const page = String.raw`
     import * as db from '/js/db.js'
     import { acquireSyncLock } from '/js/sync-v3/locks.js'
     import { fieldValues } from '/js/sync-v3/kernel.js'
+    import { decodeAuthoritySnapshot, encodeAuthoritySnapshot } from '/js/sync-v3/migration.js'
 
     function check(value, message) {
         if (!value) throw new Error(message)
@@ -75,6 +76,15 @@ const page = String.raw`
         }
         check(aborted && (await actual()).join(',') === 'editor,peer', 'Native IndexedDB failed to roll back CRDT writes')
         check((await db.getAllHighlights())[0].note === 'editor', 'Native IndexedDB failed to roll back projection')
+
+        const previous = await repo.ensureMeta()
+        const encoded = await encodeAuthoritySnapshot(await repo.snapshotAuthority())
+        const snapshot = await decodeAuthoritySnapshot(encoded.bytes)
+        const updated = await repo.advanceEpoch(2, snapshot, { initialize: true, backupName: 'verified-browser-fixture' })
+        check(updated.epoch === 2 && updated.installActor !== previous.installActor, 'Epoch rotation must assign a new writer')
+        const archived = await request(nativeDb.transaction('sync_meta').objectStore('sync_meta').getAll())
+        check(archived.some(row => row.key.startsWith('epoch_archive:') && row.entities.length), 'The previous epoch was not retained')
+        check((await actual()).join(',') === 'editor,peer', 'Epoch rotation discarded active conflict candidates')
 
         const frame = document.createElement('iframe')
         const ready = new Promise(resolve => frame.addEventListener('load', resolve, { once: true }))
@@ -152,7 +162,7 @@ try {
     timeout = setTimeout(() => finish('Browser IndexedDB test timed out'), 25000)
     const verdict = await result
     assert.equal(verdict, 'PASS', verdict)
-    console.log('Real IndexedDB: migration, strict actors, stale edits, abort, and two-window locks passed.')
+    console.log('Real IndexedDB: migration, strict actors, stale edits, abort, backup, epoch archive, and two-window locks passed.')
 } finally {
     clearTimeout(timeout)
     server.closeAllConnections()

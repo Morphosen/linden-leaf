@@ -5,6 +5,8 @@ import { getSafeCloudFileName as buildSafeCloudFileName } from './book-metadata.
 import { platformBridge } from './platformBridge.js'
 import { escapeHTML } from './ui-format.js'
 import { getLocale, t } from './i18n.js'
+import { SyncV3Controls } from './sync-v3/ui.js'
+import { prepareBookAsset, readBookAsset } from './sync-v3/assets.js'
 
 /** Owns sync UI state, DOM queries and bindings. App supplies shared reading/session coordination. */
 export class SyncController {
@@ -13,6 +15,7 @@ export class SyncController {
         this.events = new DomEvents()
         this.dom = {}
         this._activeTransfers = new Set()
+        this.syncV3Controls = new SyncV3Controls(this)
     }
 
     refreshLocale() {
@@ -46,9 +49,15 @@ export class SyncController {
         this._bound = true;
         this.events.on(document.getElementById('btn-oauth-login'), 'click', () => this.handleOAuthLogin());
         this.events.on(document.getElementById('btn-browse-cloud-books'), 'click', () => this.openCloudBookPickerUI());
+        this.syncV3Controls.bind(this.events)
     }
 
-    dispose() { this.events.dispose(); this._bound = false }
+    dispose() {
+        clearInterval(this._syncHeartbeat)
+        this._syncHeartbeat = null
+        this.events.dispose()
+        this._bound = false
+    }
 
     async getBookStorage() {
         const { getBookStorage } = await import('./storage-providers.js')
@@ -85,13 +94,17 @@ export class SyncController {
         this.app.dialogs.showToast(t('syncCtrl.downloadingBook', { title: book.title }), 'cloud')
 
         try {
-            const res = await (await this.getBookStorage()).downloadBookBinary(fileName)
-            if (!res || !res.success || !res.buffer) {
-                throw new Error(res?.error || t('syncCtrl.downloadFailedDefault'))
+            let blob
+            if (book.syncAsset) {
+                const engine = await syncEngine.getV3SyncEngine(this.syncConfig)
+                blob = await readBookAsset(engine.repo, engine.store, await engine.repo.ensureMeta(), book.syncAsset)
+                if (!blob) throw new Error(t('syncCtrl.downloadFailedDefault'))
+            } else {
+                const res = await (await this.getBookStorage()).downloadBookBinary(fileName)
+                if (!res || !res.success || !res.buffer) throw new Error(res?.error || t('syncCtrl.downloadFailedDefault'))
+                const mime = format === 'pdf' ? 'application/pdf' : 'application/octet-stream'
+                blob = new Blob([res.buffer], { type: mime })
             }
-
-            const mimeType = format === 'pdf' ? 'application/pdf' : 'application/octet-stream'
-            const blob = new Blob([res.buffer], { type: mimeType })
             if (!await db.saveBookFileBlob(book.id, blob)) return
 
             // Re-fetch fresh book record from DB to preserve any concurrent sync updates
@@ -165,48 +178,21 @@ export class SyncController {
         try {
             // Read the bytes and their revision from the same snapshot.
             const initialSnapshot = await db.getBookFileSnapshot(book.id)
-            const arrayBuffer = await initialSnapshot?.blob?.arrayBuffer().catch(() => null)
-            if (!arrayBuffer?.byteLength) {
+            if (!initialSnapshot?.blob?.size) {
                 return this.app.dialogs.showToast(t('syncCtrl.localFileMissingOrEmpty'), 'warning')
             }
 
             this.app.dialogs.showToast(t('syncCtrl.uploadingBook', { title: book.title }), 'cloud')
-            const initialSize = arrayBuffer.byteLength
-            const fileName = this.getSafeCloudFileName(book)
-            const contentStillMatches = async () => {
-                const latest = await db.getBookFileSnapshot(book.id).catch(() => null)
-                return latest && latest.blobRevision === initialSnapshot.blobRevision &&
-                    latest.documentHash === initialSnapshot.documentHash && latest.blob?.size === initialSize
-            }
-            const showFileChanged = () => this.app.dialogs.showToast(t('syncCtrl.fileChangedReupload', { title: book.title }), 'warning')
-
-            const storage = await this.getBookStorage()
-            if (!await contentStillMatches()) return showFileChanged()
-            const res = await storage.uploadBookBinary(fileName, arrayBuffer)
-            if (!res || !res.success) {
-                throw new Error(res?.error || t('syncCtrl.uploadFailedDefault'))
-            }
-            if (!await contentStillMatches()) return showFileChanged()
-
-            const uploadedFileName = res.fileName || fileName
-            await db.saveBook({
-                id: book.id,
-                cloudBackup: {
-                    hasBackup: true,
-                    fileName: uploadedFileName,
-                    size: initialSize,
-                    format: book.format,
-                    uploadedAt: Date.now()
-                },
-                cloudBackupState: 'synced',
-                updatedAt: Date.now()
+            if (!(await this.prepareFirstSync(this.syncConfig, { isManual: true })).shouldProceed) return
+            const { manifest, blocks } = await prepareBookAsset(initialSnapshot.blob)
+            await db.setSyncBookAsset(book.id, manifest, blocks, {
+                blobRevision: initialSnapshot.blobRevision, documentHash: initialSnapshot.documentHash
             })
-
-            this.app.dialogs.showToast(t('syncCtrl.uploadSuccess', { title: book.title }), 'cloud')
+            const res = await syncEngine.executeSyncLifecycle(this.syncConfig, { force: true })
+            if (!res.success || res.deferred) this.app.dialogs.showToast(t('syncV3.queuedBook'), 'info')
+            else this.app.dialogs.showToast(t('syncCtrl.uploadSuccess', { title: book.title }), 'cloud')
             await this.app.bookshelf.refreshBookshelf()
 
-            // Trigger silent metadata sync so cloud index is immediately updated
-            this.triggerSilentBackgroundSync()
         } catch (err) {
             console.error('Upload book error:', err)
             this.app.dialogs.showToast(t('syncCtrl.backupFailed', { error: err.message }), 'error')
@@ -324,6 +310,14 @@ export class SyncController {
             setTimeout(() => {
                 this.triggerSilentBackgroundSync()
             }, 1200)
+        }
+        if (!this._syncHeartbeat) {
+            this._syncHeartbeat = setInterval(() => {
+                if (this.app.currentBookId && !globalThis.document?.hidden) {
+                    this.triggerSilentBackgroundSync({ hotOnly: true, bookGen: this.app.currentBookId })
+                }
+            }, 3 * 60 * 1000)
+            this._syncHeartbeat?.unref?.()
         }
     }
 
@@ -542,6 +536,7 @@ export class SyncController {
             if (fOauth) fOauth.style.display = (activePreset === 'onedrive' || activePreset === 'google_drive') ? 'block' : 'none'
             if (fLocal) fLocal.style.display = (activePreset === 'local_folder') ? 'block' : 'none'
         }
+        this.syncV3Controls?.refresh(c.providerType).catch(error => console.warn('[Sync] Could not load settings', error))
     }
 
     refreshSyncStatusUI() {
@@ -834,12 +829,20 @@ export class SyncController {
                     if (desc) desc.innerText = msg
                 }
             })
+            if (!res.success) {
+                this.app.dialogs.showToast(t('syncV3.busy'), 'info')
+                return
+            }
+            if (res.deferred) this.app.dialogs.showToast(t('syncV3.pendingSync'), 'info')
 
             this._lastSyncedUsername = config.username
             this._lastSyncedRemoteDir = config.remoteDir
 
             const stats = res.stats || {}
             let summaryParts = []
+            if (stats.appliedPacks || stats.published || stats.removed) summaryParts.push(t('syncV3.transferSummary', {
+                received: stats.appliedPacks || 0, sent: stats.published || 0, removed: stats.removed || 0
+            }))
             if (stats.booksUpdated) summaryParts.push(t('syncCtrl.statBooks', { count: stats.booksUpdated }))
             if (stats.highlightsAdded) summaryParts.push(t('syncCtrl.statHighlights', { count: stats.highlightsAdded }))
             if (stats.sessionsAdded) summaryParts.push(t('syncCtrl.statSessions', { count: stats.sessionsAdded }))
@@ -881,6 +884,12 @@ export class SyncController {
                 this.app.showSyncProgressDivergenceBanner?.(res.progressDivergences)
             }
         } catch (err) {
+            if (err?.name === 'EpochRecoveryRequired') {
+                try { await this.syncV3Controls.recover(err.remoteEpoch) } catch (recoveryError) {
+                    this.app.dialogs.showToast(t('syncCtrl.syncFailedToast', { error: recoveryError.message }), 'error')
+                }
+                return
+            }
             console.error('Manual sync error:', err)
             // Item 3: Failed sync must NOT update lastSyncTime as a success record
             this.syncConfig.lastSyncStatus = 'error'
@@ -899,7 +908,7 @@ export class SyncController {
         }
     }
 
-    async triggerSilentBackgroundSync() {
+    async triggerSilentBackgroundSync({ hotOnly = false, bookGen = null } = {}) {
         if (typeof process !== 'undefined' && (process.env?.DISABLE_AUTO_SYNC || process.env?.LINDEN_DISABLE_AUTO_SYNC)) return
         if (typeof window !== 'undefined' && (window.DISABLE_AUTO_SYNC || window.__LINDEN_DISABLE_AUTO_SYNC__)) return
         if (!this.syncConfig?.enabled) return
@@ -931,16 +940,14 @@ export class SyncController {
         }
 
         try {
-            console.log('[CloudSync] Starting silent background sync with 35s timeout...')
             let provider = null
             try {
                 const { getStorageProvider } = await import('./storage-providers.js')
                 provider = getStorageProvider(config.providerType || 'webdav', config)
             } catch (_) {}
 
-            const syncPromise = syncEngine.executeSyncLifecycle(config, { provider })
-            const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error('Silent background sync timeout (35s)')), 35000))
-            const res = await Promise.race([syncPromise, timeoutPromise])
+            const res = await syncEngine.executeSyncLifecycle(config, { provider, hotOnly, bookGen })
+            if (!res.success) return
             const syncTime = Date.now()
             this.syncConfig.lastSyncTime = syncTime
             this.syncConfig.lastSyncedEndpoint = endpointIdentity
@@ -968,6 +975,7 @@ export class SyncController {
                 this.app.showSyncProgressDivergenceBanner?.(res.progressDivergences)
             }
         } catch (e) {
+            if (e?.name === 'EpochRecoveryRequired') this.app.dialogs.showToast?.(t('syncV3.epochReview', { epoch: e.remoteEpoch }), 'info')
             console.warn('[CloudSync] Silent background sync error (ignored):', e.message)
         }
     }

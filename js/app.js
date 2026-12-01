@@ -1292,6 +1292,7 @@ class UniversalReaderApp {
             this.appearance._bookSettingsOverride = cleanOverride
             try {
                 localStorage.setItem(`linden_book_settings_${bookId}`, JSON.stringify(this.appearance._bookSettingsOverride))
+                await db.setSyncBookSettings(bookId, this.appearance._bookSettingsOverride)
             } catch (e) {}
         }
 
@@ -5446,6 +5447,9 @@ this.pdfTools.applyPdfPageAppearance()
                 const targetProg = entry.alternateProgress
                 if (!targetProg) return
                 if (this.currentBookId && String(this.currentBookId) === String(entry.bookId)) {
+                    if (entry.alternatePositionDot && this._activeSession?.progressToken?.token?.entityKey === entry.entityKey) {
+                        await db.acceptRemoteProgressToken(this._activeSession.progressToken, entry.alternatePositionDot)
+                    }
                     if (this.pdfViewport && (targetProg.page || targetProg.fraction != null)) {
                         const p = Number(targetProg.page) > 0
                             ? Number(targetProg.page) - 1

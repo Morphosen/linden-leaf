@@ -219,6 +219,7 @@ export function projectEntityMap(stateMap, options = {}) {
 
     const booksMap = new Map()
     const retiredBooks = new Set()
+    const retiredBooksMeta = new Map()
     const progressByBook = new Map()
     const tagDefs = new Map()
     const retiredTags = new Set()
@@ -256,6 +257,9 @@ export function projectEntityMap(stateMap, options = {}) {
             const coreMeta = resolveSingleField(state, 'coreMeta')
             if (!presence.present || presence.value !== true) {
                 retiredBooks.add(genId)
+                if (coreMeta.value && typeof coreMeta.value === 'object') {
+                    retiredBooksMeta.set(genId, { ...coreMeta.value, id: genId })
+                }
                 continue
             }
             const book = {
@@ -283,6 +287,8 @@ export function projectEntityMap(stateMap, options = {}) {
                     }
                 }
             }
+            const asset = resolveSingleField(state, 'asset')
+            if (asset.present) book.syncAsset = asset.value
             booksMap.set(genId, book)
         } else if (kind === 'progress') {
             const pos = resolveSingleField(state, 'position')
@@ -459,7 +465,7 @@ export function projectEntityMap(stateMap, options = {}) {
             }
         } else if (kind === 'book_settings') {
             const data = resolveSingleField(state, 'data')
-            if (data.present && data.value && typeof data.value === 'object') {
+            if (data.present && (data.value === null || typeof data.value === 'object')) {
                 bookSettingsOverrides[genId] = sanitizeSettingsForSync(data.value)
             }
         } else if (kind === 'chapter_translation') {
@@ -476,6 +482,7 @@ export function projectEntityMap(stateMap, options = {}) {
                     bookId: genId,
                     variantKey,
                     chapterKey: vm.chapterSourceKey || vm.chapterKey || variantKey,
+                    contentHash: vm.contentHash || '',
                     sourceHash: vm.sourceHash || null,
                     parserVersion: vm.parserVersion || 1,
                     targetLanguage: vm.targetLanguage || 'zh',
@@ -639,6 +646,7 @@ export function projectEntityMap(stateMap, options = {}) {
     return {
         booksMeta: Array.from(booksMap.values()),
         retiredBookIds: Array.from(retiredBooks),
+        retiredBooksMeta: Array.from(retiredBooksMeta.values()),
         tagDefs: Array.from(tagDefs.values()),
         customLists: Array.from(customListsMap.values()),
         highlights,

@@ -1085,6 +1085,118 @@ pub fn resolve_app_data_dir() -> PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("com.lindenleaf.reader"))
 }
 
+const APP_BACKUP_LIMIT: usize = 128 * 1024 * 1024;
+
+static APP_BACKUP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn ensure_backup_root(app_root: &Path) -> Result<PathBuf, String> {
+    let path = app_root.join("backups");
+    std::fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+    let meta = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Err("Invalid app backup folder".to_string());
+    }
+    let canonical_app = std::fs::canonicalize(app_root).map_err(|e| e.to_string())?;
+    let canonical_path = std::fs::canonicalize(path).map_err(|e| e.to_string())?;
+    if canonical_path.parent() != Some(canonical_app.as_path()) {
+        return Err("App backup folder is outside application data".to_string());
+    }
+    Ok(canonical_path)
+}
+
+fn backup_digest(name: &str) -> Option<&str> {
+    let (stamp, digest) = name.strip_prefix("linden-")?.strip_suffix(".llbackup")?.split_once('-')?;
+    let digits = |value: &str| value.bytes().all(|b| b.is_ascii_digit());
+    (stamp.len() == 24 && digits(stamp) && digest.len() == 64
+        && digest.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+        .then_some(digest)
+}
+
+#[derive(serde::Serialize)]
+pub struct AppBackupEntry {
+    name: String,
+    size: u64,
+}
+
+fn list_backup_entries(root: &Path) -> Result<Vec<AppBackupEntry>, String> {
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(root).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let Some(name) = entry.file_name().into_string().ok() else { continue; };
+        if backup_digest(&name).is_none() || !entry.file_type().map_err(|e| e.to_string())?.is_file() {
+            continue;
+        }
+        entries.push(AppBackupEntry { name, size: entry.metadata().map_err(|e| e.to_string())?.len() });
+    }
+    entries.sort_by(|a, b| b.name.cmp(&a.name));
+    Ok(entries)
+}
+
+fn save_app_backup(root: &Path, bytes: &[u8], expected_digest: &str) -> Result<AppBackupEntry, String> {
+    let digest = super::sync::sha256_bytes(bytes);
+    if bytes.is_empty() || digest != expected_digest {
+        return Err("Backup SHA-256 mismatch".to_string());
+    }
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?.as_nanos();
+    let name = format!("linden-{stamp:024}-{digest}.llbackup");
+    let _guard = APP_BACKUP_LOCK.lock().map_err(|e| e.to_string())?;
+    if !super::sync::write_immutable_file(&root.join(&name), bytes)? {
+        return Err("Backup object collision".to_string());
+    }
+    for older in list_backup_entries(root)?.into_iter().skip(5) {
+        if let Err(error) = std::fs::remove_file(root.join(&older.name)) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!("Could not rotate app backups: {error}"));
+            }
+        }
+    }
+    Ok(AppBackupEntry { name, size: bytes.len() as u64 })
+}
+
+#[tauri::command]
+pub async fn fs_write_app_backup_snapshot(request: tauri::ipc::Request<'_>) -> Result<AppBackupEntry, String> {
+    let digest = request.headers().get("x-linden-sha256").and_then(|v| v.to_str().ok())
+        .or_else(|| match request.body() {
+            tauri::ipc::InvokeBody::Json(value) => value.get("digest").and_then(|v| v.as_str()),
+            _ => None,
+        })
+        .ok_or_else(|| "Missing backup SHA-256".to_string())?.to_string();
+    let bytes = super::sync::binary_ipc_payload(&request, APP_BACKUP_LIMIT)?;
+    tokio::task::spawn_blocking(move || {
+        let root = ensure_backup_root(&resolve_app_data_dir())?;
+        save_app_backup(&root, &bytes, &digest)
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn fs_list_app_backups() -> Result<Vec<AppBackupEntry>, String> {
+    tokio::task::spawn_blocking(|| {
+        let root = ensure_backup_root(&resolve_app_data_dir())?;
+        list_backup_entries(&root)
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn fs_read_app_backup_snapshot(name: String) -> Result<Response, String> {
+    use std::io::Read;
+    tokio::task::spawn_blocking(move || {
+        let digest = backup_digest(&name).ok_or_else(|| "Invalid app backup name".to_string())?;
+        let path = ensure_backup_root(&resolve_app_data_dir())?.join(&name);
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        if !meta.is_file() || meta.len() > APP_BACKUP_LIMIT as u64 {
+            return Err("Invalid app backup file".to_string());
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::open(path).map_err(|e| e.to_string())?.take(APP_BACKUP_LIMIT as u64 + 1)
+            .read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        if bytes.len() > APP_BACKUP_LIMIT || super::sync::sha256_bytes(&bytes) != digest {
+            return Err("App backup is corrupt".to_string());
+        }
+        Ok(Response::new(bytes))
+    }).await.map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 pub fn fs_get_app_paths(app: tauri::AppHandle) -> Result<AppPathsInfo, String> {
     let config_dir = std::env::var("LINDEN_APP_CONFIG_DIR").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| {
@@ -1178,6 +1290,26 @@ pub fn fs_open_in_explorer(path: String) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_backup_rotates_only_verified_snapshots() {
+        let app = std::env::temp_dir().join(format!("linden-backup-test-{}", std::process::id()));
+        let root = ensure_backup_root(&app).unwrap();
+        assert!(save_app_backup(&root, b"invalid", "invalid").is_err());
+        for value in 0..7 {
+            let bytes = [value];
+            let hash = super::super::sync::sha256_bytes(&bytes);
+            save_app_backup(&root, &bytes, &hash).unwrap();
+        }
+        let entries = list_backup_entries(&root).unwrap();
+        assert_eq!(entries.len(), 5);
+        assert_eq!(std::fs::read(root.join(&entries[0].name)).unwrap(), [6]);
+        for entry in entries {
+            std::fs::remove_file(root.join(entry.name)).unwrap();
+        }
+        std::fs::remove_dir(root).unwrap();
+        std::fs::remove_dir(app).unwrap();
+    }
 
     #[test]
     fn test_normalize_windows_explorer_path() {

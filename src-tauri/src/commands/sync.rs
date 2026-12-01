@@ -1198,10 +1198,158 @@ pub fn parse_webdav_propfind_xml(xml: &str, collection_path: &str, prefix: &str)
             "name": full_rel_name,
             "etag": if etag.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(etag) },
             "size": size,
-            "modifiedTime": 0
+            "modifiedTime": 0,
+            "lastModified": extract_xml_tag_value(block, "getlastmodified")
         }));
     }
     entries
+}
+
+const MAX_SYNC_OBJECT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_PACK_RAW_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PACK_COMPRESSED_BYTES: usize = 8 * 1024 * 1024;
+const SYNC_OBJECT_EXTENSIONS: &[&str] = &["json", "gz", "md", "pack", "blob"];
+
+pub(crate) fn binary_ipc_payload(
+    request: &tauri::ipc::Request<'_>,
+    max: usize,
+) -> Result<Vec<u8>, String> {
+    use base64::Engine as _;
+    let payload = match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) if bytes.len() <= max => bytes.clone(),
+        tauri::ipc::InvokeBody::Json(value) => {
+            let base64 = value.get("bytesBase64").and_then(serde_json::Value::as_str)
+                .ok_or_else(|| "Missing binary request body".to_string())?;
+            if base64.len() > max.div_ceil(3) * 4 {
+                return Err("Binary payload exceeds limit".to_string());
+            }
+            base64::engine::general_purpose::STANDARD.decode(base64).map_err(|e| e.to_string())?
+        }
+        _ => return Err("Binary payload exceeds limit".to_string()),
+    };
+    if payload.len() > max {
+        return Err("Binary payload exceeds limit".to_string());
+    }
+    Ok(payload)
+}
+
+pub(crate) fn sha256_bytes(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    format!("{:x}", sha2::Sha256::digest(bytes))
+}
+
+fn bounded_gzip(bytes: &[u8], decompress: bool, cap: usize) -> Result<Vec<u8>, String> {
+    use std::io::{Read, Write};
+    let mut data = Vec::new();
+    if decompress {
+        flate2::read::MultiGzDecoder::new(bytes)
+            .take(cap as u64 + 1)
+            .read_to_end(&mut data)
+            .map_err(|e| format!("Corrupt gzip stream: {e}"))?;
+    } else {
+        let mut encoder = flate2::write::GzEncoder::new(data, flate2::Compression::default());
+        for chunk in bytes.chunks(64 * 1024) {
+            encoder.write_all(chunk).map_err(|e| e.to_string())?;
+            if encoder.get_ref().len() > cap {
+                return Err("Pack compressed size exceeds limit".to_string());
+            }
+        }
+        data = encoder.finish().map_err(|e| e.to_string())?;
+    }
+    if data.len() > cap {
+        return Err("Pack gzip output exceeds its size limit".to_string());
+    }
+    Ok(data)
+}
+
+#[tauri::command]
+pub async fn sync_pack_gzip(request: tauri::ipc::Request<'_>) -> Result<tauri::ipc::Response, String> {
+    let json = match request.body() {
+        tauri::ipc::InvokeBody::Json(value) => Some(value),
+        _ => None,
+    };
+    let decompress = request.headers().get("x-linden-gzip").and_then(|v| v.to_str().ok()) == Some("decode")
+        || json.and_then(|v| v.get("decompress")).and_then(|v| v.as_bool()) == Some(true);
+    let digest = request.headers().get("x-linden-sha256").and_then(|v| v.to_str().ok())
+        .or_else(|| json.and_then(|v| v.get("digest")).and_then(|v| v.as_str()))
+        .map(str::to_string);
+    let input = binary_ipc_payload(&request, if decompress { MAX_PACK_COMPRESSED_BYTES } else { MAX_PACK_RAW_BYTES })?;
+    tokio::task::spawn_blocking(move || {
+        if decompress && digest.as_deref() != Some(&sha256_bytes(&input)) {
+            return Err("Pack SHA-256 mismatch".to_string());
+        }
+        let output = bounded_gzip(&input, decompress, if decompress { MAX_PACK_RAW_BYTES } else { MAX_PACK_COMPRESSED_BYTES })?;
+        let mut response = Vec::with_capacity(64 + output.len());
+        response.extend_from_slice(sha256_bytes(if decompress { &input } else { &output }).as_bytes());
+        response.extend(output);
+        Ok(tauri::ipc::Response::new(response))
+    }).await.map_err(|e| e.to_string())?
+}
+
+pub(crate) fn publish_no_replace(temp: &Path, final_path: &Path) -> std::io::Result<()> {
+    match fs::hard_link(temp, final_path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(error),
+        #[cfg(windows)]
+        Err(_) => {
+            use std::os::windows::ffi::OsStrExt;
+            use windows::core::PCWSTR;
+            use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
+            let src: Vec<u16> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
+            let dst: Vec<u16> = final_path.as_os_str().encode_wide().chain(Some(0)).collect();
+            // WRITE_THROUGH alone preserves the destination if it already exists.
+            unsafe { MoveFileExW(PCWSTR(src.as_ptr()), PCWSTR(dst.as_ptr()), MOVEFILE_WRITE_THROUGH) }
+                .map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xffff))
+        }
+        #[cfg(not(windows))]
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn write_immutable_file(path: &Path, bytes: &[u8]) -> Result<bool, String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_PART: AtomicU64 = AtomicU64::new(0);
+    let parent = path.parent().ok_or_else(|| "Missing object parent directory".to_string())?;
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default().as_nanos();
+    let part = parent.join(format!(".ll3-{}-{nonce}-{}.part", std::process::id(), NEXT_PART.fetch_add(1, Ordering::Relaxed)));
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&part).map_err(|e| e.to_string())?;
+    let saved = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        publish_no_replace(&part, path)?;
+        #[cfg(unix)]
+        fs::File::open(parent)?.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = fs::remove_file(&part) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return Err(format!("Cannot remove sync staging file: {error}"));
+        }
+    }
+    match saved {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists || path.is_file() => {
+            let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+            if !meta.is_file() || meta.len() != bytes.len() as u64 {
+                return Ok(false);
+            }
+            use sha2::Digest;
+            use std::io::Read;
+            let mut existing = fs::File::open(path).map_err(|e| e.to_string())?.take(bytes.len() as u64 + 1);
+            let mut hash = sha2::Sha256::new();
+            let mut chunk = [0u8; 64 * 1024];
+            loop {
+                let count = existing.read(&mut chunk).map_err(|e| e.to_string())?;
+                if count == 0 { break; }
+                hash.update(&chunk[..count]);
+            }
+            Ok(hash.finalize() == sha2::Sha256::digest(bytes))
+        }
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 #[tauri::command]
@@ -1225,7 +1373,7 @@ pub async fn sync_webdav_list_dir(
     let (user, pass) = get_credentials(Some(&app_handle), &config)?;
     let client = create_http_client(30)?;
 
-    let propfind_body = r#"<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/><D:getetag/><D:getcontentlength/></D:prop></D:propfind>"#;
+    let propfind_body = r#"<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/><D:getetag/><D:getcontentlength/><D:getlastmodified/></D:prop></D:propfind>"#;
     let res = client
         .request(reqwest::Method::from_bytes(b"PROPFIND").unwrap(), url.as_str())
         .basic_auth(&user, Some(&pass))
@@ -1244,10 +1392,13 @@ pub async fn sync_webdav_list_dir(
         return Ok(serde_json::json!({ "success": false, "error": format!("WebDAV authentication failed ({})", status) }));
     }
     if !res.status().is_success() && status != 207 {
-        return Ok(serde_json::json!({ "success": false, "error": format!("WebDAV PROPFIND error ({})", status) }));
+        return Ok(webdav_object_failure(&res, "PROPFIND"));
     }
     let bytes = read_response_body_limited(res, 8 * 1024 * 1024).await?;
     let xml = String::from_utf8_lossy(&bytes);
+    if !xml.to_ascii_lowercase().contains("multistatus") {
+        return Err("Invalid WebDAV PROPFIND response".to_string());
+    }
     let files = parse_webdav_propfind_xml(&xml, &collection_path, &valid_prefix);
     Ok(serde_json::json!({ "success": true, "files": files }))
 }
@@ -1280,7 +1431,7 @@ pub async fn sync_webdav_read_bytes(
         return Ok(serde_json::json!({ "error": format!("WebDAV authentication failed ({})", status) }));
     }
     if !res.status().is_success() {
-        return Ok(serde_json::json!({ "error": format!("WebDAV HTTP error ({})", status) }));
+        return Ok(webdav_object_failure(&res, "GET"));
     }
     let etag = res.headers().get("etag").and_then(|v| v.to_str().ok()).map(|s| s.to_string());
     let bytes = read_response_body_limited(res, MAX_WEBDAV_BYTES).await?;
@@ -1296,11 +1447,15 @@ pub async fn sync_webdav_write_bytes(
     bytes_base64: String,
     content_type: Option<String>,
     etag: Option<String>,
+    if_none_match: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     use base64::Engine as _;
     const MAX_WEBDAV_BYTES: usize = 32 * 1024 * 1024;
     let clean_sub = validate_sync_subpath(&sub_path)?;
     let ct = sanitize_webdav_content_type(Some(content_type.as_deref().unwrap_or("application/octet-stream")))?;
+    if bytes_base64.len() > MAX_WEBDAV_BYTES.div_ceil(3) * 4 {
+        return Err("WebDAV sync payload exceeds limit".to_string());
+    }
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(bytes_base64.trim())
         .map_err(|e| format!("Invalid Base64 sync payload: {e}"))?;
@@ -1319,7 +1474,9 @@ pub async fn sync_webdav_write_bytes(
         .basic_auth(&user, Some(&pass))
         .header("Content-Type", ct);
 
-    if let Some(tag) = etag.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+    if if_none_match == Some(true) {
+        req = req.header(reqwest::header::IF_NONE_MATCH, "*");
+    } else if let Some(tag) = etag.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
         if tag.contains('\r') || tag.contains('\n') || tag.contains('\0') {
             return Err("Invalid If-Match ETag header".to_string());
         }
@@ -1340,10 +1497,20 @@ pub async fn sync_webdav_write_bytes(
         return Ok(serde_json::json!({ "success": false, "error": format!("WebDAV authentication failed ({})", status) }));
     }
     if !res.status().is_success() {
-        return Ok(serde_json::json!({ "success": false, "error": format!("WebDAV write failed ({})", status) }));
+        return Ok(webdav_object_failure(&res, "PUT"));
     }
     let new_etag = res.headers().get("etag").and_then(|v| v.to_str().ok()).map(|s| s.to_string());
     Ok(serde_json::json!({ "success": true, "etag": new_etag }))
+}
+
+fn webdav_object_failure(response: &reqwest::Response, operation: &str) -> serde_json::Value {
+    let status = response.status().as_u16();
+    serde_json::json!({
+        "success": false,
+        "status": status,
+        "retryAfter": response.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()),
+        "error": format!("WebDAV {operation} returned HTTP {status}")
+    })
 }
 
 #[tauri::command]
@@ -1351,18 +1518,26 @@ pub async fn sync_webdav_delete_path(
     app_handle: tauri::AppHandle,
     config: SyncConfig,
     sub_path: String,
+    etag: Option<String>,
 ) -> Result<bool, String> {
     let clean_sub = validate_sync_subpath(&sub_path)?;
     let url = get_sync_url(&config, &clean_sub)?;
     let (user, pass) = get_credentials(Some(&app_handle), &config)?;
     let client = create_http_client(20)?;
-    let res = client
+    let mut request = client
         .delete(url.as_str())
-        .basic_auth(&user, Some(&pass))
+        .basic_auth(&user, Some(&pass));
+    if let Some(tag) = etag {
+        request = request.header(reqwest::header::IF_MATCH, tag);
+    }
+    let res = request
         .send()
         .await
         .map_err(|e| format!("Network error deleting remote path '{}': {}", clean_sub, e))?;
-    Ok(res.status().is_success() || res.status().as_u16() == 404 || res.status().as_u16() == 410)
+    if res.status().is_success() || matches!(res.status().as_u16(), 404 | 410) {
+        return Ok(true);
+    }
+    Err(webdav_object_failure(&res, "DELETE").to_string())
 }
 
 #[tauri::command]
@@ -1380,7 +1555,7 @@ pub async fn sync_local_list_files(dir_path: String, prefix: String) -> Result<s
             }
             p
         };
-        let probe = base_syntax.join("__probe__.json");
+        let probe = target_dir.join("__probe__.json");
         let _ = crate::commands::fs::authorize_write_path(&probe.to_string_lossy(), &["json"])?;
         if !target_dir.exists() || !target_dir.is_dir() {
             return Ok(serde_json::json!({ "success": true, "files": [] }));
@@ -1426,7 +1601,7 @@ pub async fn sync_local_list_files(dir_path: String, prefix: String) -> Result<s
 pub async fn sync_local_read_bytes(file_path: String) -> Result<serde_json::Value, String> {
     tokio::task::spawn_blocking(move || {
         use base64::Engine as _;
-        let resolved = crate::commands::fs::authorize_write_path(&file_path, &["json", "gz", "md"])?;
+        let resolved = crate::commands::fs::authorize_write_path(&file_path, SYNC_OBJECT_EXTENSIONS)?;
         if !resolved.exists() {
             return Ok(serde_json::json!({ "exists": false, "bytesBase64": "", "etag": serde_json::Value::Null }));
         }
@@ -1434,7 +1609,14 @@ pub async fn sync_local_read_bytes(file_path: String) -> Result<serde_json::Valu
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err("Refusing symlink or non-file in sync read".to_string());
         }
-        let bytes = std::fs::read(&resolved).map_err(|e| format!("Failed reading sync bytes: {e}"))?;
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        fs::File::open(&resolved).map_err(|e| e.to_string())?
+            .take(MAX_SYNC_OBJECT_BYTES as u64 + 1)
+            .read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        if bytes.len() > MAX_SYNC_OBJECT_BYTES {
+            return Err("Local sync object exceeds limit".to_string());
+        }
         let mod_ms = meta
             .modified()
             .ok()
@@ -1457,20 +1639,28 @@ pub async fn sync_local_write_bytes(
     file_path: String,
     bytes_base64: String,
     expected_etag: Option<String>,
+    create_only: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     tokio::task::spawn_blocking(move || {
         use base64::Engine as _;
         use std::io::Write;
-        const MAX_LOCAL_SYNC_BYTES: usize = 32 * 1024 * 1024;
-        let resolved = crate::commands::fs::authorize_write_path(&file_path, &["json", "gz", "md"])?;
+        let resolved = crate::commands::fs::authorize_write_path(&file_path, SYNC_OBJECT_EXTENSIONS)?;
+        if bytes_base64.len() > MAX_SYNC_OBJECT_BYTES.div_ceil(3) * 4 {
+            return Err("Local sync payload exceeds limit".to_string());
+        }
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(bytes_base64.trim())
             .map_err(|e| format!("Invalid Base64 local sync payload: {e}"))?;
-        if bytes.len() > MAX_LOCAL_SYNC_BYTES {
-            return Err(format!("Local sync payload exceeds {} bytes", MAX_LOCAL_SYNC_BYTES));
+        if bytes.len() > MAX_SYNC_OBJECT_BYTES {
+            return Err("Local sync payload exceeds limit".to_string());
         }
         if let Some(parent) = resolved.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("Cannot create sync dir: {e}"))?;
+        }
+
+        if create_only == Some(true) {
+            let success = write_immutable_file(&resolved, &bytes)?;
+            return Ok(serde_json::json!({ "success": success, "conflict": !success }));
         }
 
         let lock_path = format!("{}.lock", resolved.to_string_lossy());
@@ -2407,6 +2597,26 @@ pub async fn sync_oauth_loopback_listen(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_gzip_checks_the_entire_stream_and_size() {
+        let original = vec![b'a'; 65536];
+        let gzip = bounded_gzip(&original, false, 1024).unwrap();
+        assert_eq!(bounded_gzip(&gzip, true, original.len()).unwrap(), original);
+        assert!(bounded_gzip(&gzip, true, 1024).is_err());
+        assert!(bounded_gzip(&gzip[..gzip.len() - 2], true, original.len()).is_err());
+    }
+
+    #[test]
+    fn immutable_publication_is_idempotent_and_cannot_overwrite() {
+        let path = std::env::temp_dir().join(format!("linden-object-{}-{}.pack", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        assert!(write_immutable_file(&path, b"initial").unwrap());
+        assert!(write_immutable_file(&path, b"initial").unwrap());
+        assert!(!write_immutable_file(&path, b"changed").unwrap());
+        assert_eq!(fs::read(&path).unwrap(), b"initial");
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn test_validate_book_filename() {

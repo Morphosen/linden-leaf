@@ -2,6 +2,7 @@
 
 import { platformBridge as defaultBridge } from './platformBridge.js';
 import { t } from './i18n.js';
+import { createObjectStore } from './sync-v3/transport.js';
 
 /**
  * Base Abstract Storage Provider Interface (F08)
@@ -1329,4 +1330,9 @@ export function getBookStorage(config = {}) {
     const provider = getStorageProvider(config.providerType || 'webdav', config)
     if (!provider.supportsBookFiles) throw new Error(t('provider.error.noBookTransfer'))
     return provider
+}
+
+export function getSyncObjectStore(config, { provider = null, bridge = defaultBridge, ...options } = {}) {
+    const type = config.providerType || 'webdav'
+    return createObjectStore(type, config, provider || getStorageProvider(type, config), bridge, options)
 }

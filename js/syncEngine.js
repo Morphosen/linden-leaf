@@ -8,8 +8,11 @@ import { computeActiveSessionSeconds, getSessionDur, mergeSessionIntervals, calc
 import * as db from './db.js'
 import { SYNC_STORAGE_KEYS, stripSensitiveConfigFields } from './sync-config-contract.js'
 import { getLocale, t } from './i18n.js'
-
-let _activeSyncPromise = null
+import { platformBridge } from './platformBridge.js'
+import { SyncV3Engine } from './sync-v3/engine.js'
+import { sha256Hex } from './sync-v3/codec.js'
+import { migrateLegacyData } from './sync-v3/migration.js'
+import { acquireSyncLock } from './sync-v3/locks.js'
 
 // Persistence and transport for multi-device sync. Pure merge rules live in sync-model.js.
 export const exportSyncPayload = async (options = {}) => {
@@ -101,7 +104,7 @@ export const exportSyncPayload = async (options = {}) => {
 
     let chapterTranslations = []
     const syncChapterTrans = (typeof localStorage !== 'undefined' ? localStorage.getItem('linden_sync_chapter_translations') : 'false') === 'true'
-    if (syncChapterTrans && typeof db.getAllChapterTranslations === 'function') {
+    if ((syncChapterTrans || options.includeAllTranslations) && typeof db.getAllChapterTranslations === 'function') {
         chapterTranslations = await db.getAllChapterTranslations()
     }
 
@@ -847,168 +850,90 @@ export const previewSyncPayload = async (config, provider) => {
     return { local: summarize(localData), remote: summarize(remoteData), remoteExists: remoteData !== null }
 }
 
-export const executeSyncLifecycle = async (config, { onProgress = () => {}, provider = null } = {}) => {
+export function syncEndpointIdentity(config = {}) {
+    const folder = String(config.folderPath || '').trim().replace(/\\/g, '/').replace(/\/+$/, '')
+    return [config.providerType || 'webdav', config.serverUrl || '', config.username || config.accountId || '',
+        config.remoteDir || '', folder].join('::')
+}
 
-    let activeProvider = provider
-    if (!activeProvider && config?.providerType) {
-        try {
-            const { getStorageProvider } = await import('./storage-providers.js')
-            activeProvider = getStorageProvider(config.providerType, config)
-        } catch (_) {}
+let activeV3 = null
+
+export async function getV3SyncEngine(config, { provider = null, endpointIdentity = syncEndpointIdentity(config) } = {}) {
+    const { getStorageProvider, getSyncObjectStore } = await import('./storage-providers.js')
+    const repo = db.getSyncRepository()
+    const active = await repo.ensureMeta()
+    const endpoint = 'ep_' + await sha256Hex(new TextEncoder().encode(endpointIdentity))
+    if (active.endpointGeneration !== endpoint || active.libraryId !== 'linden') {
+        const switched = await acquireSyncLock(active.libraryId, async () => {
+            await repo.switchEndpoint(endpoint, { targetLibraryId: 'linden' })
+        }, { ifAvailable: false })
+        if (!switched.acquired) throw new Error(t('syncV3.busy'))
     }
+    if (activeV3?.endpoint === endpoint && activeV3?.password === (config.password || '')) return activeV3.engine
 
-    const bridge = (typeof window !== 'undefined' ? window.platformBridge : null)
-    if (!activeProvider && (!bridge?.syncFetchRemote || !bridge?.syncSaveRemote)) {
-        throw new Error(t('syncEngine.error.noDesktopSyncApi'))
-    }
-
-    if (_activeSyncPromise) {
-        return await _activeSyncPromise
-    }
-
-    _activeSyncPromise = (async () => {
-        onProgress(t('syncEngine.progress.exporting'), 'export')
-        const localPayload = await exportSyncPayload({ lastSyncedAt: Number(config?.lastSyncTime || 0) || 0 })
-
-        let remoteData = null
-        let remoteEtag = null
-
-        if (activeProvider) {
-            onProgress(t('syncEngine.progress.fetching'), 'fetch')
-            const fileRes = await activeProvider.readFile('linden_sync_data.json')
-            if (!fileRes || fileRes.error || fileRes.invalid || fileRes.status === 'invalid') {
-                throw new Error(fileRes?.error || t('syncEngine.error.noResponseOrInvalid'))
-            }
-            if (fileRes.status === 'auth-error' || fileRes.authError || fileRes.status === 401 || fileRes.status === 403) {
-                throw new Error(t('syncEngine.error.authError'))
-            }
-            if (fileRes.status === 'offline' || fileRes.offline) {
-                throw new Error(t('syncEngine.error.offline'))
-            }
-            if (fileRes.status === 'missing' || fileRes.missing) {
-                remoteData = null
-            } else if (fileRes.content !== undefined && fileRes.content !== null) {
-                remoteData = parseAndValidateSyncPayload(fileRes.content)
-            } else {
-                throw new Error(t('syncEngine.error.readInvalid'))
-            }
-            remoteEtag = fileRes?.etag || null
-        } else {
-            onProgress(t('syncEngine.progress.fetchingBridge'), 'fetch')
-            const remoteRes = await bridge.syncFetchRemote(config)
-            if (remoteRes.error) {
-                throw new Error(t('syncEngine.error.readFailed', { detail: remoteRes.error }))
-            }
-            remoteData = (remoteRes.exists && remoteRes.data != null)
-                ? parseAndValidateSyncPayload(remoteRes.data)
-                : null
-            remoteEtag = remoteRes.etag || null
-        }
-
-        onProgress(t('syncEngine.progress.merging'), 'merge')
-        const syncNowMs = Date.now()
-        let { merged, stats, progressDivergences = [] } = mergeSyncData(localPayload, remoteData, { nowMs: syncNowMs, localClientId: localPayload.clientId })
-
-        let maxRetries = 2
-        let currentRemoteEtag = remoteEtag
-        let lastSaveRes = null
-
-        while (maxRetries >= 0) {
-            onProgress(t('syncEngine.progress.uploading'), 'upload')
-            const summaryMd = generateReadingSummaryMarkdown(merged)
-
-            if (activeProvider) {
-                const writeContent = JSON.stringify(merged, null, 2)
-                const writeRes = await activeProvider.writeFile('linden_sync_data.json', writeContent, { ifMatch: currentRemoteEtag })
-                if (writeRes.success) {
-                    if (summaryMd) {
-                        try {
-                            const mdRes = await activeProvider.writeFile('LindenLeaf_Reading_Notes_and_Stats.md', summaryMd, { contentType: 'text/markdown; charset=utf-8' })
-                            if (mdRes && mdRes.success === false) {
-                                stats.markdownMirrorError = mdRes.error || 'Markdown mirror write failed'
-                            }
-                        } catch (mdErr) {
-                            stats.markdownMirrorError = mdErr?.message || 'Markdown mirror write failed'
-                        }
-                    }
-                    break
-                }
-
-                if (writeRes.conflict && maxRetries > 0) {
-                    maxRetries--
-                    onProgress(t('syncEngine.progress.conflictMerge'), 'merge')
-                    await new Promise(r => setTimeout(r, 600 * (2 - maxRetries)))
-                    const reFetch = await activeProvider.readFile('linden_sync_data.json')
-                    if (!reFetch || reFetch.authError || reFetch.offline || reFetch.invalid) {
-                        throw new Error(t('syncEngine.error.refetchFailed'))
-                    }
-                    let reRemoteData = null
-                    if (reFetch.missing) {
-                        reRemoteData = null
-                    } else if (reFetch.content !== undefined && reFetch.content !== null) {
-                        reRemoteData = parseAndValidateSyncPayload(reFetch.content, {
-                            emptyErrorKey: 'syncEngine.error.refetchEmpty',
-                            parseErrorKey: 'syncEngine.error.refetchParse',
-                            includeParseDetail: true,
-                        })
-                    } else {
-                        throw new Error(t('syncEngine.error.refetchInvalid'))
-                    }
-                    currentRemoteEtag = reFetch?.etag || null
-                    const reMergedResult = mergeSyncData(localPayload, reRemoteData, { nowMs: Date.now(), localClientId: localPayload.clientId })
-                    merged = reMergedResult.merged
-                    stats = reMergedResult.stats
-                    progressDivergences = reMergedResult.progressDivergences || []
-                    continue
-                }
-                throw new Error(t('syncEngine.error.saveFailed', { detail: writeRes.error || t('syncEngine.error.conflictOrStorage') }))
-            } else {
-                lastSaveRes = await bridge.syncSaveRemote(config, merged, currentRemoteEtag, summaryMd)
-                if (lastSaveRes.success) break
-
-                if (lastSaveRes.isConflict && maxRetries > 0) {
-                    maxRetries--
-                    onProgress(t('syncEngine.progress.conflictMerge'), 'merge')
-                    await new Promise(r => setTimeout(r, 600 * (2 - maxRetries)))
-                    const reFetch = await bridge.syncFetchRemote(config)
-                    if (reFetch.error) throw new Error(t('syncEngine.error.refetchBridgeFailed', { detail: reFetch.error }))
-                    const reBridgeData = (reFetch.exists && reFetch.data != null)
-                        ? parseAndValidateSyncPayload(reFetch.data)
-                        : null
-                    currentRemoteEtag = reFetch.etag || null
-                    const reMergedResult = mergeSyncData(localPayload, reBridgeData, { nowMs: Date.now(), localClientId: localPayload.clientId })
-                    merged = reMergedResult.merged
-                    stats = reMergedResult.stats
-                    progressDivergences = reMergedResult.progressDivergences || []
-                    continue
-                }
-
-                throw new Error(t('syncEngine.error.saveFailed', { detail: lastSaveRes.error || t('syncEngine.error.unknownNetwork') }))
-            }
-        }
-
-        onProgress(t('syncEngine.progress.applying'), 'apply')
-        const applyRes = await applyMergedPayload(merged)
-
-        const doneTs = Date.now()
-        if (typeof localStorage !== 'undefined') {
-            try { localStorage.setItem('linden_sync_last_at', String(doneTs)) } catch (_) {}
-        }
-
-        onProgress(t('syncEngine.progress.done'), 'done')
-        return { 
-            success: true, 
-            stats, 
-            progressDivergences,
-            pendingAutoDownloads: applyRes?.pendingAutoDownloads || [], 
-            deletedBookIds: applyRes?.deletedBookIds || [],
-            timestamp: Date.now() 
-        }
-    })().finally(() => {
-        _activeSyncPromise = null
+    const cloud = provider || getStorageProvider(config.providerType || 'webdav', config)
+    const store = getSyncObjectStore(config, { provider: cloud, libraryId: 'linden' })
+    const initialize = async () => await migrateLegacyData(repo, () => exportSyncPayload({ includeAllTranslations: true }), async () => {
+        const legacy = await cloud.readFile('linden_sync_data.json')
+        if (legacy?.missing || legacy?.status === 'missing') return null
+        if (!legacy || legacy.error || typeof legacy.content !== 'string') throw new Error(legacy?.error || 'Invalid legacy synchronization response')
+        return legacy.content.trim() ? parseAndValidateSyncPayload(legacy.content) : null
+    }, db.prepareLegacySyncOperations)
+    const engine = new SyncV3Engine({
+        repo, store, initialize,
+        projectionStores: db.V3_PROJECTION_STORES,
+        projectionWriter: db.applyV3ProjectionsInTx,
+        nativeCodec: platformBridge.isTauri ? platformBridge.transformSyncPack.bind(platformBridge) : null,
+        mobile: platformBridge.isAndroid || /Android|iPhone|iPad/i.test(globalThis.navigator?.userAgent || '')
     })
+    activeV3 = { endpoint, engine, password: config.password || '' }
+    return engine
+}
 
-    return await _activeSyncPromise
+export const executeSyncLifecycle = async (config, { onProgress = () => {}, provider = null, hotOnly = false, bookGen = null, force = false } = {}) => {
+    onProgress(t('syncEngine.progress.exporting'), 'export')
+    const engine = await getV3SyncEngine(config, { provider })
+    const result = await engine.sync({ hotOnly, bookGen, force })
+    if (!result.success) return result
+    const projection = result.projection
+    if (result.appliedEntities) db.invalidateReadingStatsCache()
+    if (projection && typeof localStorage !== 'undefined') {
+        try {
+            for (const entry of projection.settingsEntries || []) {
+                if (entry.scope === 'advanced') {
+                    const current = JSON.parse(localStorage.getItem(SYNC_STORAGE_KEYS.advancedConfig) || '{}')
+                    localStorage.setItem(SYNC_STORAGE_KEYS.advancedConfig, JSON.stringify({ ...current, ...entry.data }))
+                    globalThis.window?.advancedSettings?.load?.()
+                } else if (entry.scope === 'shelf') {
+                    if (typeof entry.data.userName === 'string') localStorage.setItem(SYNC_STORAGE_KEYS.userName, entry.data.userName)
+                    if (entry.data.customPalette) localStorage.setItem(SYNC_STORAGE_KEYS.customPalette, JSON.stringify(entry.data.customPalette))
+                }
+            }
+            localStorage.setItem(SYNC_STORAGE_KEYS.readingPresets, JSON.stringify(projection.readingPresets || []))
+            for (const [bookId, preferences] of Object.entries(projection.bookSettingsOverrides || {})) {
+                const key = SYNC_STORAGE_KEYS.bookSettingsPrefix + bookId
+                if (preferences === null) localStorage.removeItem(key)
+                else localStorage.setItem(key, JSON.stringify(preferences))
+            }
+            const { readingPresetsManager } = await import('./reading-presets.js')
+            readingPresetsManager.load()
+        } catch (error) {
+            console.warn('[Sync] Could not refresh the local settings mirror', error)
+        }
+    }
+    const books = new Map((projection?.booksMeta || []).map(book => [book.id, book]))
+    const progressDivergences = (projection?.progressDivergences || []).flatMap(entry => {
+        const [winner, alternate] = entry.candidates
+        if (!alternate) return []
+        return [{ ...entry, title: books.get(entry.bookId)?.title, winnerFraction: winner.value.fraction,
+            alternateFraction: alternate.value.fraction, alternateProgress: alternate.value,
+            alternatePositionDot: { actor: alternate.actor, seq: alternate.seq } }]
+    })
+    onProgress(t('syncEngine.progress.done'), 'done')
+    return {
+        ...result, stats: { appliedPacks: result.appliedPacks, published: result.published, removed: result.removed },
+        deletedBookIds: projection?.retiredBookIds || [], progressDivergences, timestamp: Date.now()
+    }
 }
 
 /**

@@ -643,14 +643,14 @@ export class ReadingTracker {
                 if (targetSlices.length > 0) {
                     for (const slice of targetSlices) {
                         if (slice.durationSeconds > 0 && !slice.committed) {
-                            await db.recordReadingSession(slice)
+                            await db.recordReadingSession(slice, true, { finalizeSync: isFinal })
                             slice.committed = true
                         }
                     }
                 }
 
                 if (targetDuration > 0) {
-                    await db.recordReadingSession(sessionRecord)
+                    await db.recordReadingSession(sessionRecord, true, { finalizeSync: isFinal })
                 }
 
                 // Advance schedule on success and record committed version

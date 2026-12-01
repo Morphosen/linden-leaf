@@ -60,7 +60,7 @@ for (const file of files) {
 }
 const pure = [
     'sync-model.js', 'book-metadata.js', 'reading-data.js', 'document-identity.js',
-    'sync-v3/kernel.js', 'sync-v3/codec.js', 'sync-v3/domain.js'
+    'sync-v3/kernel.js', 'sync-v3/codec.js', 'sync-v3/domain.js', 'sync-v3/compactor.js'
 ];
 for (const file of pure) {
     const ast = parse(fs.readFileSync(path.join(root, 'js', file), 'utf8'));

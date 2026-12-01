@@ -28,6 +28,7 @@
     "test:phase0": "node --test scripts/test-phase0-hardening.mjs",
     "test:sync-v3": "node --test scripts/test-sync-v3-core.mjs",
     "test:sync-v3:browser": "node scripts/test-sync-v3-browser.mjs",
+    "test:sync-chaos": "node scripts/test-sync-v3-chaos.mjs --rounds=10000",
     "verify": "node scripts/run-verify.mjs"
   },
   "devDependencies": {

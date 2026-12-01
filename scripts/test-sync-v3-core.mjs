@@ -74,6 +74,322 @@ import {
 
 import { acquireSyncLock } from '../js/sync-v3/locks.js'
 import { SyncRepository, V3_STORE_NAMES } from '../js/sync-v3/repository.js'
+import { EpochRecoveryRequired, SyncV3Engine } from '../js/sync-v3/engine.js'
+import { NO_AUTO_DELETE, VERIFIED_DELETE, createObjectStore } from '../js/sync-v3/transport.js'
+import { decodeAuthoritySnapshot, encodeAuthoritySnapshot } from '../js/sync-v3/migration.js'
+
+test('C1 provider adapters use isolated paginated discovery and immutable provider IDs', async () => {
+    const googleCalls = []
+    const bytes = Uint8Array.of(8, 1, 4)
+    const google = createObjectStore('google_drive', {}, {
+        id: 'google_drive', endpoint: 'https://www.googleapis.com/drive/v3',
+        accessToken: 'simulated', authenticate: async () => ({ success: true })
+    }, {}, { libraryId: 'linden', fetchFn: async (input, init) => {
+        const url = new URL(input)
+        const method = init.method || 'GET'
+        googleCalls.push([method, url.pathname])
+        if (url.pathname.endsWith('/generateIds')) {
+            assert.equal(url.searchParams.get('space'), 'appDataFolder')
+            return Response.json({ ids: ['reserved'] })
+        }
+        if (method === 'POST') {
+            assert.match(init.headers.get('Content-Type'), /^multipart\/related/)
+            assert.match(await init.body.text(), /"id":"reserved"/)
+            return new Response(null, { status: 409 })
+        }
+        if (method === 'DELETE') return new Response(null, { status: 204 })
+        if (url.searchParams.get('alt') === 'media') return new Response(bytes)
+        assert.equal(url.searchParams.get('spaces'), 'appDataFolder')
+        return url.searchParams.has('pageToken')
+            ? Response.json({ files: [{ id: 'second', name: 'll3-linden-e1-main-two.pack' }] })
+            : Response.json({ nextPageToken: 'page2', files: [{ id: 'first', name: 'll3-linden-e1-main-one.pack' }] })
+    } })
+    assert.deepEqual((await google.list('main')).map(row => row.id), ['first', 'second'])
+    const name = 'll3-linden-e1-main-one.pack'
+    const id = await google.reserve('main', name)
+    assert.equal((await google.put('main', name, bytes, { id })).id, 'reserved')
+    await google.remove('main', { name, id })
+    assert.ok(googleCalls.some(([method, path]) => method === 'GET' && path.endsWith('/reserved')))
+    assert.ok(googleCalls.some(([method, path]) => method === 'DELETE' && path.endsWith('/reserved')))
+    await assert.rejects(google.remove('assets', { name, id }), /append-only/)
+
+    let deltaStarts = 0
+    const endpoint = 'https://graph.microsoft.com/v1.0'
+    const graph = createObjectStore('onedrive', {}, {
+        id: 'onedrive', endpoint, accessToken: 'simulated', authenticate: async () => ({ success: true })
+    }, {}, { libraryId: 'linden', fetchFn: async input => {
+        const url = new URL(input)
+        if (url.pathname.includes('/approot:')) return Response.json({ id: 'hot-folder', folder: {} })
+        if (url.searchParams.get('delta') === 'expired') return new Response(null, { status: 410 })
+        if (url.pathname.endsWith('/delta')) {
+            deltaStarts++
+            return Response.json({
+                value: [{ id: 'A', name: 'll3-linden-e1-hot-a.pack', file: {}, parentReference: { id: 'hot-folder' } }],
+                '@odata.nextLink': endpoint + '/fixture?next=2'
+            })
+        }
+        assert.equal(url.searchParams.get('next'), '2')
+        return Response.json({
+            value: [{ id: 'B', name: 'll3-linden-e1-hot-b.pack', file: {}, parentReference: { id: 'hot-folder' } }],
+            '@odata.deltaLink': endpoint + '/fixture?delta=expired'
+        })
+    } })
+    assert.deepEqual((await graph.list('hot')).map(row => row.id), ['A', 'B'])
+    assert.deepEqual((await graph.list('hot')).map(row => row.id), ['A', 'B'])
+    assert.equal(deltaStarts, 2)
+
+    const webdavCalls = []
+    const bridge = {
+        isTauri: true,
+        webdavWriteBytes: async (_config, path, _bytes, options) => {
+            webdavCalls.push({ path, options })
+            return { success: true, etag: '"fixture"' }
+        },
+        webdavDeletePath: async (_config, path, etag) => { webdavCalls.push({ path, etag }); return true },
+        localWriteSyncBytes: async (path, _bytes, options) => {
+            assert.match(path, /ll3\/linden\/main\//)
+            assert.equal(options.createOnly, true)
+            return { success: true }
+        }
+    }
+    const webdav = createObjectStore('webdav', { serverUrl: 'https://webdav.invalid' }, {}, bridge, { libraryId: 'linden' })
+    const ref = await webdav.put('main', name, bytes)
+    await webdav.remove('main', ref)
+    assert.deepEqual(webdavCalls, [
+        { path: 'll3/linden/main/' + name, options: { ifNoneMatch: true } },
+        { path: 'll3/linden/main/' + name, etag: '"fixture"' }
+    ])
+    await assert.rejects(webdav.remove('main', { ...ref, id: 'different-object' }), /identity/)
+    const local = createObjectStore('local_folder', { folderPath: 'C:/mock' }, {}, bridge, { libraryId: 'linden' })
+    await local.put('main', name, bytes)
+    assert.equal(local.deletePolicy, NO_AUTO_DELETE)
+    await assert.rejects(local.remove('main', ref), /append-only/)
+})
+
+test('Closed entity state rejects the two sparse-context shortcuts from the fusion report', () => {
+    const first = editEntity(EMPTY_ENTITY, 'writer', { note: ['put', 'first'] }).state
+    const second = editEntity(first, 'writer', { note: ['put', 'second'] }).state
+    const third = editEntity(second, 'writer', { note: ['put', 'third'] }).state
+    assert.deepEqual(joinEntity(first, third), third)
+
+    const sparseJoin = (left, right) => new Map([...left, ...right].map(([dot, value]) =>
+        [dot, Math.max(value, left.get(dot) || 0, right.get(dot) || 0)]))
+    const sparseFirst = new Map([[1, 1]])
+    const sparseSecond = new Map([[1, 2], [2, 1]])
+    const sparseThird = new Map([[2, 2], [3, 1]])
+    const receivedOutOfOrder = sparseJoin(sparseThird, sparseFirst)
+    assert.equal(receivedOutOfOrder.get(1), 1, 'An immediate-kill delta can temporarily resurrect the first value')
+    assert.equal(sparseJoin(receivedOutOfOrder, sparseSecond).get(1), 2)
+
+    const original = editEntity(EMPTY_ENTITY, 'writer', { note: ['put', 'keep'], style: ['put', 'old'] }).state
+    const full = editEntity(original, 'writer', { style: ['put', 'new'] }).state
+    const projected = { V: full.V, P: full.P.filter(dot => dot[2] === 'style') }
+    assert.deepEqual(fieldValues(joinEntity(original, projected), 'note'), [])
+    assert.equal(fieldValues(joinEntity(original, full), 'note')[0]?.value, 'keep')
+})
+
+let testDatabases = 0
+async function runtimeReplica() {
+    const database = makeFakeIndexedDB()
+    const previous = globalThis.indexedDB
+    globalThis.indexedDB = database
+    try {
+        const db = await import('../js/db.js?v3runtime=' + ++testDatabases)
+        await db.openDB()
+        const repo = db.getSyncRepository()
+        await repo.setActorMode('strict')
+        return { db, repo }
+    } finally {
+        if (previous === undefined) delete globalThis.indexedDB
+        else globalThis.indexedDB = previous
+    }
+}
+
+// Every physical object in these tests is an entry in this process-local map.
+class TestObjectStore {
+    constructor(now) {
+        this.libraryId = 'linden'
+        this.deletePolicy = VERIFIED_DELETE
+        this.now = now
+        this.rows = new Map()
+        this.nextId = 0
+        this.removed = []
+        this.missingReads = new Set()
+        this.listed = []
+        this.counts = { assetWritten: 0, assetReads: 0, packWritten: 0 }
+    }
+
+    reserve() { return 'physical-' + ++this.nextId }
+
+    seed(lane, name, bytes, id = this.reserve()) {
+        const row = { id, lane, name, bytes, size: bytes.byteLength, modifiedAt: this.now() }
+        this.rows.set(id, row)
+        return row
+    }
+
+    async list(lane) {
+        this.listed.push(lane)
+        return [...this.rows.values()].filter(row => row.lane === lane)
+    }
+
+    async get(lane, ref) {
+        if (lane === 'assets') this.counts.assetReads++
+        if (this.missingReads.delete(ref.name)) return null
+        const row = ref.id ? this.rows.get(ref.id) : [...this.rows.values()].find(row => row.name === ref.name)
+        return row?.lane === lane ? row.bytes : null
+    }
+
+    async put(lane, name, bytes, { id }) {
+        const existing = this.rows.get(id)
+        if (existing) {
+            assert.equal(existing.name, name)
+            assert.deepEqual(existing.bytes, bytes)
+            return existing
+        }
+        const result = this.seed(lane, name, bytes, id)
+        if (lane === 'assets') this.counts.assetWritten++
+        else {
+            this.counts.packWritten++
+            if (this.loseAckFor === lane) {
+                this.loseAckFor = null
+                throw new Error('Simulated successful upload with lost ACK')
+            }
+        }
+        return result
+    }
+
+    async remove(lane, ref) {
+        assert.notEqual(lane, 'assets')
+        const row = this.rows.get(ref.id)
+        assert.ok(row && row.lane === lane && row.name === ref.name, 'Removal must use the exact physical identity')
+        this.removed.push(ref.id)
+        return this.rows.delete(ref.id)
+    }
+}
+
+function runtimeEngine(replica, store, now) {
+    return new SyncV3Engine({ ...replica, store, now, projectionStores: replica.db.V3_PROJECTION_STORES,
+        projectionWriter: replica.db.applyV3ProjectionsInTx })
+}
+
+test('SyncV3Engine reuses the frozen ID after a lost ACK and hydrates a long note across replicas', async () => {
+    const now = () => 100000000
+    const cloud = new TestObjectStore(now)
+    const source = await runtimeReplica()
+    const other = await runtimeReplica()
+    const sourceSync = runtimeEngine(source, cloud, now)
+    const otherSync = runtimeEngine(other, cloud, now)
+
+    const note = Array.from({ length: 2000 }, (_, i) => 'note-' + i.toString(16) + ';').join('')
+    assert.ok(new TextEncoder().encode(note).byteLength >= 16 * 1024)
+    await source.db.saveBook({ id: 'b', title: 'Book', format: 'epub' })
+    await source.db.saveHighlight({ id: 'h', bookId: 'b', text: 'quote', note })
+    const stateMap = await source.repo.getAllEntitiesMap()
+    const key = canonicalEntityKey(makeHighlightKey('h'))
+    const originalDot = fieldValues(stateMap.get(key), 'note')[0]
+    assert.equal(originalDot.value.kind, 'text')
+    assert.ok(originalDot.value.$ll3Block)
+    cloud.loseAckFor = 'main'
+    await assert.rejects(sourceSync.sync(), /lost ACK/)
+    const [pending] = await source.repo.getPendingForEndpoint()
+    assert.ok(cloud.rows.has(pending.remotePhysicalId))
+    const beforeRetry = cloud.counts.packWritten
+    const retry = await sourceSync.sync()
+    assert.equal(retry.success, true)
+    assert.equal(cloud.counts.packWritten, beforeRetry)
+    assert.equal((await source.repo.getPendingForEndpoint()).length, 0)
+
+    const sourceRow = [...cloud.rows.values()].find(row => row.lane === 'main')
+    cloud.missingReads.add(sourceRow.name)
+    const received = await otherSync.sync()
+    assert.equal(received.success, true)
+    assert.ok(cloud.listed.filter(lane => lane === 'main').length >= 2)
+    assert.equal((await other.db.getAllHighlights())[0].note, note)
+
+    const token = await source.db.openHighlightEditorToken('h', ['note', 'style'])
+    assert.equal(token.baselineValues.note[0].value, note)
+    const readsBeforeStyle = cloud.counts.assetReads
+    await source.db.commitHighlightEditorToken(token, { style: ['put', { color: '#ffffff', style: 'highlight' }] }, {
+        recordPatch: { color: '#ffffff' }
+    })
+    const next = await sourceSync.sync()
+    assert.ok(next.published > 0)
+    assert.equal(cloud.counts.assetWritten, 1)
+    assert.equal(cloud.counts.assetReads, readsBeforeStyle)
+    assert.deepEqual(fieldValues((await source.repo.getAllEntitiesMap()).get(key), 'note')[0], originalDot)
+
+    const before = (await source.repo.ensureMeta()).installActor
+    const backup = await encodeAuthoritySnapshot(await source.repo.snapshotAuthority())
+    const recovered = await decodeAuthoritySnapshot(backup.bytes)
+    assert.equal(Object.hasOwn(recovered.library, 'installActor'), false)
+    assert.ok(recovered.blocks.some(block => block.digest === originalDot.value.$ll3Block))
+    await source.repo.restoreAuthority(recovered, {
+        projectionStores: source.db.V3_PROJECTION_STORES, projectionWriter: source.db.applyV3ProjectionsInTx
+    })
+    assert.notEqual((await source.repo.ensureMeta()).installActor, before)
+    assert.equal((await source.db.getAllHighlights())[0].note, note)
+})
+
+test('SyncV3Engine compacts several hot books and checks grace, provider, and the cleanup switch before exact removal', async () => {
+    const hour = 60 * 60 * 1000
+    let tick = 200 * hour
+    const now = () => tick
+    const store = new TestObjectStore(now)
+    const replica = await runtimeReplica()
+    const engine = runtimeEngine(replica, store, now)
+    const sourceRows = []
+    for (let index = 0; index < 24; index++) {
+        const key = canonicalEntityKey(makeProgressKey('book-' + index, 'r1'))
+        const state = editEntity(EMPTY_ENTITY, 'reader', { position: ['put', { fraction: 0.5, page: index + 1 }] }).state
+        const pack = await encodePack({ libraryId: 'linden', epoch: 1, lane: 'hot', streamId: 'old-reader',
+            pubSeq: index + 1, stateMap: new Map([[key, state]]) })
+        sourceRows.push(store.seed('hot', pack.fileName, pack.bytes))
+    }
+    const asset = store.seed('assets', 'fixture.blob', new Uint8Array([1, 2, 3]))
+    const first = await engine.sync()
+    assert.equal(first.compacted, 1)
+    const checkpoint = [...store.rows.values()].find(row => row.lane === 'hot' && parsePackObjectName(row.name).height === 1)
+    assert.equal((await decodePack(checkpoint.bytes)).stateMap.size, 24)
+
+    tick += 24 * hour - 1
+    assert.equal((await engine.sync()).removed, 0, 'A normal lane must honor the full 24-hour grace')
+    tick += 1
+    await replica.repo.setSyncOptions({ autoCleanup: false })
+    assert.equal((await engine.sync()).removed, 0)
+    await replica.repo.setSyncOptions({ autoCleanup: true })
+    store.deletePolicy = NO_AUTO_DELETE
+    assert.equal((await engine.sync()).removed, 0)
+    store.deletePolicy = VERIFIED_DELETE
+    assert.equal((await engine.sync()).removed, 8)
+    assert.ok(store.removed.every(id => sourceRows.some(row => row.id === id)))
+    assert.ok(store.rows.has(checkpoint.id) && store.rows.has(asset.id))
+
+    tick += hour
+    const history = sourceRows.find(row => store.rows.has(row.id))
+    for (let i = 0; i < 101; i++) store.seed('hot', history.name, history.bytes)
+    // Force the recorded same-epoch witness to have been written recently.
+    const freshPeer = await runtimeReplica()
+    const freshEngine = runtimeEngine(freshPeer, store, now)
+    assert.equal((await freshEngine.sync()).removed, 0)
+    tick += hour / 2 - 1
+    assert.equal((await freshEngine.sync()).removed, 0)
+    tick += 1
+    assert.ok((await freshEngine.sync()).removed > 0, 'A crowded lane may use the 30-minute grace')
+    assert.ok(store.rows.has(asset.id))
+})
+
+test('SyncV3Engine detects a sealed future epoch in main before looking at hot', async () => {
+    const now = () => 700000000
+    const store = new TestObjectStore(now)
+    const replica = await runtimeReplica()
+    const engine = runtimeEngine(replica, store, now)
+    const seal = await encodePack({ libraryId: 'linden', epoch: 2, lane: 'main', streamId: 'new-epoch',
+        pubSeq: 1, height: 1, extraMeta: { epochSeal: { previousEpoch: 1 } }, stateMap: new Map() })
+    store.seed('main', seal.fileName, seal.bytes)
+    await assert.rejects(engine.sync(), error => error instanceof EpochRecoveryRequired && error.remoteEpoch === 2)
+    assert.deepEqual(store.listed, ['main'])
+    assert.equal(store.counts.packWritten, 0)
+})
 
 // =========================================================================
 // Deterministic PRNG (Mulberry32)

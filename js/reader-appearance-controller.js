@@ -2101,6 +2101,8 @@ export class ReaderAppearanceController {
                 }
                 try {
                     localStorage.setItem(`linden_book_settings_${bookId}`, JSON.stringify(this._bookSettingsOverride))
+                    import('./db.js').then(db => db.setSyncBookSettings(bookId, this._bookSettingsOverride))
+                        .catch(error => console.warn('[Reader] Could not synchronize book settings', error))
                 } catch (e) {}
                 this.app.settings = resolveReaderSettings(this.app.globalSettings || this.app.settings, this._bookSettingsOverride, READER_OVERRIDE_ALLOWED_KEYS)
                 this.updateBookOverrideUI(true)
@@ -2111,6 +2113,8 @@ export class ReaderAppearanceController {
                 this._bookSettingsOverride = null
                 try {
                     localStorage.removeItem(`linden_book_settings_${bookId}`)
+                    import('./db.js').then(db => db.setSyncBookSettings(bookId, null))
+                        .catch(error => console.warn('[Reader] Could not synchronize book settings removal', error))
                 } catch (e) {}
                 this.app.settings = resolveReaderSettings(this.app.globalSettings || this.app.settings, null, READER_OVERRIDE_ALLOWED_KEYS)
                 this.updateBookOverrideUI(false)
@@ -2127,6 +2131,8 @@ export class ReaderAppearanceController {
                 this._bookSettingsOverride = null
                 try {
                     localStorage.removeItem(`linden_book_settings_${bookId}`)
+                    import('./db.js').then(db => db.setSyncBookSettings(bookId, null))
+                        .catch(error => console.warn('[Reader] Could not synchronize book settings removal', error))
                 } catch (e) {}
                 cb.checked = false
                 this.app.settings = resolveReaderSettings(this.app.globalSettings || this.app.settings, null, READER_OVERRIDE_ALLOWED_KEYS)

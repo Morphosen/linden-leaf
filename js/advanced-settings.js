@@ -95,6 +95,8 @@ export class AdvancedSettingsManager {
             delete safeConfig.password
             delete safeConfig.token
             localStorage.setItem(STORAGE_KEY_CONFIG, JSON.stringify(safeConfig))
+            db.setSyncPreferenceScope('advanced', safeConfig)
+                .catch(error => console.warn('[AdvancedSettings] Could not persist synchronization changes', error))
             this.lastSaveError = null
         } catch (e) {
             saved = false

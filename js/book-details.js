@@ -619,12 +619,20 @@ export class BookDetailsModal {
         modal.classList.add('show')
 
         const allBooks = await db.getAllBooks().catch(() => [])
+        const recovery = await db.getSyncOrphanRecovery?.().catch(() => null)
+        const known = new Set(allBooks.map(book => book.id))
+        for (const book of recovery?.books || []) if (!known.has(book.id)) allBooks.push(book)
         const candidateScores = []
         for (const cand of allBooks) {
             if (!cand || String(cand.id) === String(targetBookId)) continue
-            const summary = typeof db.getBookKnowledgeSummary === 'function'
+            const stored = typeof db.getBookKnowledgeSummary === 'function'
                 ? await db.getBookKnowledgeSummary(cand.id).catch(() => null)
                 : null
+            const summary = { ...stored }
+            for (const field of ['highlights', 'bookmarks', 'pdfDrawings']) {
+                summary[field] = Math.max(stored?.[field] || 0,
+                    (recovery?.[field] || []).filter(row => String(row.bookId) === String(cand.id)).length)
+            }
             const noteCount = summary
                 ? ((summary.highlights || 0) + (summary.bookmarks || 0) + (summary.pdfDrawings || 0))
                 : 0

@@ -2812,19 +2812,21 @@ class PlatformBridge {
                 bytes_base64: bytesBase64,
                 contentType: options.contentType || 'application/octet-stream',
                 content_type: options.contentType || 'application/octet-stream',
+                ifNoneMatch: options.ifNoneMatch === true,
                 etag: options.etag || null
             });
         }
         return { success: false, error: t('bridge.error.syncUnavailable'), unsupported: true };
     }
 
-    async webdavDeletePath(config, subPath) {
+    async webdavDeletePath(config, subPath, etag = null) {
         const localizedConfig = withLocale(config);
         if (this.isTauri) {
             return await this._invokeTauri('sync_webdav_delete_path', {
                 config: localizedConfig,
                 subPath,
-                sub_path: subPath
+                sub_path: subPath,
+                etag
             });
         }
         return false;
@@ -2868,6 +2870,7 @@ class PlatformBridge {
                 file_path: filePath,
                 bytesBase64,
                 bytes_base64: bytesBase64,
+                createOnly: options.createOnly === true,
                 expectedEtag: options.ifMatch || null,
                 expected_etag: options.ifMatch || null
             });
@@ -2883,6 +2886,28 @@ class PlatformBridge {
             });
         }
         return false;
+    }
+
+    async transformSyncPack(bytes, { decompress = false, digest = null } = {}) {
+        const headers = { 'x-linden-gzip': decompress ? 'decode' : 'encode' };
+        if (digest) headers['x-linden-sha256'] = digest;
+        const raw = this.isAndroid
+            ? await this._invokeTauri('sync_pack_gzip', { bytesBase64: this._bytesToBase64(bytes), decompress, digest })
+            : await this._invokeTauri('sync_pack_gzip', bytes, { headers });
+        const result = new Uint8Array(await this._normalizeBinaryArrayBuffer(raw));
+        if (result.length <= 64) throw new Error('Invalid native sync gzip response');
+        return { bytes: result.subarray(64), sha256: new TextDecoder().decode(result.subarray(0, 64)) };
+    }
+
+    async writeAppBackupSnapshot(bytes, digest) {
+        if (this.isAndroid) return await this._invokeTauri('fs_write_app_backup_snapshot', { bytesBase64: this._bytesToBase64(bytes), digest });
+        return await this._invokeTauri('fs_write_app_backup_snapshot', bytes, { headers: { 'x-linden-sha256': digest } });
+    }
+
+    async listAppBackups() { return await this._invokeTauri('fs_list_app_backups'); }
+
+    async readAppBackupSnapshot(name) {
+        return await this._normalizeBinaryArrayBuffer(await this._invokeTauri('fs_read_app_backup_snapshot', { name }));
     }
 
     // Legacy compatibility aliases on platformBridge

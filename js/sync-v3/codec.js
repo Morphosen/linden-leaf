@@ -669,6 +669,7 @@ export async function encodePack({
     }) : []
 
     const envelope = {
+        ...(extraMeta && typeof extraMeta === 'object' ? extraMeta : {}),
         magic: PACK_MAGIC,
         schemaMajor: SCHEMA_MAJOR,
         schemaMinor: Number.isSafeInteger(schemaMinor) && schemaMinor >= 0 ? schemaMinor : SCHEMA_MINOR,
@@ -680,8 +681,7 @@ export async function encodePack({
         height,
         cover: validatedCover,
         blobs: cleanBlobs,
-        state: encodePackState(stateMap, codec),
-        ...(extraMeta && typeof extraMeta === 'object' ? extraMeta : {})
+        state: encodePackState(stateMap, codec)
     }
 
     const rawText = canonicalJson(envelope)
@@ -691,8 +691,12 @@ export async function encodePack({
         throw new PackCodecError(`Pack uncompressed size ${rawBytes.byteLength} exceeds ${maxUncompressed}`, 'LIMIT_EXCEEDED')
     }
 
-    const bytes = options.compress === false ? rawBytes : await gzipCompressBytes(rawBytes)
-    const sha256 = await sha256Hex(bytes)
+    const native = options.compress !== false && options.nativeCodec ? await options.nativeCodec(rawBytes) : null
+    const bytes = native?.bytes || (options.compress === false ? rawBytes : await gzipCompressBytes(rawBytes))
+    if (options.compress !== false && bytes.byteLength > DEFAULT_PACK_LIMITS.maxCompressedBytes) {
+        throw new PackCodecError('Pack compressed size exceeds limit', 'LIMIT_EXCEEDED')
+    }
+    const sha256 = native?.sha256 || await sha256Hex(bytes)
     const fileName = buildPackObjectName({ libraryId, epoch, lane, height, streamId, pubSeq, digest: sha256 })
 
     return {
@@ -727,7 +731,17 @@ export async function decodePack(bytes, options = {}) {
         )
     }
 
-    const actualSha256 = await sha256Hex(u8)
+    const isGzip = u8.length >= 2 && u8[0] === 0x1f && u8[1] === 0x8b
+    const expected = options.expectedSha256 || parsePackObjectName(options.fileNameHint || '')?.sha256
+    let native = null
+    if (isGzip && expected && options.nativeCodec) {
+        try {
+            native = await options.nativeCodec(u8, { decompress: true, digest: expected })
+        } catch (error) {
+            throw new PackCodecError(String(error?.message || error), 'NATIVE_DECODE_FAILED')
+        }
+    }
+    const actualSha256 = native?.sha256 || await sha256Hex(u8)
     if (options.expectedSha256 && options.expectedSha256 !== actualSha256) {
         throw new PackCodecError(
             `Pack SHA-256 mismatch: expected ${options.expectedSha256}, got ${actualSha256}`,
@@ -736,10 +750,10 @@ export async function decodePack(bytes, options = {}) {
         )
     }
 
-    const isGzip = u8.length >= 2 && u8[0] === 0x1f && u8[1] === 0x8b
     let rawBytes
     if (isGzip) {
-        rawBytes = await gzipDecompressBounded(u8, limits.maxUncompressedBytes)
+        rawBytes = native?.bytes || await gzipDecompressBounded(u8, limits.maxUncompressedBytes)
+        if (rawBytes.byteLength > limits.maxUncompressedBytes) throw new PackCodecError('Pack exceeds decoded size limit', 'LIMIT_EXCEEDED')
     } else if (options.allowUncompressed === true) {
         if (u8.byteLength > limits.maxUncompressedBytes) {
             throw new PackCodecError('Uncompressed pack exceeds size limit', 'LIMIT_EXCEEDED')
@@ -842,7 +856,7 @@ export async function decodePack(bytes, options = {}) {
         sha256: actualSha256,
         compressedByteLength: u8.byteLength,
         rawByteLength: rawBytes.byteLength,
-        canCompact: doc.schemaMinor <= SCHEMA_MINOR,
+        canCompact: doc.schemaMinor === SCHEMA_MINOR && Object.keys(unknownFields).length === 0,
         header: {
             magic: doc.magic,
             schemaMajor: doc.schemaMajor,

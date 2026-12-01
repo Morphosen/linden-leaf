@@ -186,6 +186,8 @@ function runIdbTx(db, storeNames, mode, executor) {
     })
 }
 
+const recordEpoch = row => row?.epoch ?? 1
+
 function buildEntityRecord(entityKey, state, prevRev = 0, extra = {}) {
     const parsed = parseEntityKey(entityKey)
     const lane = getLaneForEntityKey(parsed.tuple)
@@ -194,6 +196,7 @@ function buildEntityRecord(entityKey, state, prevRev = 0, extra = {}) {
         tuple: parsed.tuple,
         lane,
         kind: parsed.kind,
+        epoch: extra?.epoch ?? 1,
         bookGen: parsed.generationId,
         V: state.V,
         P: state.P,
@@ -338,15 +341,18 @@ export class SyncRepository {
             if (token && (token.entityKey !== parsed.key || token.libraryId !== core.libraryId || token.epoch !== core.epoch)) {
                 throw new Error('Observation token entity, library, or epoch mismatch')
             }
-            const existing = await idbReq(entStore.get(parsed.key))
-            const prevState = existing ? { V: existing.V, P: existing.P } : EMPTY_ENTITY
+            const stored = await idbReq(entStore.get(parsed.key))
+            const existing = recordEpoch(stored) === core.epoch ? stored : null
+            if (existing && options.skipExisting) continue
+            const prevState = existing ? { V: existing.V, P: existing.P } :
+                op.tombstone ? editEntity(EMPTY_ENTITY, actor, { presence: ['put', true] }).state : EMPTY_ENTITY
             const operation = typeof op.patch === 'function' ? op.patch(prevState, existing) : op
             if (!operation?.patch) continue
             const edited = editEntity(prevState, actor, operation.patch, operation.seenByField ?? null)
             const dirtyKey = canonicalJson([core.libraryId, core.endpointGeneration, parsed.key])
             const existingDirty = await idbReq(dirtyStore.get(dirtyKey))
             const nextLocalRev = Math.max(existing?.localEditRev || 0, existingDirty?.localEditRev || 0) + 1
-            const rec = buildEntityRecord(parsed.key, edited.state, existing?.stateRev, { ...op, localEditRev: nextLocalRev })
+            const rec = buildEntityRecord(parsed.key, edited.state, existing?.stateRev, { ...op, epoch: core.epoch, localEditRev: nextLocalRev })
             entStore.put(rec)
 
             const maxForActor = edited.state.V.find(v => v[0] === actor)?.[1] || 0
@@ -359,6 +365,7 @@ export class SyncRepository {
                 key: dirtyKey,
                 libraryId: core.libraryId,
                 endpointGeneration: core.endpointGeneration,
+                epoch: core.epoch,
                 entityKey: parsed.key,
                 lane: rec.lane,
                 localEditRev: nextLocalRev,
@@ -394,7 +401,8 @@ export class SyncRepository {
             const metaStore = tx.objectStore('sync_meta')
             const entStore = tx.objectStore('sync_entities')
             const core = await idbReq(metaStore.get('core_meta'))
-            const rec = await idbReq(entStore.get(parsed.key))
+            const stored = await idbReq(entStore.get(parsed.key))
+            const rec = recordEpoch(stored) === core.epoch ? stored : null
             const state = rec ? { V: rec.V, P: rec.P } : EMPTY_ENTITY
             const observedDots = observedDotsByField(state, fields)
             const baselineValues = {}
@@ -472,8 +480,13 @@ export class SyncRepository {
         const db = await this._openDb()
         if (!db.objectStoreNames.contains('sync_entities')) return false
         const latest = await this.openEditor(token.entityKey, ['position'])
-        if (!latest) return false
-        token.observedDotsByField = latest.observedDotsByField
+        if (!latest || token.libraryId !== latest.libraryId || token.epoch !== latest.epoch) return false
+        const candidate = latest.baselineValues.position?.find(value => value.actor === remotePositionEntry.actor && value.seq === remotePositionEntry.seq)
+        if (!candidate) return false
+        const observed = token.observedDotsByField.position || []
+        if (!observed.some(([actor, seq]) => actor === candidate.actor && seq === candidate.seq)) {
+            token.observedDotsByField = { ...token.observedDotsByField, position: [...observed, [candidate.actor, candidate.seq]] }
+        }
         token.stateRev = latest.stateRev
         return true
     }
@@ -492,7 +505,9 @@ export class SyncRepository {
             const endpointGeneration = options.endpointGeneration || core.endpointGeneration
 
             const allDirty = await idbReq(dirtyStore.index('byLibraryEndpoint').getAll([libraryId, endpointGeneration]))
-            const laneDirty = (allDirty || []).filter(d => d && d.lane === lane)
+            let laneDirty = (allDirty || []).filter(d => d?.lane === lane && recordEpoch(d) === core.epoch)
+            const bookGen = lane === 'hot' ? options.bookGen || (laneDirty[0] && parseEntityKey(laneDirty[0].entityKey).generationId) : null
+            if (bookGen) laneDirty = laneDirty.filter(d => parseEntityKey(d.entityKey).generationId === bookGen)
             if (laneDirty.length === 0 && !options.includeCleanEntities) {
                 return null
             }
@@ -500,12 +515,11 @@ export class SyncRepository {
             const stateMap = new Map()
             const frozenDirtyRevs = []
             const maxEntities = Number(options.maxEntities) || 1000
-            let heightHint = 0
 
             if (options.includeCleanEntities) {
                 const allLaneEnts = await idbReq(entStore.index('lane').getAll(lane))
                 for (const ent of (allLaneEnts || [])) {
-                    if (!ent) continue
+                    if (!ent || recordEpoch(ent) !== core.epoch || bookGen && ent.bookGen !== bookGen) continue
                     stateMap.set(ent.key, { V: ent.V, P: ent.P })
                 }
                 for (const d of laneDirty) {
@@ -514,7 +528,7 @@ export class SyncRepository {
             } else {
                 for (const d of laneDirty.slice(0, maxEntities)) {
                     const ent = await idbReq(entStore.get(d.entityKey))
-                    if (!ent) continue
+                    if (!ent || recordEpoch(ent) !== core.epoch) continue
                     stateMap.set(ent.key, { V: ent.V, P: ent.P })
                     frozenDirtyRevs.push([d.entityKey, d.localEditRev])
                 }
@@ -528,7 +542,7 @@ export class SyncRepository {
                 lane,
                 streamId: this._processStreamId,
                 pubSeq: currentPubSeq,
-                height: heightHint,
+                height: 0,
                 stateMap,
                 frozenDirtyRevs
             }
@@ -548,10 +562,12 @@ export class SyncRepository {
             }
 
             core.pubSeqByLane = core.pubSeqByLane || {}
-            const nextSeq = Math.max(pendingInput.pubSeq, (core.pubSeqByLane[pendingInput.lane] || 0) + 1)
+            const epoch = pendingInput.epoch ?? core.epoch
+            if (epoch !== core.epoch) throw new Error('Cannot publish to an inactive epoch')
             const id = canonicalJson([
                 pendingInput.libraryId,
                 pendingInput.endpointGeneration,
+                epoch,
                 pendingInput.lane,
                 pendingInput.streamId,
                 pendingInput.pubSeq
@@ -560,10 +576,26 @@ export class SyncRepository {
             if (existing && existing.sha256 !== pendingInput.sha256) {
                 throw new Error('Slot collision: cannot overwrite existing pending slot with different bytes')
             }
+            if (existing) return existing
+            const reserved = core.pubSeqByLane[pendingInput.lane] || 0
+            if (!Number.isSafeInteger(pendingInput.pubSeq) || pendingInput.pubSeq <= reserved) {
+                throw new Error('Publication sequence is already reserved')
+            }
+            let supersedes = []
+            if (pendingInput.replacesId) {
+                const previous = await idbReq(pendingStore.get(pendingInput.replacesId))
+                if (!previous || previous.libraryId !== core.libraryId || previous.endpointGeneration !== core.endpointGeneration ||
+                    previous.epoch !== epoch || previous.lane !== pendingInput.lane || previous.status === 'SUPERSEDED') {
+                    throw new Error('Cannot supersede an inactive publication')
+                }
+                supersedes = [...(previous.supersedes || []), previous.id]
+                pendingStore.put({ ...previous, status: 'SUPERSEDED' })
+            }
             const record = {
                 id,
                 libraryId: pendingInput.libraryId,
                 endpointGeneration: pendingInput.endpointGeneration,
+                epoch,
                 lane: pendingInput.lane,
                 streamId: pendingInput.streamId,
                 pubSeq: pendingInput.pubSeq,
@@ -574,13 +606,15 @@ export class SyncRepository {
                 frozenDirtyRevs: pendingInput.frozenDirtyRevs || [],
                 cover: pendingInput.cover || { mode: 'intervals', intervals: [] },
                 status: pendingInput.status || 'FROZEN',
+                purpose: pendingInput.purpose || 'data',
+                supersedes,
                 remotePhysicalId: pendingInput.remotePhysicalId || null,
                 retryCount: pendingInput.retryCount || 0,
                 createdAt: existing?.createdAt || Date.now(),
                 updatedAt: Date.now()
             }
             pendingStore.put(record)
-            core.pubSeqByLane[pendingInput.lane] = Math.max(core.pubSeqByLane[pendingInput.lane] || 0, nextSeq)
+            core.pubSeqByLane[pendingInput.lane] = pendingInput.pubSeq
             metaStore.put(core)
             return record
         })
@@ -633,7 +667,8 @@ export class SyncRepository {
                 const stagedForPack = new Map()
                 for (const [rawKey, incomingState] of pack.stateMap.entries()) {
                     const key = canonicalEntityKey(rawKey)
-                    const currentRec = updatedEntities.get(key) || await idbReq(entStore.get(key))
+                    const stored = updatedEntities.get(key) || await idbReq(entStore.get(key))
+                    const currentRec = recordEpoch(stored) === core.epoch ? stored : null
                     const currentState = currentRec ? { V: currentRec.V, P: currentRec.P } : EMPTY_ENTITY
 
                     // High-water diagnostic for stable actor
@@ -648,7 +683,7 @@ export class SyncRepository {
                     try {
                         const joined = joinEntity(currentState, incomingState)
                         if (!entitiesEqual(currentState, joined)) {
-                            stagedForPack.set(key, buildEntityRecord(key, joined, currentRec?.stateRev, currentRec))
+                            stagedForPack.set(key, buildEntityRecord(key, joined, currentRec?.stateRev, { ...currentRec, epoch: core.epoch }))
                         }
                     } catch (err) {
                         if (err instanceof EquivocationError) {
@@ -681,6 +716,7 @@ export class SyncRepository {
                         pack.header.pubSeq,
                         pack.sha256
                     ])
+                    const previous = await idbReq(objStore.get(objId))
                     objStore.put({
                         id: objId,
                         libraryId,
@@ -691,9 +727,14 @@ export class SyncRepository {
                         streamId: pack.header.streamId,
                         pubSeq: pack.header.pubSeq,
                         height: pack.header.height,
+                        epoch: pack.header.epoch,
+                        schemaMajor: pack.header.schemaMajor,
+                        schemaMinor: pack.header.schemaMinor,
+                        canCompact: pack.canCompact,
+                        pendingAssets: pack.pendingAssets || [],
                         sha256: pack.sha256,
                         cover: pack.header.cover,
-                        appliedAt: Date.now()
+                        appliedAt: previous?.appliedAt ?? options.appliedAt ?? Date.now()
                     })
                     appliedPacks++
                 }
@@ -731,7 +772,9 @@ export class SyncRepository {
 
             const targetEp = options.endpointGeneration || core.endpointGeneration
             const targetLib = options.libraryId || core.libraryId
-            if (pending.libraryId !== targetLib || pending.endpointGeneration !== targetEp) {
+            if (pending.libraryId !== targetLib || targetLib !== core.libraryId ||
+                pending.endpointGeneration !== targetEp || targetEp !== core.endpointGeneration ||
+                (pending.epoch || core.epoch) !== core.epoch) {
                 return { acked: false, reason: 'endpoint_mismatch' }
             }
 
@@ -749,6 +792,7 @@ export class SyncRepository {
                 }
             }
             pendingStore.delete(pendingId)
+            for (const id of pending.supersedes || []) pendingStore.delete(id)
             return { acked: true, clearedDirty, preservedDirty }
         })
     }
@@ -766,7 +810,8 @@ export class SyncRepository {
 
             const { core } = await this._resolveWriterActorAndMeta(metaStore, options)
             const prevEp = core.endpointGeneration
-            if (prevEp === nextEp) return { switched: false, endpointGeneration: nextEp }
+            const targetLibraryId = options.targetLibraryId || core.libraryId
+            if (prevEp === nextEp && targetLibraryId === core.libraryId) return { switched: false, endpointGeneration: nextEp }
 
             // Clean old endpoint pending & object tracking without discarding authoritative entities
             const oldPendings = await idbReq(pendingStore.index('byLibraryEndpoint').getAll([core.libraryId, prevEp])) || []
@@ -777,16 +822,23 @@ export class SyncRepository {
             for (const d of oldDirty) dirtyStore.delete(d.key)
 
             core.endpointGeneration = nextEp
+            core.libraryId = targetLibraryId
+            core.importedRemoteV2 = false
+            core.lastColdSyncAt = 0
+            core.quarantinedStreams = []
+            if (core.epoch > 1) core.epochInitialization = { previousEpoch: core.epoch - 1 }
             metaStore.put(core)
 
             // Mark all current authoritative entities dirty for bootstrap to new endpoint
             const allEnts = await idbReq(entStore.getAll()) || []
             for (const ent of allEnts) {
+                if (recordEpoch(ent) !== core.epoch) continue
                 const dirtyKey = canonicalJson([core.libraryId, nextEp, ent.key])
                 dirtyStore.put({
                     key: dirtyKey,
                     libraryId: core.libraryId,
                     endpointGeneration: nextEp,
+                    epoch: core.epoch,
                     entityKey: ent.key,
                     lane: ent.lane,
                     localEditRev: ent.localEditRev || 0,
@@ -798,13 +850,231 @@ export class SyncRepository {
         })
     }
 
+    async updatePending(pendingId, change) {
+        const db = await this._openDb()
+        return await runIdbTx(db, ['sync_pending', 'sync_meta'], 'readwrite', async tx => {
+            const store = tx.objectStore('sync_pending')
+            const core = await idbReq(tx.objectStore('sync_meta').get('core_meta'))
+            const row = await idbReq(store.get(pendingId))
+            if (!row || !core || row.libraryId !== core.libraryId || row.endpointGeneration !== core.endpointGeneration ||
+                (row.epoch || core.epoch) !== core.epoch) throw new Error('Pending publication is no longer active')
+            const next = { ...row }
+            for (const name of ['status', 'remotePhysicalId', 'retryCount', 'attemptedAt']) {
+                if (Object.hasOwn(change, name)) next[name] = change[name]
+            }
+            store.put(next)
+            return next
+        })
+    }
+
+    async setSyncOptions(change, expected = null) {
+        const db = await this._openDb()
+        return await runIdbTx(db, ['sync_meta'], 'readwrite', async tx => {
+            const store = tx.objectStore('sync_meta')
+            const { core } = await this._resolveWriterActorAndMeta(store)
+            if (expected && (core.libraryId !== expected.libraryId || core.epoch !== expected.epoch ||
+                core.endpointGeneration !== expected.endpointGeneration)) throw new Error('Sync settings belong to a stale endpoint')
+            if (change.selectiveSync) core.selectiveSync = { ...core.selectiveSync, ...change.selectiveSync }
+            if (typeof change.autoCleanup === 'boolean') core.autoCleanup = change.autoCleanup
+            if (change.epochSealed === true) delete core.epochInitialization
+            if (change.quarantinedStreams) {
+                core.quarantinedStreams = Array.from(new Set([...(core.quarantinedStreams || []), ...change.quarantinedStreams])).sort()
+            }
+            if (change.lastColdSyncAt !== undefined) core.lastColdSyncAt = change.lastColdSyncAt
+            store.put(core)
+            return core
+        })
+    }
+
+    async getContentBlocks(digests) {
+        const db = await this._openDb()
+        return await runIdbTx(db, ['content_blocks'], 'readonly', async tx => {
+            const store = tx.objectStore('content_blocks')
+            const rows = await Promise.all(Array.from(digests, digest => idbReq(store.get(digest))))
+            return new Map(rows.filter(Boolean).map(row => [row.digest, row]))
+        })
+    }
+
+    async putContentBlocks(blocks) {
+        if (!blocks.length) return
+        const db = await this._openDb()
+        await runIdbTx(db, ['content_blocks'], 'readwrite', async tx => {
+            const store = tx.objectStore('content_blocks')
+            for (const block of blocks) store.put(block)
+        })
+    }
+
+    async markPublishedBlock(block, scopeKey) {
+        const db = await this._openDb()
+        await runIdbTx(db, ['content_blocks'], 'readwrite', async tx => {
+            const store = tx.objectStore('content_blocks')
+            const current = await idbReq(store.get(block.digest))
+            const publishedScopes = [...new Set([...(current?.publishedScopes || []), scopeKey])]
+            store.put({ ...block, publishedScopes })
+        })
+    }
+
+    async projectAll(projectionStores, projectionWriter) {
+        const db = await this._openDb()
+        return await runIdbTx(db, ['sync_entities', 'sync_meta', 'content_blocks', ...projectionStores], 'readwrite',
+            async tx => {
+                const core = await idbReq(tx.objectStore('sync_meta').get('core_meta'))
+                return await projectionWriter(tx, null, core)
+            })
+    }
+
+    async snapshotAuthority() {
+        await this.ensureMeta()
+        const db = await this._openDb()
+        return await runIdbTx(db, V3_STORE_NAMES, 'readonly', async tx => {
+            const read = name => idbReq(tx.objectStore(name).getAll())
+            const [entities, dirty, pending, objects, meta, blocks] = await Promise.all(V3_STORE_NAMES.map(read))
+            const { installActor, actorHighWater, pubSeqByLane, ...library } = meta.find(record => record.key === 'core_meta')
+            const active = row => recordEpoch(row) === library.epoch
+            const current = row => active(row) && row.libraryId === library.libraryId && row.endpointGeneration === library.endpointGeneration
+            return { library, entities: entities.filter(active), dirty: dirty.filter(current),
+                pending: pending.filter(current), objects: objects.filter(current), blocks }
+        })
+    }
+
+    async importOperationsOnce(operations, marker = 'migratedFromV2', blocks = []) {
+        if (!['migratedFromV2', 'importedRemoteV2'].includes(marker)) throw new Error('Unknown sync migration')
+        const db = await this._openDb()
+        return await runIdbTx(db, ['sync_entities', 'sync_dirty', 'sync_meta', 'content_blocks'], 'readwrite', async tx => {
+            const meta = tx.objectStore('sync_meta')
+            const { core } = await this._resolveWriterActorAndMeta(meta)
+            if (core[marker]) return false
+            const { core: updated } = await this._mutateInTx(tx, operations, { skipExisting: true })
+            for (const block of blocks) tx.objectStore('content_blocks').put(block)
+            updated[marker] = true
+            meta.put(updated)
+            return true
+        })
+    }
+
+    async advanceEpoch(epoch, snapshot, { initialize = false, backupName } = {}) {
+        if (!backupName) throw new Error('A verified backup is required to advance the epoch')
+        const db = await this._openDb()
+        const actor = 'act_' + generateCsprngId128()
+        const next = await runIdbTx(db, V3_STORE_NAMES, 'readwrite', async tx => {
+            const meta = tx.objectStore('sync_meta')
+            const { core } = await this._resolveWriterActorAndMeta(meta)
+            if (!Number.isSafeInteger(epoch) || epoch <= core.epoch || (initialize && epoch !== core.epoch + 1) ||
+                snapshot.library.libraryId !== core.libraryId || snapshot.library.epoch !== core.epoch ||
+                snapshot.library.endpointGeneration !== core.endpointGeneration) {
+                throw new Error('The backup does not match the active synchronization scope')
+            }
+            const entities = tx.objectStore('sync_entities')
+            const dirty = tx.objectStore('sync_dirty')
+            const pendingStore = tx.objectStore('sync_pending')
+            const objects = tx.objectStore('sync_objects')
+            const old = await idbReq(entities.getAll())
+            const active = old.filter(row => recordEpoch(row) === core.epoch)
+            const backed = new Map(snapshot.entities.map(row => [row.key, row.stateRev]))
+            if (active.length !== backed.size || active.some(row => backed.get(row.key) !== row.stateRev)) {
+                throw new Error('Synchronization data changed while the backup was being written')
+            }
+            const scope = [core.libraryId, core.endpointGeneration]
+            const [dirtyRows, pendingRows, objectRows] = await Promise.all([dirty, pendingStore, objects].map(
+                store => idbReq(store.index('byLibraryEndpoint').getAll(scope))))
+            if (pendingRows.filter(row => recordEpoch(row) === core.epoch).length !== snapshot.pending.length) {
+                throw new Error('Frozen publications changed while the backup was being written')
+            }
+
+            // Retain the original records in the same transaction as the
+            // scope change. Epoch selection keeps archived data out of sync.
+            meta.put({
+                key: 'epoch_archive:' + canonicalJson([...scope, core.epoch]),
+                backupName, epoch: core.epoch, createdAt: Date.now(),
+                entities: active, dirty: dirtyRows.filter(row => recordEpoch(row) === core.epoch),
+                pending: pendingRows.filter(row => recordEpoch(row) === core.epoch),
+                objects: objectRows.filter(row => recordEpoch(row) === core.epoch)
+            })
+            core.epoch = epoch
+            core.installActor = actor
+            core.actorHighWater = {}
+            core.pubSeqByLane = {}
+            core.quarantinedStreams = []
+            core.lastColdSyncAt = 0
+            if (initialize) core.epochInitialization = { previousEpoch: snapshot.library.epoch }
+            else delete core.epochInitialization
+
+            if (initialize) {
+                for (const old of active) {
+                    if (!old.P.length || (old.kind === 'book' && !old.P.some(dot => dot[2] === 'presence' && dot[3] === 'true'))) continue
+                    const state = { V: [[actor, old.P.length]], P: old.P.map((dot, index) => [actor, index + 1, dot[2], dot[3]]) }
+                    const row = buildEntityRecord(old.key, state, old.stateRev, { epoch, localEditRev: 1 })
+                    entities.put(row)
+                    core.actorHighWater[row.key] = { [actor]: row.P.length }
+                    const key = canonicalJson([core.libraryId, core.endpointGeneration, row.key])
+                    dirty.put({
+                        key, libraryId: core.libraryId, endpointGeneration: core.endpointGeneration, epoch,
+                        entityKey: row.key, lane: row.lane, stateRev: row.stateRev, localEditRev: row.localEditRev, updatedAt: Date.now()
+                    })
+                }
+            }
+            meta.put(core)
+            return core
+        })
+        this._processStreamId = generateCsprngId128()
+        if (next.actorMode === 'strict') this._processStrictActor = 'act_' + generateCsprngId128()
+        return next
+    }
+
+    async restoreAuthority(snapshot, { projectionStores = [], projectionWriter = null, allowOlder = false } = {}) {
+        const db = await this._openDb()
+        const actor = 'act_' + generateCsprngId128()
+        const result = await runIdbTx(db, [...new Set([...V3_STORE_NAMES, ...projectionStores])], 'readwrite', async tx => {
+            const meta = tx.objectStore('sync_meta')
+            const { core } = await this._resolveWriterActorAndMeta(meta)
+            if (core.libraryId !== snapshot.library.libraryId || snapshot.library.epoch > core.epoch ||
+                (snapshot.library.epoch < core.epoch && !allowOlder)) throw new Error('Backup is from a different synchronization scope')
+            const entities = tx.objectStore('sync_entities')
+            const dirty = tx.objectStore('sync_dirty')
+            const content = tx.objectStore('content_blocks')
+            const unpublished = new Set(snapshot.dirty.map(row => row.entityKey))
+            const rebasing = snapshot.library.epoch < core.epoch
+            for (const block of snapshot.blocks) content.put(block)
+            for (const source of snapshot.entities) {
+                const row = await idbReq(entities.get(source.key))
+                const existing = row && recordEpoch(row) === core.epoch ? row : null
+                let state = { V: source.V, P: source.P }
+                if (rebasing) {
+                    // Old deletes and retired book generations have no
+                    // authority in the new epoch. Keep unpublished children.
+                    if (!unpublished.has(source.key) || !source.P.length || source.kind === 'book') continue
+                    state = { V: [[actor, source.P.length]], P: source.P.map((dot, index) => [actor, index + 1, dot[2], dot[3]]) }
+                }
+                const joined = joinEntity(existing || EMPTY_ENTITY, state)
+                const localEditRev = Math.max(existing?.localEditRev || 0, source.localEditRev || 0) + 1
+                const active = buildEntityRecord(source.key, joined, existing?.stateRev, { epoch: core.epoch, localEditRev })
+                entities.put(active)
+                const key = canonicalJson([core.libraryId, core.endpointGeneration, active.key])
+                dirty.put({
+                    key, libraryId: core.libraryId, endpointGeneration: core.endpointGeneration, epoch: core.epoch,
+                    entityKey: active.key, lane: active.lane, stateRev: active.stateRev, localEditRev, updatedAt: Date.now()
+                })
+            }
+            core.installActor = actor
+            core.actorHighWater = {}
+            meta.put(core)
+            if (projectionWriter) await projectionWriter(tx, null, core)
+            return core
+        })
+        this._processStreamId = generateCsprngId128()
+        if (result.actorMode === 'strict') this._processStrictActor = 'act_' + generateCsprngId128()
+        return result
+    }
+
     async getAllEntitiesMap() {
         const db = await this._openDb()
         if (!db.objectStoreNames.contains('sync_entities')) return new Map()
-        return await runIdbTx(db, ['sync_entities'], 'readonly', async tx => {
+        return await runIdbTx(db, ['sync_entities', 'sync_meta'], 'readonly', async tx => {
+            const core = await idbReq(tx.objectStore('sync_meta').get('core_meta'))
             const rows = await idbReq(tx.objectStore('sync_entities').getAll()) || []
             const map = new Map()
             for (const r of rows) {
+                if (recordEpoch(r) !== (core?.epoch ?? 1)) continue
                 map.set(r.key, { V: r.V, P: r.P })
             }
             return map

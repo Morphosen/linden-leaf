@@ -3016,6 +3016,33 @@
           <p data-i18n="modal.syncBehaviorDesc">启动时拉取阅读记录，关闭图书时上传进度和笔记。离线时可继续阅读，恢复连接后再同步。</p>
         </details>
 
+
+        <details class="sync-v3-options">
+          <summary data-i18n="syncV3.options">同步选项</summary>
+          <div class="sync-form-row">
+            <label><input type="checkbox" id="sync-v3-trans" checked> <span data-i18n="syncV3.trans">同步章节译文</span></label>
+            <label><input type="checkbox" id="sync-v3-ink" checked> <span data-i18n="syncV3.ink">同步 PDF 笔迹</span></label>
+            <label><input type="checkbox" id="sync-v3-cleanup" checked> <span data-i18n="syncV3.cleanup">自动清理已被覆盖的旧同步包</span></label>
+          </div>
+          <div class="sync-form-row">
+            <label for="sync-v3-actor" data-i18n="syncV3.actor">写入身份</label>
+            <select id="sync-v3-actor" aria-describedby="sync-v3-actor-help">
+              <option value="normal" data-i18n="syncV3.normal">普通模式 · 复用此安装的身份</option>
+              <option value="strict" data-i18n="syncV3.strict">严格模式 · 每次启动换新身份</option>
+            </select>
+            <p id="sync-v3-actor-help" data-i18n="syncV3.identityHelp">普通模式复用安装身份。需要从磁盘镜像恢复后继续写入时，请用严格模式。</p>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:.5rem">
+            <button type="button" class="btn-secondary-action" id="sync-v3-export" data-i18n="syncV3.export">导出同步备份</button>
+            <button type="button" class="btn-secondary-action" id="sync-v3-list" data-i18n="syncV3.localBackups">本地同步备份</button>
+            <label class="btn-secondary-action" for="sync-v3-restore" data-i18n="syncV3.restore">恢复备份文件</label>
+            <input type="file" id="sync-v3-restore" accept=".llbackup,application/octet-stream">
+            <button type="button" class="btn-secondary-action" id="sync-v3-diagnostics" data-i18n="syncV3.diagnostics">导出同步诊断</button>
+            <button type="button" class="btn-secondary-action" id="sync-v3-conflicts" data-i18n="syncV3.conflicts">查看同步冲突</button>
+            <button type="button" class="btn-secondary-action" id="sync-v3-rotate" data-i18n="syncV3.rotate">开启新的同步代际</button>
+          </div>
+        </details>
+
         <!-- Sync live status card -->
         <div id="sync-status-card" class="sync-status-card">
           <div class="sync-status-card-head">

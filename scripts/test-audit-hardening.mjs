@@ -460,10 +460,14 @@ test('Security & format-consistency contracts hold across frontend, Rust, C, and
   // 5. Android bridge sniffs magic bytes / MIME for extensionless files
   assert.ok(ktBridge.includes('sniffExtensionFromMagic'), 'LindenNativeBridge.kt must sniff magic/MIME when ext is empty');
 
-  // 6. Sync engine routes all preview/lifecycle/refetch reads through parseAndValidateSyncPayload
+  // 6. Legacy import validates its source and the active protocol verifies immutable packs.
   const syncEngineJs = readRepoFile('js/syncEngine.js');
-  const parseCallCount = (syncEngineJs.match(/parseAndValidateSyncPayload\(/g) || []).length;
-  assert.ok(parseCallCount >= 6, `syncEngine.js should route remote/bridge payloads through parseAndValidateSyncPayload (found ${parseCallCount})`);
+  const v3SyncEngineJs = readRepoFile('js/sync-v3/engine.js');
+  assert.match(syncEngineJs, /parseAndValidateSyncPayload\(legacy\.content\)/);
+  assert.match(syncEngineJs, /new SyncV3Engine\(/);
+  assert.doesNotMatch(syncEngineJs, /(?:\.syncSaveRemote|\.writeFile)\s*\(/);
+  assert.match(v3SyncEngineJs, /decodePack\(bytes,\s*\{\s*expectedSha256: ref\.sha256,\s*fileNameHint: ref\.name/);
+  assert.match(v3SyncEngineJs, /(?:await this\.verifyPack\(confirmed, ref\)[\s\S]*await this\.applyPack\(verified)/);
 
   // 7. Advanced settings surfaces storage write failure instead of empty catch
   const advJs = readRepoFile('js/advanced-settings.js');

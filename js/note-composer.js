@@ -192,6 +192,7 @@ export class NoteComposer {
             title: options.title || t('annotations.addNoteTitle'),
             quoteText: String(options.quoteText || '').trim(),
             note: String(options.initialNote || ''),
+            noteCandidates: (options.noteCandidates || []).filter(value => typeof value === 'string'),
             color: canonicalColor,
             uiColor: getHighlightUiHex(canonicalColor, isDarkTheme),
             showColorPicker: options.showColorPicker !== false,
@@ -214,6 +215,29 @@ export class NoteComposer {
         }
 
         this._renderFloatingCard(session)
+    }
+
+    _renderNoteVersions(textarea, session) {
+        textarea?.parentElement?.querySelector?.('.note-composer-alternatives')?.remove()
+        if (!textarea || session.noteCandidates.length < 2) return
+        const details = document.createElement('details')
+        details.className = 'note-composer-alternatives'
+        details.open = true
+        const label = document.createElement('summary')
+        label.textContent = t('syncV3.noteAlternatives')
+        details.append(label)
+        for (const [index, value] of session.noteCandidates.entries()) {
+            const button = document.createElement('button')
+            button.type = 'button'
+            button.className = 'btn-secondary-action'
+            button.textContent = t('syncV3.useCandidate', { count: index + 1 })
+            button.addEventListener('click', () => { textarea.value = value })
+            const content = document.createElement('pre')
+            content.style.cssText = 'max-height:6rem;overflow:auto;white-space:pre-wrap'
+            content.textContent = value
+            details.append(button, content)
+        }
+        textarea.before(details)
     }
 
     _renderFloatingCard(session) {
@@ -281,6 +305,7 @@ export class NoteComposer {
             textarea.value = session.note
             textarea.placeholder = t('annotations.addNotePlaceholder')
         }
+        this._renderNoteVersions(textarea, session)
         if (hintEl) {
             hintEl.hidden = isMobile
             hintEl.textContent = t('noteComposer.shortcutHint')
@@ -418,6 +443,7 @@ export class NoteComposer {
         }
 
         const textarea = box.querySelector('.inline-composer-textarea')
+        this._renderNoteVersions(textarea, session)
         if (textarea) {
             textarea.value = session.note
             textarea.addEventListener('input', () => this._autoResizeTextarea(textarea))

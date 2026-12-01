@@ -2152,6 +2152,7 @@ dependencies = [
  "base64 0.22.1",
  "cc",
  "dirs",
+ "flate2",
  "rayon",
  "reqwest 0.12.28",
  "rfd",

@@ -39,7 +39,15 @@ export class ReadingPresetsManager {
 
     save() {
         try {
+            const previous = JSON.parse(localStorage.getItem(STORAGE_KEY_PRESETS) || '[]')
             localStorage.setItem(STORAGE_KEY_PRESETS, JSON.stringify(this.presets))
+            if (typeof indexedDB !== 'undefined') {
+                const current = structuredClone(this.presets)
+                this.syncWrite = (this.syncWrite || Promise.resolve()).then(async () => {
+                    const db = await import('./db.js')
+                    await db.setSyncReadingPresets(Array.isArray(previous) ? previous : [], current)
+                }).catch(error => console.warn('[ReadingPresets] Could not persist synchronization changes', error))
+            }
             if (this.activePresetId) {
                 localStorage.setItem(STORAGE_KEY_ACTIVE_PRESET, this.activePresetId)
             } else {

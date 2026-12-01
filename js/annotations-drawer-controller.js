@@ -320,11 +320,12 @@ export class AnnotationsDrawerController {
                     title: t('annotations.editNoteTitle'),
                     quoteText: hl?.text || '',
                     initialNote: currentNote,
+                    noteCandidates: editorToken?.baselineValues.note?.map(value => value.value),
                     initialColor: hl?.color || '#facc15',
                     showColorPicker: true,
                     anchorRect,
                     onSave: async ({ note, color }) => {
-                        await this.updateHighlightNote(targetValue, note, color, { editorToken })
+                        await this.updateHighlightNote(targetValue, note, color, { editorToken, initialNote: currentNote, initialColor: hl?.color })
                     }
                 })
             }
@@ -674,11 +675,12 @@ export class AnnotationsDrawerController {
                     title: t('annotations.editNoteTitle'),
                     quoteText: hl.text || '',
                     initialNote: hl.note || '',
+                    noteCandidates: editorToken?.baselineValues.note?.map(value => value.value),
                     initialColor: hl.color || DEFAULT_HIGHLIGHT_COLOR,
                     showColorPicker: true,
                     anchorRect: absRect,
                     onSave: async ({ note, color }) => {
-                        await this.updateHighlightNote(hl.id, note, color, { editorToken })
+                        await this.updateHighlightNote(hl.id, note, color, { editorToken, initialNote: hl.note || '', initialColor: hl.color })
                     }
                 })
                 return
@@ -1017,17 +1019,32 @@ export class AnnotationsDrawerController {
         return true
     }
 
-    async updateHighlightNote(value, newNote, newColor = null, { editorToken = null } = {}) {
+    async updateHighlightNote(value, newNote, newColor = null, { editorToken = null, initialNote, initialColor } = {}) {
         const hl = await this.findHighlightByCFI(value)
         if (hl) {
             const hadNote = Boolean((hl.note || '').trim())
             const willHaveNote = Boolean((newNote || '').trim())
-            hl.note = newNote
             const normNew = newColor ? normalizeHighlightColor(newColor) : null
-            const colorChanged = Boolean(normNew && normNew !== normalizeHighlightColor(hl.color))
+            const colorChanged = Boolean(normNew && normNew !== normalizeHighlightColor(initialColor || hl.color))
+            const noteChanged = newNote !== (initialNote ?? hl.note ?? '') || (editorToken?.baselineValues.note?.length || 0) > 1
+            if (noteChanged) hl.note = newNote
             if (colorChanged) hl.color = normNew
             hl.updatedAt = Date.now()
-            await db.saveHighlight(hl, { editorToken })
+            if (editorToken && db.commitHighlightEditorToken) {
+                const patch = {}
+                const recordPatch = { updatedAt: hl.updatedAt }
+                if (noteChanged) {
+                    patch.note = ['put', newNote]
+                    recordPatch.note = newNote
+                }
+                if (colorChanged) {
+                    patch.style = ['put', { color: normNew, style: hl.style || 'highlight' }]
+                    recordPatch.color = normNew
+                }
+                if (Object.keys(patch).length) await db.commitHighlightEditorToken(editorToken, patch, { recordPatch })
+            } else {
+                await db.saveHighlight(hl)
+            }
             if (colorChanged || hadNote !== willHaveNote || willHaveNote) {
                 if (this.app.foliateView && hl.cfi) {
                     try {
@@ -1769,11 +1786,12 @@ export class AnnotationsDrawerController {
                     title: t('annotations.editNoteTitle'),
                     quoteText: note.text || '',
                     initialNote: note.note || '',
+                    noteCandidates: editorToken?.baselineValues.note?.map(value => value.value),
                     initialColor: note.color || '#facc15',
                     showColorPicker: true,
                     preferSidebar: true,
                     onSave: async ({ note: nextNote, color: nextColor }) => {
-                        await this.updateHighlightNote(note.id, nextNote, nextColor, { editorToken })
+                        await this.updateHighlightNote(note.id, nextNote, nextColor, { editorToken, initialNote: note.note || '', initialColor: note.color })
                     }
                 })
             })
