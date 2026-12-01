@@ -2,17 +2,198 @@ import { computeContentHash, contentIdentityRelation, identityHashes, identityAl
 export { computeContentHash } from './document-identity.js'
 import { normalizeTimestampMs, mergeSessionIntervals, calculateIntervalUnionSeconds, buildPdfDrawingKey, remapPdfDrawingId, getSessionDur, computeActiveSessionSeconds } from './reading-data.js'
 export { normalizeTimestampMs, mergeSessionIntervals, calculateIntervalUnionSeconds, buildPdfDrawingKey, remapPdfDrawingId, getSessionDur, computeActiveSessionSeconds } from './reading-data.js'
-// db.js - IndexedDB storage wrapper for Universal E-Book Reader
+// db.js - IndexedDB storage wrapper & EP-SCK+ Façade for Universal E-Book Reader
 import { buildTranslationRevisionArchive, checkTranslationCompatibility } from './translation-job-core.js'
 import { resolveReadingState } from './book-metadata.js'
 import { withReadableBookTitle } from './book-title.js'
 import { getLocale, isEnglish, t } from './i18n.js'
+import {
+    SyncRepository,
+    normalizeTombstoneTypeCanonical,
+    upgradeDbToV13
+} from './sync-v3/repository.js'
+import { parseEntityKey } from './sync-v3/kernel.js'
+import {
+    isEntityTombstoned,
+    makeBookKey,
+    makeBookTagKey,
+    makeBookmarkKey,
+    makeCustomListKey,
+    makeHighlightKey,
+    makeListMemberKey,
+    makePdfDrawingKey,
+    makePortalKey,
+    makeProgressKey,
+    makeSessionKey,
+    makeSettingsKey,
+    makeTagDefKey,
+    makeTranslationKey,
+    projectEntityMap,
+    sanitizeSettingsForSync
+} from './sync-v3/domain.js'
 
 const DB_NAME = 'UniversalReaderDB'
-const DB_VERSION = 12
+const DB_VERSION = 13
+
+const delStoreKey = (delStore, type, id) => {
+    const cleanId = String(id)
+    if (delStore && Array.isArray(delStore.keyPath)) {
+        return [normalizeTombstoneTypeCanonical(type), cleanId]
+    }
+    return cleanId
+}
+
+const putTombstoneRecord = (delStore, record) => {
+    if (!delStore || !record || record.id == null) return
+    const type = normalizeTombstoneTypeCanonical(record.type || record.recordType)
+    delStore.put({ ...record, id: String(record.id), type })
+}
+
+const withSyncStores = (db, storeNames) => {
+    if (!db?.objectStoreNames?.contains?.('sync_entities')) return storeNames
+    const out = [...storeNames]
+    for (const s of ['sync_entities', 'sync_dirty', 'sync_meta']) {
+        if (db.objectStoreNames.contains(s) && !out.includes(s)) out.push(s)
+    }
+    return out
+}
+
+const buildCoreBookMeta = (book = {}) => ({
+    title: book.title || '',
+    author: book.author || '',
+    format: book.format || '',
+    size: book.size || 0,
+    filename: book.filename || '',
+    documentHash: book.documentHash || null,
+    documentHashAliases: Array.isArray(book.documentHashAliases) ? book.documentHashAliases : [],
+    blobRevision: book.blobRevision || null,
+    revisionOrigin: book.revisionOrigin || null,
+    addedAt: book.addedAt || 0,
+    stableKey: book.stableKey || null,
+    textFingerprint: book.textFingerprint || null,
+    txtLayoutVersion: book.txtLayoutVersion ?? null,
+    language: book.language || null
+})
+
+const BOOK_CRDT_OPT_FIELDS = [
+    'customTitle', 'customAuthor', 'isFavorite', 'isArchived',
+    'archivedAt', 'readingStatus', 'completedAt', 'rating',
+    'cloudBackup', 'cropSettings'
+]
+
+const buildBookCrdtOperations = (bookId, incomingMeta, prevBook = null, options = {}) => {
+    const ops = []
+    const patch = {}
+    const isFullCreate = incomingMeta.title != null && !prevBook
+    if (isFullCreate) {
+        patch.presence = ['put', true]
+        patch.coreMeta = ['put', buildCoreBookMeta(incomingMeta)]
+    } else if (
+        incomingMeta.title !== undefined ||
+        incomingMeta.author !== undefined ||
+        incomingMeta.documentHash !== undefined ||
+        incomingMeta.blobRevision !== undefined ||
+        incomingMeta.language !== undefined ||
+        incomingMeta.textFingerprint !== undefined
+    ) {
+        patch.presence = ['put', true]
+        patch.coreMeta = ['put', buildCoreBookMeta({ ...(prevBook || {}), ...incomingMeta })]
+    }
+    for (const f of BOOK_CRDT_OPT_FIELDS) {
+        if (Object.prototype.hasOwnProperty.call(incomingMeta, f)) {
+            patch[f] = ['put', incomingMeta[f]]
+        }
+    }
+    if (Object.keys(patch).length > 0) {
+        ops.push({
+            entityKey: makeBookKey(bookId),
+            patch,
+            seenByField: options?.editorToken?.observedDotsByField ?? null,
+            onMutated: options?.onBookMutated || null
+        })
+    }
+    if (Array.isArray(incomingMeta.tags)) {
+        const prevTags = new Set(Array.isArray(prevBook?.tags) ? prevBook.tags : [])
+        const nextTags = new Set(incomingMeta.tags.filter(Boolean))
+        for (const tag of nextTags) {
+            if (!prevTags.has(tag)) {
+                ops.push({
+                    entityKey: makeTagDefKey(tag),
+                    patch: { presence: ['put', true], name: ['put', tag] }
+                })
+                ops.push({
+                    entityKey: makeBookTagKey(bookId, tag),
+                    patch: { presence: ['put', true] }
+                })
+            }
+        }
+        for (const tag of prevTags) {
+            if (!nextTags.has(tag)) {
+                ops.push({
+                    entityKey: makeBookTagKey(bookId, tag),
+                    patch: { presence: ['remove', null] }
+                })
+            }
+        }
+    }
+    if (Array.isArray(incomingMeta.customListIds)) {
+        const prevLists = new Set(Array.isArray(prevBook?.customListIds) ? prevBook.customListIds : [])
+        const nextLists = new Set(incomingMeta.customListIds.filter(Boolean))
+        for (const lid of nextLists) {
+            if (!prevLists.has(lid)) {
+                ops.push({
+                    entityKey: makeListMemberKey(lid, bookId),
+                    patch: { presence: ['put', true] }
+                })
+            }
+        }
+        for (const lid of prevLists) {
+            if (!nextLists.has(lid)) {
+                ops.push({
+                    entityKey: makeListMemberKey(lid, bookId),
+                    patch: { presence: ['remove', null] }
+                })
+            }
+        }
+    }
+    return ops
+}
+
+const buildHighlightCrdtOps = (hl, options = {}) => {
+    const patch = {
+        presence: ['put', true],
+        bookRef: ['put', {
+            bookGen: hl.bookId || '',
+            blobRevision: hl.blobRevision || null,
+            revisionOrigin: hl.revisionOrigin || null,
+            documentHash: hl.documentHash || null
+        }],
+        anchor: ['put', {
+            cfi: hl.cfi || null,
+            text: hl.text || '',
+            formatType: hl.formatType || null,
+            pageIndex: hl.pageIndex ?? null,
+            pdfTarget: hl.pdfTarget || null,
+            chapterTitle: hl.chapterTitle || '',
+            createdAt: hl.createdAt || 0
+        }],
+        note: ['put', hl.note || ''],
+        style: ['put', {
+            color: hl.color || '#facc15',
+            style: hl.style || 'highlight'
+        }]
+    }
+    return [{
+        entityKey: makeHighlightKey(hl.id),
+        patch,
+        seenByField: options?.editorToken?.observedDotsByField ?? null,
+        onMutated: options?.onMutated || null
+    }]
+}
 
 let dbInstance = null
 let _openPromise = null
+const defaultSyncRepo = new SyncRepository({ openDbFn: () => openDB() })
 
 // Helper: Normalize any timestamp format (epoch ms number, Date object, ISO string) to numerical epoch ms (LL-29)
 
@@ -81,12 +262,8 @@ export const openDB = () => {
                 listStore.createIndex('createdAt', 'createdAt', { unique: false })
             }
 
-            // Store for Deletion Tombstones (Cloud Sync Deletion Propagation)
-            if (!db.objectStoreNames.contains('deleted_records')) {
-                const delStore = db.createObjectStore('deleted_records', { keyPath: 'id' })
-                delStore.createIndex('type', 'type', { unique: false })
-                delStore.createIndex('deletedAt', 'deletedAt', { unique: false })
-            }
+            // Store for Deletion Tombstones (Cloud Sync Deletion Propagation, v13 compound key [type, id])
+            upgradeDbToV13(db, e.target.transaction, e.oldVersion || 0)
 
             // Store for PDF Page Drawings & Marker Annotations
             if (!db.objectStoreNames.contains('pdf_drawings')) {
@@ -370,7 +547,7 @@ async function reclaimUnusedBookSnapshot(db, path) {
     }
 }
 
-export const saveBook = async (bookData, { bindNativeSnapshot = false } = {}) => {
+export const saveBook = async (bookData, { bindNativeSnapshot = false, editorToken = null } = {}) => {
     const db = await openDB()
     const origin = await getRevisionOrigin()
     const { blob, ...meta } = bookData
@@ -379,12 +556,15 @@ export const saveBook = async (bookData, { bindNativeSnapshot = false } = {}) =>
 
     return new Promise((resolve, reject) => {
         try {
-            const storeNames = (blob || nativePath || nativeSnapshotPath) ? ['books', 'book_files'] : ['books']
+            const baseStores = (blob || nativePath || nativeSnapshotPath) ? ['books', 'book_files'] : ['books']
             if (db.objectStoreNames.contains('deleted_records')) {
-                storeNames.push('deleted_records')
+                baseStores.push('deleted_records')
             }
+            const storeNames = withSyncStores(db, baseStores)
             const tx = db.transaction(storeNames, 'readwrite')
             const bookStore = tx.objectStore('books')
+            let latestBookMutated = null
+            const onBookMutated = info => { latestBookMutated = info }
 
             const explicitBlobRevision = meta.blobRevision || null
             const generatedBlobRevision = (blob || nativeSnapshotPath) ? (explicitBlobRevision || generateRevision()) : explicitBlobRevision
@@ -405,13 +585,27 @@ export const saveBook = async (bookData, { bindNativeSnapshot = false } = {}) =>
                     meta.updatedAt = Date.now()
                 }
                 delete meta._preserveUpdatedAt
-                bookStore.put(meta)
+                if (meta.id) {
+                    if (storeNames.includes('sync_entities') && typeof bookStore.get === 'function') {
+                        const prevReq = bookStore.get(meta.id)
+                        prevReq.onsuccess = () => {
+                            defaultSyncRepo.enqueueMutationInTx(tx, buildBookCrdtOperations(meta.id, meta, prevReq.result || null, { editorToken, onBookMutated }))
+                        }
+                        bookStore.put(meta)
+                    } else {
+                        bookStore.put(meta)
+                        defaultSyncRepo.enqueueMutationInTx(tx, buildBookCrdtOperations(meta.id, meta, null, { editorToken, onBookMutated }))
+                    }
+                } else {
+                    bookStore.put(meta)
+                }
             } else if (meta.id) {
                 // Partial metadata update or only file blob update
                 const getReq = bookStore.get(meta.id)
                 getReq.onsuccess = () => {
                     const existing = getReq.result
                     if (existing) {
+                        const prevBook = { ...existing }
                         Object.assign(existing, meta)
                         if (blob || nativePath || nativeSnapshotPath) {
                             existing.isCloudOnly = false
@@ -420,6 +614,7 @@ export const saveBook = async (bookData, { bindNativeSnapshot = false } = {}) =>
                         existing.updatedAt = meta._preserveUpdatedAt ? (meta.updatedAt || Date.now()) : Date.now()
                         delete existing._preserveUpdatedAt
                         bookStore.put(existing)
+                        defaultSyncRepo.enqueueMutationInTx(tx, buildBookCrdtOperations(meta.id, meta, prevBook, { editorToken, onBookMutated }))
                     }
                 }
             }
@@ -507,6 +702,17 @@ export const saveBook = async (bookData, { bindNativeSnapshot = false } = {}) =>
             }
             // Item 2: Do NOT purge tombstones from deleted_records in saveBook
             tx.oncomplete = () => {
+                if (editorToken && latestBookMutated) {
+                    const nextObs = { ...(editorToken.observedDotsByField || {}) }
+                    for (const f of Object.keys(meta)) {
+                        if (!BOOK_CRDT_OPT_FIELDS.includes(f)) continue
+                        nextObs[f] = (latestBookMutated.state?.P || [])
+                            .filter(r => r[2] === f)
+                            .map(r => [r[0], r[1]])
+                    }
+                    editorToken.observedDotsByField = nextObs
+                    editorToken.stateRev = latestBookMutated.stateRev
+                }
                 void reclaimUnusedBookSnapshot(db, previousSnapshotPath)
                 invalidateReadingStatsCache()
                 resolve(meta.id)
@@ -595,13 +801,13 @@ export function isValidRating(rating) {
     return Math.round(rating * 2) === rating * 2
 }
 
-export const saveBookRating = async (id, rating) => {
+export const saveBookRating = async (id, rating, options = {}) => {
     if (!id || !isValidRating(rating)) return false
     await saveBook({
         id,
         rating,
         ratingUpdatedAt: Date.now()
-    })
+    }, options)
     return true
 }
 
@@ -905,14 +1111,17 @@ export const getAllBooks = async () => {
 // Map of bookId -> Promise chain to serialize progress updates per book
 const _progressQueues = new Map()
 
-export const updateBookProgress = async (id, progressData) => {
+export const updateBookProgress = async (id, progressData, options = {}) => {
     if (!id) return null
     const prevQueue = _progressQueues.get(id) || Promise.resolve()
     const nextQueue = prevQueue.then(async () => {
         const db = await openDB()
         return new Promise((resolve, reject) => {
-            const tx = db.transaction('books', 'readwrite')
+            const storeNames = withSyncStores(db, ['books'])
+            const tx = db.transaction(storeNames, 'readwrite')
             const store = tx.objectStore('books')
+            const progressToken = options?.progressToken || null
+            let mutatedProgress = null
             const getReq = store.get(id)
             getReq.onsuccess = () => {
                 const book = getReq.result
@@ -925,8 +1134,21 @@ export const updateBookProgress = async (id, progressData) => {
                 book.lastReadAt = Math.max(book.lastReadAt || 0, progressData.updatedAt || Date.now())
                 book.updatedAt = Date.now()
                 store.put(book)
+
+                const contentVer = progressData?.blobRevision || book.blobRevision || 'default'
+                const progKey = progressToken?.entityKey || makeProgressKey(id, contentVer, 'read')
+                defaultSyncRepo.enqueueMutationInTx(tx, [{
+                    entityKey: progKey,
+                    patch: { position: ['put', progressData] },
+                    seenByField: progressToken?.observedDotsByField ?? null,
+                    onMutated: info => { mutatedProgress = info }
+                }])
             }
             tx.oncomplete = () => {
+                if (progressToken && mutatedProgress) {
+                    progressToken.observedDotsByField = { position: mutatedProgress.newDots }
+                    progressToken.stateRev = mutatedProgress.stateRev
+                }
                 try {
                     clearPendingProgressBackup(id, progressData?.updatedAt, progressData?._backupId)
                 } catch (e) {}
@@ -954,7 +1176,7 @@ export const recordBookOpened = async (id, openedAt = Date.now()) => {
     if (!id) return null
     const db = await openDB()
     return new Promise((resolve, reject) => {
-        const tx = db.transaction('books', 'readwrite')
+        const tx = db.transaction(withSyncStores(db, ['books']), 'readwrite')
         const store = tx.objectStore('books')
         const getReq = store.get(id)
         getReq.onsuccess = () => {
@@ -964,6 +1186,10 @@ export const recordBookOpened = async (id, openedAt = Date.now()) => {
             if (book.readingStatus === 'unread' || book.readingStatus === 'want_to_read') {
                 book.readingStatus = 'reading'
                 book.updatedAt = Math.max(book.updatedAt || 0, openedAt)
+                defaultSyncRepo.enqueueMutationInTx(tx, [{
+                    entityKey: makeBookKey(id),
+                    patch: { readingStatus: ['put', 'reading'] }
+                }])
             }
             store.put(book)
         }
@@ -1166,25 +1392,45 @@ export const recoverPendingProgressBackup = () => {
     return _progressRecoveryPromise
 }
 
-export const updateBookMetadata = async (id, { title, author }) => {
+export const updateBookMetadata = async (id, { title, author }, options = {}) => {
     if (!id) return null
     const db = await openDB()
     return new Promise((resolve, reject) => {
-        const stores = ['books']
+        const baseStores = ['books']
         if (title != null && db.objectStoreNames.contains('ai_conversations')) {
-            stores.push('ai_conversations')
+            baseStores.push('ai_conversations')
         }
+        const stores = withSyncStores(db, baseStores)
         const tx = db.transaction(stores, 'readwrite')
         const store = tx.objectStore('books')
         const getReq = store.get(id)
         getReq.onsuccess = () => {
             const book = getReq.result
             if (!book) return resolve(null)
+            const prevBook = { ...book }
             const trimmedTitle = title != null ? title.trim() : null
-            if (trimmedTitle != null) book.title = trimmedTitle
-            if (author != null) book.author = author.trim()
+            const trimmedAuthor = author != null ? author.trim() : null
+            if (trimmedTitle != null) {
+                book.title = trimmedTitle
+                book.customTitle = trimmedTitle
+            }
+            if (trimmedAuthor != null) {
+                book.author = trimmedAuthor
+                book.customAuthor = trimmedAuthor
+            }
             book.updatedAt = Date.now()
             store.put(book)
+
+            const patch = {}
+            if (trimmedTitle != null) patch.customTitle = ['put', trimmedTitle]
+            if (trimmedAuthor != null) patch.customAuthor = ['put', trimmedAuthor]
+            if (Object.keys(patch).length > 0) {
+                defaultSyncRepo.enqueueMutationInTx(tx, [{
+                    entityKey: makeBookKey(id),
+                    patch,
+                    seenByField: options?.editorToken?.observedDotsByField ?? null
+                }])
+            }
 
             if (trimmedTitle != null && stores.includes('ai_conversations')) {
                 try {
@@ -1210,11 +1456,11 @@ export const updateBookMetadata = async (id, { title, author }) => {
     })
 }
 
-export const toggleBookFavorite = async id => {
+export const toggleBookFavorite = async (id, options = {}) => {
     if (!id) return false
     const db = await openDB()
     return new Promise((resolve, reject) => {
-        const tx = db.transaction('books', 'readwrite')
+        const tx = db.transaction(withSyncStores(db, ['books']), 'readwrite')
         const store = tx.objectStore('books')
         const getReq = store.get(id)
         let isFav = false
@@ -1226,6 +1472,11 @@ export const toggleBookFavorite = async id => {
             book.updatedAt = Date.now()
             isFav = book.isFavorite
             store.put(book)
+            defaultSyncRepo.enqueueMutationInTx(tx, [{
+                entityKey: makeBookKey(id),
+                patch: { isFavorite: ['put', isFav] },
+                seenByField: options?.editorToken?.observedDotsByField ?? null
+            }])
         }
         tx.oncomplete = () => resolve(isFav)
         tx.onerror = () => reject(tx.error || new Error('Failed to toggle book favorite'))
@@ -1419,7 +1670,7 @@ export const removeBookLocalFile = async (id, nowMs = Date.now()) => {
     })
 }
 
-export const archiveBook = async (id, archived = true, nowMs = Date.now()) => {
+export const archiveBook = async (id, archived = true, nowMs = Date.now(), options = {}) => {
     if (!id) return false
     const db = await openDB()
     return new Promise((resolve, reject) => {
@@ -1428,7 +1679,7 @@ export const archiveBook = async (id, archived = true, nowMs = Date.now()) => {
                 resolve(false)
                 return
             }
-            const tx = db.transaction(['books'], 'readwrite')
+            const tx = db.transaction(withSyncStores(db, ['books']), 'readwrite')
             const bookStore = tx.objectStore('books')
             let updated = false
             const bookReq = bookStore.get(id)
@@ -1437,13 +1688,19 @@ export const archiveBook = async (id, archived = true, nowMs = Date.now()) => {
                 if (!book) return
                 updated = true
                 const isArchived = !!archived
+                const archivedAt = isArchived ? nowMs : null
                 bookStore.put({
                     ...book,
                     isArchived,
-                    archivedAt: isArchived ? nowMs : null,
+                    archivedAt,
                     archivedUpdatedAt: nowMs,
                     updatedAt: nowMs
                 })
+                defaultSyncRepo.enqueueMutationInTx(tx, [{
+                    entityKey: makeBookKey(id),
+                    patch: { isArchived: ['put', isArchived], archivedAt: ['put', archivedAt] },
+                    seenByField: options?.editorToken?.observedDotsByField ?? null
+                }])
             }
             tx.oncomplete = () => resolve(updated)
             tx.onerror = () => reject(tx.error || new Error(`Failed to archive book ${id}`))
@@ -1461,7 +1718,7 @@ export const deleteBook = async (id, recordTombstone = true, tombstoneTime = Dat
     return new Promise((resolve, reject) => {
         try {
             const allPossibleStores = ['books', 'book_files', 'bookmarks', 'highlights', 'deleted_records', 'pdf_drawings', 'fulltext_index']
-            const storeNames = allPossibleStores.filter(name => db.objectStoreNames.contains(name))
+            const storeNames = withSyncStores(db, allPossibleStores.filter(name => db.objectStoreNames.contains(name)))
             const tx = db.transaction(storeNames, 'readwrite')
             
             // Delete main book entry and binary blob file
@@ -1475,7 +1732,7 @@ export const deleteBook = async (id, recordTombstone = true, tombstoneTime = Dat
                 const size = book?.size || 0
                 bookStore.delete(id)
                 if (recordTombstone && storeNames.includes('deleted_records')) {
-                    tx.objectStore('deleted_records').put({
+                    putTombstoneRecord(tx.objectStore('deleted_records'), {
                         id,
                         stableKey,
                         documentHash,
@@ -1486,6 +1743,10 @@ export const deleteBook = async (id, recordTombstone = true, tombstoneTime = Dat
                         deletedAt: tombstoneTime
                     })
                 }
+                defaultSyncRepo.enqueueMutationInTx(tx, [{
+                    entityKey: makeBookKey(id),
+                    patch: { presence: ['remove', null] }
+                }])
             }
             let oldSnapshotPath = null
             if (storeNames.includes('book_files')) {
@@ -1507,16 +1768,30 @@ export const deleteBook = async (id, recordTombstone = true, tombstoneTime = Dat
                     if (!storeNames.includes(storeName)) return
                     const store = tx.objectStore(storeName)
                     const index = store.index(indexName)
-                    const req = index.getAllKeys(id)
+                    const req = index.getAll(id)
                     req.onsuccess = () => {
-                        const keys = req.result || []
-                        const typeMap = { bookmarks: 'bookmark', highlights: 'highlight', books: 'book', pdf_drawings: 'pdfDrawing' }
+                        const records = req.result || []
+                        const typeMap = { bookmarks: 'bookmark', highlights: 'highlight', books: 'book', pdf_drawings: 'pdf_drawing' }
                         const recType = typeMap[storeName] || storeName
-                        for (const key of keys) {
+                        const childOps = []
+                        for (const rec of records) {
+                            const key = rec?.id
+                            if (!key) continue
                             store.delete(key)
                             if (recordTombstone && storeNames.includes('deleted_records')) {
-                                tx.objectStore('deleted_records').put({ id: key, type: recType, deletedAt: tombstoneTime })
+                                putTombstoneRecord(tx.objectStore('deleted_records'), { id: key, type: recType, deletedAt: tombstoneTime })
                             }
+                            if (storeName === 'highlights') {
+                                childOps.push({ entityKey: makeHighlightKey(key), patch: { presence: ['remove', null] } })
+                            } else if (storeName === 'bookmarks') {
+                                childOps.push({ entityKey: makeBookmarkKey(key), patch: { presence: ['remove', null] } })
+                            } else if (storeName === 'pdf_drawings') {
+                                const verKey = rec.blobRevision || 'default'
+                                childOps.push({ entityKey: makePdfDrawingKey(id, verKey, rec.pageIndex ?? 0), patch: { branch: ['put', { strokes: [], cleared: true }] } })
+                            }
+                        }
+                        if (childOps.length > 0) {
+                            defaultSyncRepo.enqueueMutationInTx(tx, childOps)
                         }
                     }
                 } catch (e) {
@@ -1544,18 +1819,33 @@ export const deleteBook = async (id, recordTombstone = true, tombstoneTime = Dat
 }
 
 // Highlights & Notes
-export const saveHighlight = async highlight => {
+export const saveHighlight = async (highlight, options = {}) => {
     if (!highlight || !highlight.id) return null
     const db = await openDB()
     return new Promise((resolve, reject) => {
-        const storeNames = db.objectStoreNames.contains('deleted_records') ? ['highlights', 'deleted_records'] : ['highlights']
+        const baseStores = db.objectStoreNames.contains('deleted_records') ? ['highlights', 'deleted_records'] : ['highlights']
+        const storeNames = withSyncStores(db, baseStores)
         const tx = db.transaction(storeNames, 'readwrite')
         const store = tx.objectStore('highlights')
+        let latestMutated = null
         store.put(highlight)
         if (storeNames.includes('deleted_records')) {
-            tx.objectStore('deleted_records').delete(highlight.id)
+            const delStore = tx.objectStore('deleted_records')
+            delStore.delete(delStoreKey(delStore, 'highlight', highlight.id))
         }
+        defaultSyncRepo.enqueueMutationInTx(tx, buildHighlightCrdtOps(highlight, {
+            editorToken: options?.editorToken,
+            onMutated: info => { latestMutated = info }
+        }))
         tx.oncomplete = () => {
+            if (options?.editorToken && latestMutated) {
+                const nextObs = { ...(options.editorToken.observedDotsByField || {}) }
+                for (const f of ['presence', 'bookRef', 'anchor', 'note', 'style']) {
+                    nextObs[f] = (latestMutated.state?.P || []).filter(r => r[2] === f).map(r => [r[0], r[1]])
+                }
+                options.editorToken.observedDotsByField = nextObs
+                options.editorToken.stateRev = latestMutated.stateRev
+            }
             invalidateReadingStatsCache()
             resolve(highlight.id)
         }
@@ -1570,14 +1860,17 @@ export const saveHighlightsBatch = async (highlights = []) => {
     const db = await openDB()
     return new Promise((resolve, reject) => {
         const hasDeleted = db.objectStoreNames.contains('deleted_records')
-        const storeNames = hasDeleted ? ['highlights', 'deleted_records'] : ['highlights']
+        const storeNames = withSyncStores(db, hasDeleted ? ['highlights', 'deleted_records'] : ['highlights'])
         const tx = db.transaction(storeNames, 'readwrite')
         const store = tx.objectStore('highlights')
         const delStore = hasDeleted ? tx.objectStore('deleted_records') : null
+        const ops = []
         for (const hl of valid) {
             store.put(hl)
-            if (delStore) delStore.delete(hl.id)
+            if (delStore) delStore.delete(delStoreKey(delStore, 'highlight', hl.id))
+            ops.push(...buildHighlightCrdtOps(hl))
         }
+        defaultSyncRepo.enqueueMutationInTx(tx, ops)
         tx.oncomplete = () => {
             invalidateReadingStatsCache()
             resolve(valid.map(h => h.id))
@@ -1624,7 +1917,7 @@ export const applySyncedHighlight = async highlight => {
         }
 
         if (delStore) {
-            const tombReq = delStore.get(highlight.id)
+            const tombReq = delStore.get(delStoreKey(delStore, 'highlight', highlight.id))
             tombReq.onsuccess = () => {
                 const tomb = tombReq.result
                 if (tomb && isMatchingTombstoneType(tomb.type, 'highlight') && (tomb.deletedAt || 0) >= incomingTime) {
@@ -1672,10 +1965,10 @@ export const applySyncedHighlightsBatch = async (highlights = []) => {
                 }
             }
             if (delStore) {
-                const tombReq = delStore.get(highlight.id)
+                const tombReq = delStore.get(delStoreKey(delStore, 'highlight', highlight.id))
                 tombReq.onsuccess = () => {
                     const tomb = tombReq.result
-                    if (tomb && (tomb.deletedAt || 0) >= incomingTime) return
+                    if (tomb && isMatchingTombstoneType(tomb.type, 'highlight') && (tomb.deletedAt || 0) >= incomingTime) return
                     checkExistingAndPut()
                 }
             } else {
@@ -1723,11 +2016,12 @@ export const countHighlights = async () => {
     })
 }
 
-export const deleteHighlight = async (id, recordTombstone = true, tombstoneTime = Date.now()) => {
+export const deleteHighlight = async (id, recordTombstone = true, tombstoneTime = Date.now(), options = {}) => {
     if (!id) return false
     const db = await openDB()
     return new Promise((resolve, reject) => {
-        const storeNames = db.objectStoreNames.contains('deleted_records') ? ['highlights', 'deleted_records'] : ['highlights']
+        const baseStores = db.objectStoreNames.contains('deleted_records') ? ['highlights', 'deleted_records'] : ['highlights']
+        const storeNames = withSyncStores(db, baseStores)
         const tx = db.transaction(storeNames, 'readwrite')
         const store = tx.objectStore('highlights')
         let outcome = false
@@ -1745,8 +2039,13 @@ export const deleteHighlight = async (id, recordTombstone = true, tombstoneTime 
             }
             store.delete(id)
             if (recordTombstone && storeNames.includes('deleted_records')) {
-                tx.objectStore('deleted_records').put({ id, type: 'highlight', deletedAt: tombstoneTime })
+                putTombstoneRecord(tx.objectStore('deleted_records'), { id, type: 'highlight', deletedAt: tombstoneTime })
             }
+            defaultSyncRepo.enqueueMutationInTx(tx, [{
+                entityKey: makeHighlightKey(id),
+                patch: { presence: ['remove', null], anchor: ['remove', null], style: ['remove', null], note: ['remove', null] },
+                seenByField: options?.editorToken?.observedDotsByField ?? null
+            }])
             outcome = true
             didMutate = true
         }
@@ -1765,13 +2064,34 @@ export const saveBookmark = async bookmark => {
     if (!bookmark || !bookmark.id) return null
     const db = await openDB()
     return new Promise((resolve, reject) => {
-        const storeNames = db.objectStoreNames.contains('deleted_records') ? ['bookmarks', 'deleted_records'] : ['bookmarks']
+        const baseStores = db.objectStoreNames.contains('deleted_records') ? ['bookmarks', 'deleted_records'] : ['bookmarks']
+        const storeNames = withSyncStores(db, baseStores)
         const tx = db.transaction(storeNames, 'readwrite')
         const store = tx.objectStore('bookmarks')
         store.put(bookmark)
         if (storeNames.includes('deleted_records')) {
-            tx.objectStore('deleted_records').delete(bookmark.id)
+            const delStore = tx.objectStore('deleted_records')
+            delStore.delete(delStoreKey(delStore, 'bookmark', bookmark.id))
         }
+        defaultSyncRepo.enqueueMutationInTx(tx, [{
+            entityKey: makeBookmarkKey(bookmark.id),
+            patch: {
+                presence: ['put', true],
+                bookRef: ['put', {
+                    bookGen: bookmark.bookId || '',
+                    blobRevision: bookmark.blobRevision || null,
+                    revisionOrigin: bookmark.revisionOrigin || null,
+                    documentHash: bookmark.documentHash || null
+                }],
+                anchor: ['put', {
+                    cfi: bookmark.cfi || null,
+                    page: bookmark.page ?? null,
+                    label: bookmark.label || '',
+                    chapterTitle: bookmark.chapterTitle || '',
+                    createdAt: bookmark.createdAt || 0
+                }]
+            }
+        }])
         tx.oncomplete = () => {
             invalidateReadingStatsCache()
             resolve(bookmark.id)
@@ -1812,7 +2132,7 @@ export const applySyncedBookmark = async bookmark => {
         }
 
         if (delStore) {
-            const tombReq = delStore.get(bookmark.id)
+            const tombReq = delStore.get(delStoreKey(delStore, 'bookmark', bookmark.id))
             tombReq.onsuccess = () => {
                 const tomb = tombReq.result
                 if (tomb && isMatchingTombstoneType(tomb.type, 'bookmark') && (tomb.deletedAt || 0) >= incomingTime) {
@@ -1860,10 +2180,10 @@ export const applySyncedBookmarksBatch = async (bookmarks = []) => {
                 }
             }
             if (delStore) {
-                const tombReq = delStore.get(bookmark.id)
+                const tombReq = delStore.get(delStoreKey(delStore, 'bookmark', bookmark.id))
                 tombReq.onsuccess = () => {
                     const tomb = tombReq.result
-                    if (tomb && (tomb.deletedAt || 0) >= incomingTime) return
+                    if (tomb && isMatchingTombstoneType(tomb.type, 'bookmark') && (tomb.deletedAt || 0) >= incomingTime) return
                     checkExistingAndPut()
                 }
             } else {
@@ -1892,7 +2212,8 @@ export const deleteBookmark = async (id, recordTombstone = true, tombstoneTime =
     if (!id) return false
     const db = await openDB()
     return new Promise((resolve, reject) => {
-        const storeNames = db.objectStoreNames.contains('deleted_records') ? ['bookmarks', 'deleted_records'] : ['bookmarks']
+        const baseStores = db.objectStoreNames.contains('deleted_records') ? ['bookmarks', 'deleted_records'] : ['bookmarks']
+        const storeNames = withSyncStores(db, baseStores)
         const tx = db.transaction(storeNames, 'readwrite')
         const store = tx.objectStore('bookmarks')
         let outcome = false
@@ -1910,8 +2231,12 @@ export const deleteBookmark = async (id, recordTombstone = true, tombstoneTime =
             }
             store.delete(id)
             if (recordTombstone && storeNames.includes('deleted_records')) {
-                tx.objectStore('deleted_records').put({ id, type: 'bookmark', deletedAt: tombstoneTime })
+                putTombstoneRecord(tx.objectStore('deleted_records'), { id, type: 'bookmark', deletedAt: tombstoneTime })
             }
+            defaultSyncRepo.enqueueMutationInTx(tx, [{
+                entityKey: makeBookmarkKey(id),
+                patch: { presence: ['remove', null], anchor: ['remove', null] }
+            }])
             outcome = true
             didMutate = true
         }
@@ -1949,8 +2274,14 @@ export const setSetting = async (key, value) => {
         const db = await openDB()
         return new Promise((resolve, reject) => {
             try {
-                const tx = db.transaction('settings', 'readwrite')
+                const tx = db.transaction(withSyncStores(db, ['settings']), 'readwrite')
                 tx.objectStore('settings').put({ key, value })
+                if (key === 'readerSettings' || key === 'reader_settings') {
+                    defaultSyncRepo.enqueueMutationInTx(tx, [{
+                        entityKey: makeSettingsKey('global'),
+                        patch: { data: ['put', sanitizeSettingsForSync(value)] }
+                    }])
+                }
                 tx.oncomplete = () => resolve(true)
                 tx.onerror = () => reject(tx.error || new Error('Failed to save setting'))
             } catch (err) {
@@ -2001,7 +2332,8 @@ export const recordReadingSession = async (session, updateBookTotal = true) => {
     if (!session || !session.id) return null
     const db = await openDB()
     return new Promise((resolve, reject) => {
-        const storeNames = updateBookTotal ? ['reading_sessions', 'books'] : ['reading_sessions']
+        const baseStores = updateBookTotal ? ['reading_sessions', 'books'] : ['reading_sessions']
+        const storeNames = withSyncStores(db, baseStores)
         const tx = db.transaction(storeNames, 'readwrite')
         const sessStore = tx.objectStore('reading_sessions')
         const bookStore = updateBookTotal ? tx.objectStore('books') : null
@@ -2031,6 +2363,10 @@ export const recordReadingSession = async (session, updateBookTotal = true) => {
                 endTime: Math.max(existing?.endTime || 0, session.endTime || 0) || Date.now(),
             }
             sessStore.put(mergedSession)
+            defaultSyncRepo.enqueueMutationInTx(tx, [{
+                entityKey: makeSessionKey(mergedSession.id),
+                patch: { segment: ['put', mergedSession] }
+            }])
 
             // Increment book totalReadingSeconds only in normal reading, and totalListeningSeconds for listening
             if (updateBookTotal && session.bookId && delta > 0 && bookStore) {
@@ -2075,12 +2411,13 @@ export const saveReadingSessionsBatch = async (sessions = []) => {
     if (valid.length === 0) return 0
     const db = await openDB()
     return new Promise((resolve, reject) => {
-        const tx = db.transaction(['reading_sessions'], 'readwrite')
+        const tx = db.transaction(withSyncStores(db, ['reading_sessions']), 'readwrite')
         const sessStore = tx.objectStore('reading_sessions')
         for (const session of valid) {
             const getReq = sessStore.get(session.id)
             getReq.onsuccess = () => {
                 const existing = getReq.result
+                let finalSess = session
                 if (existing) {
                     const prevDuration = existing.durationSeconds || 0
                     const incomingDuration = session.durationSeconds || 0
@@ -2093,7 +2430,7 @@ export const saveReadingSessionsBatch = async (sessions = []) => {
                     const incomingActive = getSessionDur(session)
                     const effectiveActive = Math.max(prevActive, incomingActive, intervalSecs)
 
-                    const merged = {
+                    finalSess = {
                         ...existing,
                         ...session,
                         durationSeconds: effectiveDuration,
@@ -2102,10 +2439,14 @@ export const saveReadingSessionsBatch = async (sessions = []) => {
                         startTime: existing.startTime ? Math.min(existing.startTime, session.startTime || existing.startTime) : session.startTime,
                         endTime: Math.max(existing.endTime || 0, session.endTime || 0) || Date.now(),
                     }
-                    sessStore.put(merged)
+                    sessStore.put(finalSess)
                 } else {
-                    sessStore.put(session)
+                    sessStore.put(finalSess)
                 }
+                defaultSyncRepo.enqueueMutationInTx(tx, [{
+                    entityKey: makeSessionKey(finalSess.id),
+                    patch: { segment: ['put', finalSess] }
+                }])
             }
         }
         tx.oncomplete = () => {
@@ -2682,7 +3023,8 @@ export const getReadingStats = async (viewMode = 'month', targetYear = new Date(
 export const saveCustomList = async listData => {
     const db = await openDB()
     return new Promise((resolve, reject) => {
-        const storeNames = db.objectStoreNames.contains('deleted_records') ? ['custom_lists', 'deleted_records'] : ['custom_lists']
+        const baseStores = db.objectStoreNames.contains('deleted_records') ? ['custom_lists', 'deleted_records'] : ['custom_lists']
+        const storeNames = withSyncStores(db, baseStores)
         const tx = db.transaction(storeNames, 'readwrite')
         const store = tx.objectStore('custom_lists')
         if (!listData.id) {
@@ -2690,9 +3032,43 @@ export const saveCustomList = async listData => {
         }
         if (!listData.createdAt) listData.createdAt = Date.now()
         listData.updatedAt = Date.now()
-        store.put(listData)
-        if (storeNames.includes('deleted_records')) {
-            tx.objectStore('deleted_records').delete(listData.id)
+        const existingReq = store.get(listData.id)
+        existingReq.onsuccess = () => {
+            const prevList = existingReq.result
+            store.put(listData)
+            if (storeNames.includes('deleted_records')) {
+                const delStore = tx.objectStore('deleted_records')
+                delStore.delete(delStoreKey(delStore, 'custom_list', listData.id))
+            }
+            const ops = [{
+                entityKey: makeCustomListKey(listData.id),
+                patch: {
+                    presence: ['put', true],
+                    name: ['put', listData.name || ''],
+                    description: ['put', listData.description || ''],
+                    createdAt: ['put', listData.createdAt || 0]
+                }
+            }]
+            if (Array.isArray(listData.bookIds)) {
+                const prevBooks = new Set(Array.isArray(prevList?.bookIds) ? prevList.bookIds : [])
+                const nextBooks = new Set(listData.bookIds.filter(Boolean))
+                listData.bookIds.forEach((bId, idx) => {
+                    if (!bId) return
+                    ops.push({
+                        entityKey: makeListMemberKey(listData.id, bId),
+                        patch: { presence: ['put', true], order: ['put', idx] }
+                    })
+                })
+                for (const bId of prevBooks) {
+                    if (!nextBooks.has(bId)) {
+                        ops.push({
+                            entityKey: makeListMemberKey(listData.id, bId),
+                            patch: { presence: ['remove', null], order: ['remove', null] }
+                        })
+                    }
+                }
+            }
+            defaultSyncRepo.enqueueMutationInTx(tx, ops)
         }
         tx.oncomplete = () => resolve(listData)
         tx.onerror = () => reject(tx.error || new Error('Failed to save custom list'))
@@ -2728,7 +3104,7 @@ export const applySyncedCustomList = async listData => {
         }
 
         if (delStore) {
-            const tombReq = delStore.get(listData.id)
+            const tombReq = delStore.get(delStoreKey(delStore, 'custom_list', listData.id))
             tombReq.onsuccess = () => {
                 const tomb = tombReq.result
                 if (tomb && isMatchingTombstoneType(tomb.type, 'customlist') && (tomb.deletedAt || 0) >= incomingTime) {
@@ -2766,15 +3142,33 @@ export const getAllCustomLists = async () => {
 export const deleteCustomList = async (id, recordTombstone = true, tombstoneTime = Date.now()) => {
     const db = await openDB()
     return new Promise((resolve, reject) => {
-        const storeNames = db.objectStoreNames.contains('deleted_records')
+        const baseStores = db.objectStoreNames.contains('deleted_records')
             ? ['books', 'custom_lists', 'deleted_records']
             : ['books', 'custom_lists']
+        const storeNames = withSyncStores(db, baseStores)
         const tx = db.transaction(storeNames, 'readwrite')
         const bookStore = tx.objectStore('books')
         const listStore = tx.objectStore('custom_lists')
-        listStore.delete(id)
-        if (recordTombstone && storeNames.includes('deleted_records')) {
-            tx.objectStore('deleted_records').put({ id, type: 'custom_list', deletedAt: tombstoneTime })
+        const oldListReq = listStore.get(id)
+        oldListReq.onsuccess = () => {
+            const prevList = oldListReq.result
+            listStore.delete(id)
+            if (recordTombstone && storeNames.includes('deleted_records')) {
+                putTombstoneRecord(tx.objectStore('deleted_records'), { id, type: 'custom_list', deletedAt: tombstoneTime })
+            }
+            const ops = [{
+                entityKey: makeCustomListKey(id),
+                patch: { presence: ['remove', null], name: ['remove', null], description: ['remove', null] }
+            }]
+            for (const bId of (prevList?.bookIds || [])) {
+                if (bId) {
+                    ops.push({
+                        entityKey: makeListMemberKey(id, bId),
+                        patch: { presence: ['remove', null], order: ['remove', null] }
+                    })
+                }
+            }
+            defaultSyncRepo.enqueueMutationInTx(tx, ops)
         }
         
         const req = bookStore.openCursor()
@@ -2826,13 +3220,15 @@ export const applySyncedTombstonesBatch = async (tombstones = [], options = {}) 
     const deduped = new Map()
     for (const raw of list) {
         const id = String(raw?.id || raw?.recordId || '').trim()
-        const type = String(raw?.type || raw?.recordType || '').trim()
+        const rawType = String(raw?.type || raw?.recordType || '').trim()
+        const type = normalizeTombstoneTypeCanonical(rawType)
         const deletedAt = Number(raw?.deletedAt) || 0
-        if (!id || !type || deletedAt <= 0) continue
+        if (!id || !rawType || deletedAt <= 0) continue
         if (survivingTypedKeys && survivingTypedKeys.has(`${normalizeSyncTombstoneType(type)}:${id}`)) continue
-        const prev = deduped.get(id)
+        const mapKey = `${type}:${id}`
+        const prev = deduped.get(mapKey)
         if (!prev || deletedAt > prev.deletedAt) {
-            deduped.set(id, { ...raw, id, type, deletedAt })
+            deduped.set(mapKey, { ...raw, id, type, deletedAt })
         }
     }
     if (deduped.size === 0) return 0
@@ -2842,11 +3238,11 @@ export const applySyncedTombstonesBatch = async (tombstones = [], options = {}) 
         const store = tx.objectStore('deleted_records')
         let written = 0
         for (const tomb of deduped.values()) {
-            const req = store.get(tomb.id)
+            const req = store.get(delStoreKey(store, tomb.type, tomb.id))
             req.onsuccess = () => {
                 const existing = req.result
                 if (!existing || (Number(existing.deletedAt) || 0) < tomb.deletedAt) {
-                    store.put(tomb)
+                    putTombstoneRecord(store, tomb)
                     written += 1
                 }
             }
@@ -2859,10 +3255,15 @@ export const applySyncedTombstonesBatch = async (tombstones = [], options = {}) 
 }
 
 export const setBookLists = async (bookId, listIds) => {
+    if (!bookId) return false
     const book = await getBook(bookId)
     if (!book) return false
-    book.customListIds = Array.isArray(listIds) ? listIds : []
-    await saveBook(book)
+    const cleanListIds = Array.isArray(listIds) ? listIds : []
+    await saveBook({
+        id: bookId,
+        customListIds: cleanListIds,
+        listsUpdatedAt: Date.now()
+    })
     return true
 }
 
@@ -2877,9 +3278,10 @@ export const savePdfPageDrawing = async (bookId, pageIndex, strokes, versionMeta
     const drawingId = buildPdfDrawingKey(bookId, pageIndex, versionMeta)
 
     return new Promise((resolve, reject) => {
-        const storeNames = db.objectStoreNames.contains('deleted_records')
+        const baseStores = db.objectStoreNames.contains('deleted_records')
             ? ['pdf_drawings', 'deleted_records']
             : ['pdf_drawings']
+        const storeNames = withSyncStores(db, baseStores)
         const tx = db.transaction(storeNames, 'readwrite')
         const store = tx.objectStore('pdf_drawings')
         const record = {
@@ -2894,8 +3296,19 @@ export const savePdfPageDrawing = async (bookId, pageIndex, strokes, versionMeta
         }
         store.put(record)
         if (storeNames.includes('deleted_records')) {
-            tx.objectStore('deleted_records').delete(drawingId)
+            const delStore = tx.objectStore('deleted_records')
+            delStore.delete(delStoreKey(delStore, 'pdf_drawing', drawingId))
         }
+        defaultSyncRepo.enqueueMutationInTx(tx, [{
+            entityKey: makePdfDrawingKey(bookId, blobRevision || 'default', pageIndex),
+            patch: {
+                branch: ['put', {
+                    strokes: record.strokes,
+                    cleared: false,
+                    commonBaseIds: record.strokes.map(s => s?.id).filter(Boolean)
+                }]
+            }
+        }])
         tx.oncomplete = () => resolve(true)
         tx.onerror = () => reject(tx.error || new Error('Failed to save PDF drawing'))
         tx.onabort = () => reject(tx.error || new Error('Transaction aborted saving drawing'))
@@ -2973,9 +3386,10 @@ export const clearPdfPageDrawing = async (bookId, pageIndex, recordTombstone = t
     const { blobRevision = null, revisionOrigin = null, documentHash = null } = versionMeta
 
     return new Promise((resolve, reject) => {
-        const storeNames = recordTombstone && db.objectStoreNames.contains('deleted_records')
+        const baseStores = recordTombstone && db.objectStoreNames.contains('deleted_records')
             ? ['pdf_drawings', 'deleted_records']
             : ['pdf_drawings']
+        const storeNames = withSyncStores(db, baseStores)
         const tx = db.transaction(storeNames, 'readwrite')
         const drawStore = tx.objectStore('pdf_drawings')
         const delStore = (recordTombstone && storeNames.includes('deleted_records'))
@@ -3012,9 +3426,9 @@ export const clearPdfPageDrawing = async (bookId, pageIndex, recordTombstone = t
                         if (shouldDelete) {
                             cursor.delete()
                             if (delStore) {
-                                delStore.put({
+                                putTombstoneRecord(delStore, {
                                     id: key,
-                                    type: 'pdfDrawing',
+                                    type: 'pdf_drawing',
                                     deletedAt: tombstoneTime
                                 })
                             }
@@ -3038,14 +3452,18 @@ export const clearPdfPageDrawing = async (bookId, pageIndex, recordTombstone = t
             for (const k of keysToDelete) {
                 drawStore.delete(k)
                 if (delStore) {
-                    delStore.put({
+                    putTombstoneRecord(delStore, {
                         id: k,
-                        type: 'pdfDrawing',
+                        type: 'pdf_drawing',
                         deletedAt: tombstoneTime
                     })
                 }
             }
         }
+        defaultSyncRepo.enqueueMutationInTx(tx, [{
+            entityKey: makePdfDrawingKey(bookId, blobRevision || 'default', pageIndex),
+            patch: { branch: ['put', { strokes: [], cleared: true }] }
+        }])
         tx.oncomplete = () => resolve(true)
         tx.onerror = () => reject(tx.error || new Error('Failed to clear PDF drawing'))
         tx.onabort = () => reject(tx.error || new Error('Transaction aborted clearing drawing'))
@@ -3062,9 +3480,9 @@ export const clearPdfDrawingById = async (drawingId, recordTombstone = false, to
         const tx = db.transaction(storeNames, 'readwrite')
         tx.objectStore('pdf_drawings').delete(drawingId)
         if (recordTombstone && storeNames.includes('deleted_records')) {
-            tx.objectStore('deleted_records').put({
+            putTombstoneRecord(tx.objectStore('deleted_records'), {
                 id: drawingId,
-                type: 'pdfDrawing',
+                type: 'pdf_drawing',
                 deletedAt: tombstoneTime
             })
         }
@@ -3382,6 +3800,47 @@ export const recoverInterruptedAiMessages = async (maxAgeMs = 120000) => {
 // ==========================================
 // Chapter Bilingual Translation Storage (v10)
 // ==========================================
+const buildTranslationParagraphOps = (item, isRemove = false) => {
+    if (!item?.bookId || !Array.isArray(item.paragraphs)) return []
+    const variantKey = item.variantKey || `${item.chapterKey || 'ch'}::${item.sourceHash || 's'}::${item.targetLanguage || 'zh'}::p${item.parserVersion || 1}::pr${item.promptVersion || 1}`
+    const variantMeta = {
+        variantKey,
+        chapterSourceKey: item.chapterKey || variantKey,
+        sourceHash: item.sourceHash || null,
+        parserVersion: item.parserVersion || 1,
+        targetLanguage: item.targetLanguage || 'zh',
+        promptVersion: item.promptVersion || 1,
+        modelPolicy: item.modelPolicy || null,
+        totalParagraphs: item.totalParagraphs || item.paragraphs.length
+    }
+    const ops = []
+    for (const p of item.paragraphs) {
+        if (!p || p.id == null) continue
+        const entityKey = makeTranslationKey(item.bookId, variantKey, String(p.id))
+        if (isRemove) {
+            ops.push({
+                entityKey,
+                patch: { variantMeta: ['remove', null], human: ['remove', null], machine: ['remove', null] }
+            })
+        } else {
+            const isHuman = p.sourceOrigin === 'human'
+            ops.push({
+                entityKey,
+                patch: {
+                    variantMeta: ['put', variantMeta],
+                    [isHuman ? 'human' : 'machine']: ['put', {
+                        translation: p.translation || '',
+                        status: p.status || 'completed',
+                        model: p.model || null,
+                        updatedAt: p.updatedAt || item.updatedAt
+                    }]
+                }
+            })
+        }
+    }
+    return ops
+}
+
 let _cachedChapterTransStats = null
 export const saveChapterTranslation = async (record) => {
     _cachedChapterTransStats = null
@@ -3390,8 +3849,9 @@ export const saveChapterTranslation = async (record) => {
     return new Promise((resolve) => {
         try {
             if (!db.objectStoreNames.contains('chapter_translations')) return resolve(false)
-            const stores = ['chapter_translations']
-            if (db.objectStoreNames.contains('deleted_records')) stores.push('deleted_records')
+            const baseStores = ['chapter_translations']
+            if (db.objectStoreNames.contains('deleted_records')) baseStores.push('deleted_records')
+            const stores = withSyncStores(db, baseStores)
             const tx = db.transaction(stores, 'readwrite')
             const store = tx.objectStore('chapter_translations')
             const delStore = stores.includes('deleted_records') ? tx.objectStore('deleted_records') : null
@@ -3400,23 +3860,26 @@ export const saveChapterTranslation = async (record) => {
                 const archive = (typeof buildTranslationRevisionArchive === 'function')
                     ? buildTranslationRevisionArchive(record)
                     : record
-                store.put({
+                const saved = {
                     ...archive,
                     updatedAt: archive.updatedAt || Date.now()
-                })
+                }
+                store.put(saved)
+                const ops = buildTranslationParagraphOps(saved, false)
+                if (ops.length > 0) defaultSyncRepo.enqueueMutationInTx(tx, ops)
             }
 
             if (delStore) {
-                const getTomb = delStore.get(record.id)
+                const getTomb = delStore.get(delStoreKey(delStore, 'chapter_translation', record.id))
                 getTomb.onsuccess = () => {
                     const tomb = getTomb.result
-                    if (tomb && (tomb.deletedAt || 0) >= (record.updatedAt || 0)) {
+                    if (tomb && isMatchingTombstoneType(tomb.type, 'chaptertranslation') && (tomb.deletedAt || 0) >= (record.updatedAt || 0)) {
                         // Deleted by tombstone, do not resurrect
                         try { tx.abort() } catch (_) {}
                         return resolve(false)
                     }
                     if (tomb) {
-                        delStore.delete(record.id)
+                        delStore.delete(delStoreKey(delStore, 'chapter_translation', record.id))
                     }
                     doSave()
                 }
@@ -3453,23 +3916,37 @@ export const getChapterTranslation = async (bookId, chapterKey) => {
 }
 
 export const deleteChapterTranslation = async (bookId, chapterKey) => {
+    _cachedChapterTransStats = null
     if (typeof indexedDB === 'undefined' || !bookId || chapterKey == null) return false
     const db = await openDB()
     const id = `${bookId}::${chapterKey}`
     return new Promise((resolve) => {
         try {
             if (!db.objectStoreNames.contains('chapter_translations')) return resolve(false)
-            const stores = ['chapter_translations']
-            if (db.objectStoreNames.contains('deleted_records')) stores.push('deleted_records')
+            const baseStores = ['chapter_translations']
+            if (db.objectStoreNames.contains('deleted_records')) baseStores.push('deleted_records')
+            const stores = withSyncStores(db, baseStores)
             const tx = db.transaction(stores, 'readwrite')
             const store = tx.objectStore('chapter_translations')
-            store.delete(id)
-            if (stores.includes('deleted_records')) {
-                tx.objectStore('deleted_records').put({
-                    id,
-                    type: 'chapter_translation',
-                    deletedAt: Date.now()
-                })
+            const delStore = stores.includes('deleted_records') ? tx.objectStore('deleted_records') : null
+            const enqueueDelete = (existingItem) => {
+                store.delete(id)
+                if (delStore) {
+                    putTombstoneRecord(delStore, {
+                        id,
+                        type: 'chapter_translation',
+                        deletedAt: Date.now()
+                    })
+                }
+                const ops = existingItem ? buildTranslationParagraphOps(existingItem, true) : []
+                if (ops.length > 0) defaultSyncRepo.enqueueMutationInTx(tx, ops)
+            }
+            if (stores.includes('sync_entities') && typeof store.get === 'function') {
+                const req = store.get(id)
+                req.onsuccess = () => enqueueDelete(req.result)
+                req.onerror = () => enqueueDelete(null)
+            } else {
+                enqueueDelete(null)
             }
             tx.oncomplete = () => resolve(true)
             tx.onerror = () => resolve(false)
@@ -3523,11 +4000,13 @@ export const clearAllChapterTranslations = async (bookId = null) => {
     return new Promise((resolve) => {
         try {
             if (!db.objectStoreNames.contains('chapter_translations')) return resolve(true)
-            const stores = ['chapter_translations']
-            if (db.objectStoreNames.contains('deleted_records')) stores.push('deleted_records')
+            const baseStores = ['chapter_translations']
+            if (db.objectStoreNames.contains('deleted_records')) baseStores.push('deleted_records')
+            const stores = withSyncStores(db, baseStores)
             const tx = db.transaction(stores, 'readwrite')
             const ctStore = tx.objectStore('chapter_translations')
             const delStore = stores.includes('deleted_records') ? tx.objectStore('deleted_records') : null
+            const needsSync = stores.includes('sync_entities')
 
             if (bookId) {
                 const index = ctStore.index('bookId')
@@ -3535,26 +4014,34 @@ export const clearAllChapterTranslations = async (bookId = null) => {
                 req.onsuccess = () => {
                     const list = req.result || []
                     const now = Date.now()
+                    const ops = []
                     list.forEach(item => {
                         if (item?.id) {
                             ctStore.delete(item.id)
                             if (delStore) {
-                                delStore.put({ id: item.id, type: 'chapter_translation', deletedAt: now })
+                                putTombstoneRecord(delStore, { id: item.id, type: 'chapter_translation', deletedAt: now })
                             }
+                            if (needsSync) ops.push(...buildTranslationParagraphOps(item, true))
                         }
                     })
+                    if (ops.length > 0) defaultSyncRepo.enqueueMutationInTx(tx, ops)
                 }
             } else {
-                if (delStore) {
+                if (delStore || needsSync) {
                     const req = ctStore.getAll()
                     req.onsuccess = () => {
                         const list = req.result || []
                         const now = Date.now()
+                        const ops = []
                         list.forEach(item => {
                             if (item?.id) {
-                                delStore.put({ id: item.id, type: 'chapter_translation', deletedAt: now })
+                                if (delStore) {
+                                    putTombstoneRecord(delStore, { id: item.id, type: 'chapter_translation', deletedAt: now })
+                                }
+                                if (needsSync) ops.push(...buildTranslationParagraphOps(item, true))
                             }
                         })
+                        if (ops.length > 0) defaultSyncRepo.enqueueMutationInTx(tx, ops)
                         ctStore.clear()
                     }
                 } else {
@@ -4274,7 +4761,7 @@ export const applyRestorePlan = async (plan, customDb = null) => {
                                 }
                             }
                             if (typeof delStore.get !== 'function') {
-                                const putReq = delStore.put(dr)
+                                const putReq = delStore.put(Array.isArray(delStore.keyPath) ? { ...dr, id: String(dr.id), type: normalizeTombstoneTypeCanonical(dr.type || dr.recordType) } : dr)
                                 if (putReq && typeof putReq === 'object' && 'onsuccess' in putReq) {
                                     putReq.onsuccess = () => {
                                         if (!aborted) stats.deletedRecords = (stats.deletedRecords || 0) + 1
@@ -4286,7 +4773,10 @@ export const applyRestorePlan = async (plan, customDb = null) => {
                                 continue
                             }
                             beginAsyncOp()
-                            const getReq = delStore.get(dr.id)
+                            const tombTypeNorm = normalizeTombstoneTypeCanonical(dr.type || dr.recordType)
+                            const drNorm = { ...dr, id: String(dr.id), type: tombTypeNorm }
+                            const tombKey = delStoreKey(delStore, tombTypeNorm, drNorm.id)
+                            const getReq = delStore.get(tombKey)
                             getReq.onsuccess = () => {
                                 if (aborted) {
                                     endAsyncOp()
@@ -4294,20 +4784,20 @@ export const applyRestorePlan = async (plan, customDb = null) => {
                                 }
                                 const existing = getReq.result
                                 const exTime = existing?.deletedAt || 0
-                                const inTime = dr.deletedAt || 0
+                                const inTime = drNorm.deletedAt || 0
                                 if (existing && exTime > inTime) {
                                     endAsyncOp()
                                     return
                                 }
                                 journalEntries.push({
                                     store: 'deleted_records',
-                                    key: dr.id,
+                                    key: tombKey,
                                     hadBefore: existing !== undefined && existing !== null,
                                     beforeImage: existing !== undefined && existing !== null ? existing : null,
                                     afterAction: 'put',
-                                    afterRevision: computeRecordRevision(dr)
+                                    afterRevision: computeRecordRevision(drNorm)
                                 })
-                                const putReq = delStore.put(dr)
+                                const putReq = delStore.put(drNorm)
                                 if (putReq && typeof putReq === 'object' && 'onsuccess' in putReq) {
                                     putReq.onsuccess = () => {
                                         if (!aborted) stats.deletedRecords = (stats.deletedRecords || 0) + 1
@@ -4583,11 +5073,18 @@ export const savePortal = async (portal) => {
     if (!db.objectStoreNames?.contains('portals')) return null
     return new Promise((resolve, reject) => {
         const hasDeleted = db.objectStoreNames.contains('deleted_records')
-        const storeNames = hasDeleted ? ['portals', 'deleted_records'] : ['portals']
+        const storeNames = withSyncStores(db, hasDeleted ? ['portals', 'deleted_records'] : ['portals'])
         const tx = db.transaction(storeNames, 'readwrite')
         const record = { ...portal, updatedAt: portal.updatedAt || Date.now() }
         tx.objectStore('portals').put(record)
-        if (hasDeleted) tx.objectStore('deleted_records').delete(portal.id)
+        if (hasDeleted) {
+            const delStore = tx.objectStore('deleted_records')
+            delStore.delete(delStoreKey(delStore, 'portal', portal.id))
+        }
+        defaultSyncRepo.enqueueMutationInTx(tx, [{
+            entityKey: makePortalKey(record.id),
+            patch: { presence: ['put', true], endpoints: ['put', record] }
+        }])
         tx.oncomplete = () => resolve(record.id)
         tx.onerror = () => reject(tx.error || new Error('Failed to save portal'))
         tx.onabort = () => reject(tx.error || new Error('Transaction aborted saving portal'))
@@ -4601,14 +5098,17 @@ export const savePortalsBatch = async (portals = []) => {
     if (!db.objectStoreNames?.contains('portals')) return 0
     return new Promise((resolve, reject) => {
         const hasDeleted = db.objectStoreNames.contains('deleted_records')
-        const storeNames = hasDeleted ? ['portals', 'deleted_records'] : ['portals']
+        const storeNames = withSyncStores(db, hasDeleted ? ['portals', 'deleted_records'] : ['portals'])
         const tx = db.transaction(storeNames, 'readwrite')
         const store = tx.objectStore('portals')
         const delStore = hasDeleted ? tx.objectStore('deleted_records') : null
+        const ops = []
         for (const portal of valid) {
             store.put(portal)
-            if (delStore) delStore.delete(portal.id)
+            if (delStore) delStore.delete(delStoreKey(delStore, 'portal', portal.id))
+            ops.push({ entityKey: makePortalKey(portal.id), patch: { presence: ['put', true], endpoints: ['put', portal] } })
         }
+        defaultSyncRepo.enqueueMutationInTx(tx, ops)
         tx.oncomplete = () => resolve(valid.length)
         tx.onerror = () => reject(tx.error || new Error('Failed to save portals batch'))
         tx.onabort = () => reject(tx.error || new Error('Transaction aborted saving portals batch'))
@@ -4651,12 +5151,16 @@ export const deletePortal = async (id, recordTombstone = true, tombstoneTime = D
     if (!db.objectStoreNames?.contains('portals')) return false
     return new Promise((resolve, reject) => {
         const hasDeleted = db.objectStoreNames.contains('deleted_records')
-        const storeNames = hasDeleted ? ['portals', 'deleted_records'] : ['portals']
+        const storeNames = withSyncStores(db, hasDeleted ? ['portals', 'deleted_records'] : ['portals'])
         const tx = db.transaction(storeNames, 'readwrite')
         tx.objectStore('portals').delete(id)
         if (recordTombstone && hasDeleted) {
-            tx.objectStore('deleted_records').put({ id, type: 'portal', deletedAt: tombstoneTime })
+            putTombstoneRecord(tx.objectStore('deleted_records'), { id, type: 'portal', deletedAt: tombstoneTime })
         }
+        defaultSyncRepo.enqueueMutationInTx(tx, [{
+            entityKey: makePortalKey(id),
+            patch: { presence: ['remove', null], endpoints: ['remove', null] }
+        }])
         tx.oncomplete = () => resolve(true)
         tx.onerror = () => reject(tx.error || new Error('Failed to delete portal'))
         tx.onabort = () => reject(tx.error || new Error('Transaction aborted deleting portal'))
@@ -4833,4 +5337,311 @@ export const relinkBookAnnotations = async (targetBookId, sourceBookId, options 
         tx.onerror = () => reject(tx.error || new Error('Failed to relink book annotations'))
         tx.onabort = () => reject(tx.error || new Error('Transaction aborted relinking book annotations'))
     })
+}
+
+// ==========================================================
+// EP-SCK+ Sync v3 Façade Helpers (Editor Tokens, Progress Tokens,
+// Transactional Ink Append, and Derived Store Projection)
+// ==========================================================
+
+const idbReqAsync = (req) => new Promise((resolve, reject) => {
+    req.onsuccess = () => resolve(req.result)
+    req.onerror = () => reject(req.error || new Error('IDB request failed'))
+})
+
+export const getSyncRepository = () => defaultSyncRepo
+
+export const createSyncRepository = (options = {}) =>
+    new SyncRepository({ openDbFn: () => openDB(), ...options })
+
+export const openBookEditorToken = async (bookId, fields = null) => {
+    if (!bookId) return null
+    try {
+        return await defaultSyncRepo.openEditor(makeBookKey(bookId), fields)
+    } catch (_) {
+        return null
+    }
+}
+
+export const commitBookEditorToken = async (token, patch, options = {}) => {
+    if (!token) throw new Error('Book editor token required')
+    const parsed = parseEntityKey(token.entityKey)
+    const extraStores = ['books']
+    return await defaultSyncRepo.commitEditor(token, patch, {
+        ...options,
+        extraStores,
+        projectionWriter: async (tx, results) => {
+            if (!tx.objectStoreNames.contains('books') || !results?.length) return
+            const store = tx.objectStore('books')
+            const existing = await idbReqAsync(store.get(parsed.generationId))
+            if (!existing) return
+            const updated = { ...existing, updatedAt: Date.now() }
+            const patchObj = patch instanceof Map ? Object.fromEntries(patch) : (patch || {})
+            for (const [k, spec] of Object.entries(patchObj)) {
+                if (Array.isArray(spec) && spec[0] === 'put') {
+                    updated[k] = spec[1]
+                }
+            }
+            store.put(updated)
+        }
+    })
+}
+
+export const openHighlightEditorToken = async (highlightId, fields = null) => {
+    if (!highlightId) return null
+    try {
+        return await defaultSyncRepo.openEditor(makeHighlightKey(highlightId), fields)
+    } catch (_) {
+        return null
+    }
+}
+
+export const commitHighlightEditorToken = async (token, patch, options = {}) => {
+    if (!token) throw new Error('Highlight editor token required')
+    const parsed = parseEntityKey(token.entityKey)
+    return await defaultSyncRepo.commitEditor(token, patch, {
+        ...options,
+        extraStores: ['highlights'],
+        projectionWriter: async (tx, results) => {
+            if (!tx.objectStoreNames.contains('highlights') || !results?.length) return
+            const store = tx.objectStore('highlights')
+            const existing = await idbReqAsync(store.get(parsed.generationId))
+            if (!existing) return
+            const recordPatch = options.recordPatch || {}
+            store.put({
+                ...existing,
+                ...recordPatch,
+                updatedAt: recordPatch.updatedAt || Date.now()
+            })
+        }
+    })
+}
+
+export const beginReadingProgressToken = async (bookId, versionMeta = {}, mode = 'read') => {
+    if (!bookId) return null
+    try {
+        const contentVersion = versionMeta?.blobRevision || versionMeta?.contentVersion || 'default'
+        return await defaultSyncRepo.beginReading(bookId, contentVersion, mode)
+    } catch (_) {
+        return null
+    }
+}
+
+export const acceptRemoteProgressToken = async (sessionOrToken, remotePositionEntry) => {
+    return await defaultSyncRepo.acceptRemoteProgress(sessionOrToken, remotePositionEntry)
+}
+
+export const appendPdfDrawingStroke = async (bookId, pageIndex, stroke, versionMeta = {}) => {
+    if (!bookId || pageIndex == null || !stroke) return { saved: false, strokes: [] }
+    const db = await openDB()
+    const { blobRevision = null, revisionOrigin = null, documentHash = null } = versionMeta || {}
+    const drawingId = buildPdfDrawingKey(bookId, pageIndex, versionMeta || {})
+
+    return new Promise((resolve, reject) => {
+        const baseStores = db.objectStoreNames.contains('deleted_records')
+            ? ['pdf_drawings', 'deleted_records']
+            : ['pdf_drawings']
+        const storeNames = withSyncStores(db, baseStores)
+        const tx = db.transaction(storeNames, 'readwrite')
+        const drawStore = tx.objectStore('pdf_drawings')
+
+        const candidates = []
+        if (blobRevision) {
+            if (revisionOrigin) candidates.push(`${bookId}_orig_${revisionOrigin}_rev_${blobRevision}_page_${pageIndex}`)
+            candidates.push(`${bookId}_rev_${blobRevision}_page_${pageIndex}`)
+        }
+        candidates.push(drawingId, `${bookId}_page_${pageIndex}`, `${bookId}_drawing_${pageIndex}`)
+        const uniqCandidates = Array.from(new Set(candidates))
+
+        let nextStrokes = [stroke]
+        const commitRecord = (existingRec) => {
+            const baseStrokes = Array.isArray(existingRec?.strokes) ? [...existingRec.strokes] : []
+            const commonBaseIds = baseStrokes.map(s => s?.id).filter(Boolean)
+            nextStrokes = [...baseStrokes, stroke]
+            const record = {
+                id: drawingId,
+                bookId,
+                pageIndex,
+                blobRevision,
+                revisionOrigin,
+                documentHash,
+                strokes: nextStrokes,
+                updatedAt: Date.now()
+            }
+            drawStore.put(record)
+            if (storeNames.includes('deleted_records')) {
+                const delStore = tx.objectStore('deleted_records')
+                delStore.delete(delStoreKey(delStore, 'pdf_drawing', drawingId))
+            }
+            defaultSyncRepo.enqueueMutationInTx(tx, [{
+                entityKey: makePdfDrawingKey(bookId, blobRevision || 'default', pageIndex),
+                patch: {
+                    branch: ['put', {
+                        strokes: nextStrokes,
+                        cleared: false,
+                        commonBaseIds
+                    }]
+                }
+            }])
+        }
+
+        const readNext = (idx) => {
+            if (idx >= uniqCandidates.length) return commitRecord(null)
+            const req = drawStore.get(uniqCandidates[idx])
+            req.onsuccess = () => {
+                const rec = req.result
+                if (rec && isContentIdentityMatching(rec, { bookId, blobRevision, revisionOrigin, documentHash }).matches) {
+                    return commitRecord(rec)
+                }
+                readNext(idx + 1)
+            }
+            req.onerror = () => readNext(idx + 1)
+        }
+
+        readNext(0)
+        tx.oncomplete = () => resolve({ saved: true, strokes: nextStrokes })
+        tx.onerror = () => reject(tx.error || new Error('Failed to append PDF drawing stroke'))
+        tx.onabort = () => reject(tx.error || new Error('Transaction aborted appending PDF drawing stroke'))
+    })
+}
+
+export const applyV3ProjectionsInTx = async (tx, _updatedEntities = null, _coreMeta = null, options = {}) => {
+    if (!tx || !tx.objectStoreNames?.contains?.('sync_entities')) return null
+    const allEntRows = await idbReqAsync(tx.objectStore('sync_entities').getAll()) || []
+    const stateMap = new Map()
+    const retiredHighlights = new Set()
+    const retiredBookmarks = new Set()
+    const retiredPortals = new Set()
+    const retiredLists = new Set()
+
+    for (const row of allEntRows) {
+        if (!row?.key) continue
+        const state = { V: row.V, P: row.P }
+        stateMap.set(row.key, state)
+        const parsed = parseEntityKey(row.key)
+        if (isEntityTombstoned(state)) {
+            if (parsed.kind === 'highlight') retiredHighlights.add(parsed.generationId)
+            else if (parsed.kind === 'bookmark') retiredBookmarks.add(parsed.generationId)
+            else if (parsed.kind === 'portal') retiredPortals.add(parsed.generationId)
+            else if (parsed.kind === 'custom_list') retiredLists.add(parsed.generationId)
+        }
+    }
+
+    const proj = projectEntityMap(stateMap, {
+        requireSurvivingParent: options.requireSurvivingParent !== false
+    })
+
+    if (tx.objectStoreNames.contains('books')) {
+        const bookStore = tx.objectStore('books')
+        const existingBooks = await idbReqAsync(bookStore.getAll()) || []
+        const existingById = new Map(existingBooks.filter(b => b?.id).map(b => [b.id, b]))
+        for (const remoteBook of proj.booksMeta) {
+            const existing = existingById.get(remoteBook.id)
+            const merged = existing
+                ? {
+                    ...existing,
+                    ...remoteBook,
+                    id: remoteBook.id,
+                    title: remoteBook.customTitle || remoteBook.title || existing.title || '',
+                    author: remoteBook.customAuthor || remoteBook.author || existing.author || '',
+                    coverBlob: existing.coverBlob,
+                    blobRevision: existing.blobRevision || remoteBook.blobRevision || null,
+                    revisionOrigin: existing.revisionOrigin || remoteBook.revisionOrigin || null,
+                    nativePath: existing.nativePath,
+                    nativeSnapshotPath: existing.nativeSnapshotPath,
+                    nativeSnapshotRevision: existing.nativeSnapshotRevision,
+                    nativeSnapshotOrigin: existing.nativeSnapshotOrigin,
+                    nativeSnapshotSize: existing.nativeSnapshotSize,
+                    nativeSnapshotOnly: existing.nativeSnapshotOnly,
+                    directReadOnly: existing.directReadOnly,
+                    hasLocalFile: existing.hasLocalFile,
+                    isCloudOnly: existing.isCloudOnly,
+                    totalReadingSeconds: Math.max(existing.totalReadingSeconds || 0, remoteBook.totalReadingSeconds || 0),
+                    lastReadAt: Math.max(existing.lastReadAt || 0, remoteBook.progress?.updatedAt || 0),
+                    updatedAt: Math.max(existing.updatedAt || 0, Date.now())
+                }
+                : {
+                    ...remoteBook,
+                    title: remoteBook.customTitle || remoteBook.title || '',
+                    author: remoteBook.customAuthor || remoteBook.author || '',
+                    hasLocalFile: false,
+                    isCloudOnly: true,
+                    lastReadAt: remoteBook.progress?.updatedAt || 0,
+                    updatedAt: Date.now()
+                }
+            if (merged.progress === undefined && existing?.progress !== undefined) {
+                merged.progress = existing.progress
+            }
+            bookStore.put(merged)
+        }
+        for (const retiredId of proj.retiredBookIds) {
+            bookStore.delete(retiredId)
+        }
+    }
+
+    const syncSimpleStore = (storeName, items, retiredIds) => {
+        if (!tx.objectStoreNames.contains(storeName)) return
+        const store = tx.objectStore(storeName)
+        for (const item of items) {
+            const clean = { ...item }
+            delete clean._entityKey
+            store.put(clean)
+        }
+        for (const id of retiredIds) {
+            store.delete(id)
+        }
+    }
+    syncSimpleStore('highlights', proj.highlights, retiredHighlights)
+    syncSimpleStore('bookmarks', proj.bookmarks, retiredBookmarks)
+    syncSimpleStore('portals', proj.portals, retiredPortals)
+    syncSimpleStore('custom_lists', proj.customLists, retiredLists)
+
+    if (tx.objectStoreNames.contains('reading_sessions')) {
+        const sessStore = tx.objectStore('reading_sessions')
+        for (const s of proj.readingSessions) {
+            sessStore.put(s)
+        }
+    }
+
+    if (tx.objectStoreNames.contains('pdf_drawings')) {
+        const drawStore = tx.objectStore('pdf_drawings')
+        for (const d of proj.pdfDrawings) {
+            const vMeta = d.versionKey && d.versionKey !== 'default' ? { blobRevision: d.versionKey } : {}
+            const drawingId = buildPdfDrawingKey(d.bookId, d.pageIndex, vMeta)
+            if (d.cleared && (!d.strokes || d.strokes.length === 0)) {
+                drawStore.delete(drawingId)
+                drawStore.delete(`${d.bookId}_page_${d.pageIndex}`)
+            } else {
+                drawStore.put({
+                    id: drawingId,
+                    bookId: d.bookId,
+                    pageIndex: d.pageIndex,
+                    blobRevision: d.versionKey && d.versionKey !== 'default' ? d.versionKey : null,
+                    strokes: d.strokes || [],
+                    updatedAt: Date.now()
+                })
+            }
+        }
+    }
+
+    if (tx.objectStoreNames.contains('chapter_translations')) {
+        const ctStore = tx.objectStore('chapter_translations')
+        for (const ct of proj.chapterTranslations) {
+            ctStore.put({ ...ct, updatedAt: Date.now() })
+        }
+    }
+
+    if (tx.objectStoreNames.contains('settings') && proj.settings && Object.keys(proj.settings).length > 0) {
+        const setStore = tx.objectStore('settings')
+        const recA = await idbReqAsync(setStore.get('readerSettings'))
+        const recB = recA || await idbReqAsync(setStore.get('reader_settings'))
+        const targetKey = recB?.key || 'readerSettings'
+        const existingVal = (recB?.value && typeof recB.value === 'object') ? recB.value : {}
+        setStore.put({
+            key: targetKey,
+            value: { ...existingVal, ...sanitizeSettingsForSync(proj.settings) }
+        })
+    }
+
+    return proj
 }

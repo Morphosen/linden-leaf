@@ -26,6 +26,8 @@
     "test:regression": "node scripts/test-regression-suite.mjs",
     "test:audit": "node --test scripts/test-audit-hardening.mjs",
     "test:phase0": "node --test scripts/test-phase0-hardening.mjs",
+    "test:sync-v3": "node --test scripts/test-sync-v3-core.mjs",
+    "test:sync-v3:browser": "node scripts/test-sync-v3-browser.mjs",
     "verify": "node scripts/run-verify.mjs"
   },
   "devDependencies": {

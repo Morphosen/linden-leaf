@@ -646,7 +646,9 @@ class UniversalReaderApp {
             const progressSnapshot = this.makeProgressSnapshot(activeSession)
             if (progressSnapshot) {
                 try {
-                    await db.updateBookProgress(activeBookId, progressSnapshot)
+                    await db.updateBookProgress(activeBookId, progressSnapshot, {
+                        progressToken: activeSession.progressToken || null
+                    })
                 } catch (e) {
                     console.warn('[App] saveProgressNonTerminating updateBookProgress error:', e)
                 }
@@ -3044,8 +3046,19 @@ class UniversalReaderApp {
                         tracker.startSession(bId, title, frac, author)
                     }
                     const snap = this.makeProgressSnapshot(active)
-                    if (snap) {
-                        db.updateBookProgress(bId, snap).catch(err => console.warn('[Peek] updateBookProgress error:', err))
+                    if (!active.progressToken && typeof db.beginReadingProgressToken === 'function') {
+                        db.beginReadingProgressToken(bId, active.snapshot || active.bookData || {}, 'read')
+                            .then(tok => {
+                                if (active.isCurrent()) active.progressToken = tok
+                                if (snap) {
+                                    return db.updateBookProgress(bId, snap, { progressToken: tok || null })
+                                }
+                            })
+                            .catch(err => console.warn('[Peek] updateBookProgress error:', err))
+                    } else if (snap) {
+                        db.updateBookProgress(bId, snap, {
+                            progressToken: active.progressToken || null
+                        }).catch(err => console.warn('[Peek] updateBookProgress error:', err))
                     }
                 }
             })
@@ -3154,7 +3167,9 @@ class UniversalReaderApp {
             }
 
             if (prevBookId && prevProgress) {
-                db.updateBookProgress(prevBookId, prevProgress).catch(err => {
+                db.updateBookProgress(prevBookId, prevProgress, {
+                    progressToken: prevSession.progressToken || null
+                }).catch(err => {
                     console.warn('Failed to flush previous book progress on switch:', err)
                 })
             }
@@ -3311,6 +3326,10 @@ class UniversalReaderApp {
             this.currentBookFormat = safeFormat;
             readerSession.bookData = bookData
             readerSession.snapshot = snapshot
+            if (!readerSession.isPeek && !bookData?.isEphemeral && typeof db.beginReadingProgressToken === 'function') {
+                readerSession.progressToken = await db.beginReadingProgressToken(bookId, snapshot || bookData, 'read').catch(() => null)
+                if (!readerSession.isCurrent()) return
+            }
             this.currentBookId = bookId
             this.currentBookData = bookData
             this._currentSnapshot = snapshot
@@ -3564,7 +3583,9 @@ class UniversalReaderApp {
                             if (readerSession.isCurrent() && this.currentBookId === bookId && !bookData?.isEphemeral) {
                                 const progressSnapshot = this.makeProgressSnapshot(readerSession)
                                 if (progressSnapshot) {
-                                    db.updateBookProgress(bookId, progressSnapshot).catch(err => console.warn('Failed to update PDF progress:', err))
+                                    db.updateBookProgress(bookId, progressSnapshot, {
+                                        progressToken: readerSession.progressToken || null
+                                    }).catch(err => console.warn('Failed to update PDF progress:', err))
                                 }
                                 if (nativePath && platformBridge.isTauri) {
                                     platformBridge.updatePdfQuickIndex?.({
@@ -3595,7 +3616,9 @@ class UniversalReaderApp {
                             if (readerSession.isCurrent() && this.currentBookId === bookId && !bookData?.isEphemeral) {
                                 const progressSnapshot = this.makeProgressSnapshot(readerSession)
                                 if (progressSnapshot) {
-                                    db.updateBookProgress(bookId, progressSnapshot).catch(err => console.warn('Failed to update PDF scroll progress:', err))
+                                    db.updateBookProgress(bookId, progressSnapshot, {
+                                        progressToken: readerSession.progressToken || null
+                                    }).catch(err => console.warn('Failed to update PDF scroll progress:', err))
                                 }
                                 if (nativePath && platformBridge.isTauri) {
                                     platformBridge.updatePdfQuickIndex?.({
@@ -3726,7 +3749,14 @@ class UniversalReaderApp {
                             }
                         }
                         this.annotations.hideSelectionPopup()
-                        this.annotations.clickedHighlightInfo = { value: hl.id, id: hl.id, hl, rect: targetRect }
+                        this.annotations.clickedHighlightInfo = { value: hl.id, id: hl.id, hl, rect: targetRect, editorToken: null }
+                        if (hl?.id && typeof db.openHighlightEditorToken === 'function') {
+                            db.openHighlightEditorToken(hl.id).then(tok => {
+                                if (this.annotations.clickedHighlightInfo?.id === hl.id) {
+                                    this.annotations.clickedHighlightInfo.editorToken = tok
+                                }
+                            }).catch(() => {})
+                        }
                         this.annotations.showHighlightActionPopup(targetRect)
                     }
                 })
@@ -4398,7 +4428,9 @@ this.pdfTools.applyPdfPageAppearance()
                     return { status: 'not_applicable', saved: false }
                 }
                 try {
-                    const res = await db.updateBookProgress(activeBookId, progressSnapshot)
+                    const res = await db.updateBookProgress(activeBookId, progressSnapshot, {
+                        progressToken: activeSession?.progressToken || null
+                    })
                     if (res !== false && res !== null) {
                         if (!progressTimedOut) {
                             try {
@@ -4582,6 +4614,7 @@ this.pdfTools.applyPdfPageAppearance()
         // 2. Synchronously capture session's fixed parameters and views
         const closingBookId = closingSession.bookId
         const closingProgress = this.makeProgressSnapshot(closingSession)
+        const closingProgressToken = closingSession.progressToken || null
         const closingLocation = closingSession.location || this.currentLocation
         const closingFoliateView = closingSession.view || this.foliateView
         const closingPdfViewport = closingSession.viewport || this.pdfViewport
@@ -4693,7 +4726,9 @@ this.pdfTools.applyPdfPageAppearance()
 
         // Flush final progress to DB, then refresh the active library view once (guarded by session epoch)
         const progressPromise = (closingBookId && closingProgress)
-            ? db.updateBookProgress(closingBookId, closingProgress)
+            ? db.updateBookProgress(closingBookId, closingProgress, {
+                progressToken: closingProgressToken
+            })
             : Promise.resolve()
 
         const refreshLibraryAfterClose = () => {
@@ -4869,7 +4904,9 @@ this.pdfTools.applyPdfPageAppearance()
             if (session && session.isCurrent() && this._activeSession === session && this.currentBookId === activeBookId) {
                 const progressSnapshot = this.makeProgressSnapshot(session)
                 if (progressSnapshot) {
-                    db.updateBookProgress(activeBookId, progressSnapshot).catch(err => console.warn('Failed to update book progress:', err))
+                    db.updateBookProgress(activeBookId, progressSnapshot, {
+                        progressToken: session.progressToken || null
+                    }).catch(err => console.warn('Failed to update book progress:', err))
                 }
             }
         }, 500)

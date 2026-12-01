@@ -278,14 +278,22 @@ export class AnnotationsDrawerController {
         this.dom.hlActionStyleButtons?.forEach(btn => {
             this.events.on(btn, 'click', async () => {
                 if (this.clickedHighlightInfo) {
-                    await this.restyleHighlight(this.clickedHighlightInfo.value, { style: btn.dataset.style })
+                    await this.restyleHighlight(
+                        this.clickedHighlightInfo.value,
+                        { style: btn.dataset.style },
+                        { editorToken: this.clickedHighlightInfo.editorToken || null }
+                    )
                 }
             })
         });
         this.dom.hlActionColorDots.forEach(dot => {
             this.events.on(dot, 'click', async () => {
                 if (this.clickedHighlightInfo) {
-                    await this.restyleHighlight(this.clickedHighlightInfo.value, { color: dot.dataset.color })
+                    await this.restyleHighlight(
+                        this.clickedHighlightInfo.value,
+                        { color: dot.dataset.color },
+                        { editorToken: this.clickedHighlightInfo.editorToken || null }
+                    )
                 }
             })
         });
@@ -303,7 +311,9 @@ export class AnnotationsDrawerController {
             if (this.clickedHighlightInfo) {
                 const targetValue = this.clickedHighlightInfo.value
                 const anchorRect = this.clickedHighlightInfo.rect || null
+                const cachedToken = this.clickedHighlightInfo.editorToken || null
                 const hl = await this.findHighlightByCFI(targetValue)
+                const editorToken = cachedToken || (hl?.id ? await db.openHighlightEditorToken?.(hl.id) : null)
                 const currentNote = hl?.note || ''
                 this.hideHighlightActionPopup()
                 this.noteComposer.open({
@@ -314,7 +324,7 @@ export class AnnotationsDrawerController {
                     showColorPicker: true,
                     anchorRect,
                     onSave: async ({ note, color }) => {
-                        await this.updateHighlightNote(targetValue, note, color)
+                        await this.updateHighlightNote(targetValue, note, color, { editorToken })
                     }
                 })
             }
@@ -329,7 +339,9 @@ export class AnnotationsDrawerController {
         });
         this.events.on(this.dom.hlActionDel, 'click', async () => {
             if (this.clickedHighlightInfo) {
-                await this.deleteHighlightByCFI(this.clickedHighlightInfo.value)
+                await this.deleteHighlightByCFI(this.clickedHighlightInfo.value, {
+                    editorToken: this.clickedHighlightInfo.editorToken || null
+                })
                 this.clearActiveTextSelection()
                 this.hideHighlightActionPopup()
             }
@@ -655,6 +667,7 @@ export class AnnotationsDrawerController {
         try {
             const absRect = this._computeRangeAbsRect(range)
             const hl = await this.findHighlightByCFI(value)
+            const editorToken = hl?.id ? await db.openHighlightEditorToken?.(hl.id) : null
             if (meta?.hitBadge && hl) {
                 this.hideHighlightActionPopup()
                 this.noteComposer.open({
@@ -665,13 +678,13 @@ export class AnnotationsDrawerController {
                     showColorPicker: true,
                     anchorRect: absRect,
                     onSave: async ({ note, color }) => {
-                        await this.updateHighlightNote(hl.id, note, color)
+                        await this.updateHighlightNote(hl.id, note, color, { editorToken })
                     }
                 })
                 return
             }
 
-            this.clickedHighlightInfo = { value, range, rect: absRect, index: meta?.index }
+            this.clickedHighlightInfo = { value, range, rect: absRect, index: meta?.index, editorToken }
             this._syncHighlightActionUi(hl)
             this.showHighlightActionPopup(absRect)
 
@@ -913,7 +926,7 @@ export class AnnotationsDrawerController {
         this.app.dialogs.showToast(t('annotations.addedHighlight'), 'success')
     }
 
-    async restyleHighlight(value, { color = null, style = null } = {}, { skipUndo = false } = {}) {
+    async restyleHighlight(value, { color = null, style = null } = {}, { skipUndo = false, editorToken = null } = {}) {
         const hl = await this.findHighlightByCFI(value)
         if (!hl) return false
         const prevColor = normalizeHighlightColor(hl.color || DEFAULT_HIGHLIGHT_COLOR)
@@ -927,10 +940,11 @@ export class AnnotationsDrawerController {
         }
 
         const before = { ...hl }
+        const activeToken = editorToken || this.clickedHighlightInfo?.editorToken || null
         hl.color = nextColor
         hl.style = nextStyle
         hl.updatedAt = Date.now()
-        await db.saveHighlight(hl)
+        await db.saveHighlight(hl, { editorToken: activeToken })
 
         if (this.app.foliateView && hl.cfi) {
             if (prevStyle !== nextStyle) {
@@ -962,15 +976,16 @@ export class AnnotationsDrawerController {
         return this.restyleHighlight(value, { color: newColor })
     }
 
-    async updateHighlightRange({ oldHighlight, newCfi, newText, newRange } = {}, { skipUndo = false } = {}) {
+    async updateHighlightRange({ oldHighlight, newCfi, newText, newRange } = {}, { skipUndo = false, editorToken = null } = {}) {
         if (!oldHighlight || !newCfi || !newText) return false
         const current = await this.findHighlightByCFI(oldHighlight.id)
         if (!current) return false
         const before = { ...current }
+        const activeToken = editorToken || this.clickedHighlightInfo?.editorToken || null
         current.cfi = newCfi
         current.text = newText
         current.updatedAt = Date.now()
-        await db.saveHighlight(current)
+        await db.saveHighlight(current, { editorToken: activeToken })
 
         const style = current.style || 'highlight'
         if (this.app.foliateView) {
@@ -998,11 +1013,11 @@ export class AnnotationsDrawerController {
             this._syncHighlightActionUi(current)
         }
         this.loadNotesList()
-        this.scheduleMarkdownSidecarSync(hl.bookId || this.app.currentBookId)
+        this.scheduleMarkdownSidecarSync(current.bookId || this.app.currentBookId)
         return true
     }
 
-    async updateHighlightNote(value, newNote, newColor = null) {
+    async updateHighlightNote(value, newNote, newColor = null, { editorToken = null } = {}) {
         const hl = await this.findHighlightByCFI(value)
         if (hl) {
             const hadNote = Boolean((hl.note || '').trim())
@@ -1012,7 +1027,7 @@ export class AnnotationsDrawerController {
             const colorChanged = Boolean(normNew && normNew !== normalizeHighlightColor(hl.color))
             if (colorChanged) hl.color = normNew
             hl.updatedAt = Date.now()
-            await db.saveHighlight(hl)
+            await db.saveHighlight(hl, { editorToken })
             if (colorChanged || hadNote !== willHaveNote || willHaveNote) {
                 if (this.app.foliateView && hl.cfi) {
                     try {
@@ -1031,11 +1046,12 @@ export class AnnotationsDrawerController {
         }
     }
 
-    async deleteHighlightByCFI(value, { skipUndo = false } = {}) {
+    async deleteHighlightByCFI(value, { skipUndo = false, editorToken = null } = {}) {
         const hl = await this.findHighlightByCFI(value)
         if (hl) {
             const before = { ...hl }
-            await db.deleteHighlight(hl.id)
+            const activeToken = editorToken || this.clickedHighlightInfo?.editorToken || null
+            await db.deleteHighlight(hl.id, true, Date.now(), { editorToken: activeToken })
             this.updateSidebarNotesCount()
             if (this.app.foliateView) {
                 await this.app.foliateView.deleteAnnotation({ value: `${hl.cfi}::${hl.style || 'highlight'}`, id: hl.id })
@@ -1081,7 +1097,52 @@ export class AnnotationsDrawerController {
         } else if (entry.type === 'restyle' || entry.type === 'range-edit') {
             const { before, after } = entry
             if (before) {
-                await db.saveHighlight(before)
+                if (typeof db.openHighlightEditorToken === 'function' && typeof db.commitHighlightEditorToken === 'function') {
+                    if (entry.type === 'restyle') {
+                        const tok = await db.openHighlightEditorToken(before.id, ['style'])
+                        if (tok) {
+                            await db.commitHighlightEditorToken(tok, {
+                                style: ['put', {
+                                    color: before.color || DEFAULT_HIGHLIGHT_COLOR,
+                                    style: before.style || 'highlight'
+                                }]
+                            }, {
+                                recordPatch: {
+                                    color: before.color,
+                                    style: before.style,
+                                    updatedAt: Date.now()
+                                }
+                            })
+                        } else {
+                            await db.saveHighlight(before)
+                        }
+                    } else {
+                        const tok = await db.openHighlightEditorToken(before.id, ['anchor'])
+                        if (tok) {
+                            await db.commitHighlightEditorToken(tok, {
+                                anchor: ['put', {
+                                    cfi: before.cfi || null,
+                                    text: before.text || '',
+                                    formatType: before.formatType || null,
+                                    pageIndex: before.pageIndex ?? null,
+                                    pdfTarget: before.pdfTarget || null,
+                                    chapterTitle: before.chapterTitle || '',
+                                    createdAt: before.createdAt || 0
+                                }]
+                            }, {
+                                recordPatch: {
+                                    cfi: before.cfi,
+                                    text: before.text,
+                                    updatedAt: Date.now()
+                                }
+                            })
+                        } else {
+                            await db.saveHighlight(before)
+                        }
+                    }
+                } else {
+                    await db.saveHighlight(before)
+                }
                 if (this.app.foliateView) {
                     if (after?.cfi) {
                         try { await this.app.foliateView.deleteAnnotation({ value: `${after.cfi}::${after.style || 'highlight'}`, id: before.id }) } catch {}
@@ -1701,8 +1762,9 @@ export class AnnotationsDrawerController {
                 }
             })
 
-            card.querySelector('.btn-note-edit')?.addEventListener('click', e => {
+            card.querySelector('.btn-note-edit')?.addEventListener('click', async e => {
                 e.stopPropagation()
+                const editorToken = note?.id ? await db.openHighlightEditorToken?.(note.id) : null
                 this.noteComposer.open({
                     title: t('annotations.editNoteTitle'),
                     quoteText: note.text || '',
@@ -1711,7 +1773,7 @@ export class AnnotationsDrawerController {
                     showColorPicker: true,
                     preferSidebar: true,
                     onSave: async ({ note: nextNote, color: nextColor }) => {
-                        await this.updateHighlightNote(note.id, nextNote, nextColor)
+                        await this.updateHighlightNote(note.id, nextNote, nextColor, { editorToken })
                     }
                 })
             })

@@ -21,9 +21,16 @@ if (!vm.SourceTextModule) {
 }
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const files = fs.readdirSync(path.join(root, 'js'))
-  .filter(name => name.endsWith('.js'))
-  .map(name => 'js/' + name)
+function collectJsRelPaths(dir, prefix) {
+  const out = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const rel = `${prefix}/${entry.name}`;
+    if (entry.isDirectory()) out.push(...collectJsRelPaths(path.join(dir, entry.name), rel));
+    else if (entry.name.endsWith('.js')) out.push(rel);
+  }
+  return out.sort();
+}
+const files = collectJsRelPaths(path.join(root, 'js'), 'js')
   .concat([
     'foliate-js-main/txt.js',
     'foliate-js-main/paginator.js',

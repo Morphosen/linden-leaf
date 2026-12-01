@@ -85,7 +85,7 @@ export async function getAllTagsWithCounts(dbAdapter = db) {
  * @param {string[]} newTags
  * @returns {Promise<boolean>}
  */
-export async function updateBookTags(bookId, newTags) {
+export async function updateBookTags(bookId, newTags, options = {}) {
     if (!bookId) return false
     const book = await db.getBook(bookId)
     if (!book) return false
@@ -95,7 +95,7 @@ export async function updateBookTags(bookId, newTags) {
         id: bookId,
         tags: cleanTags,
         tagsUpdatedAt: Date.now()
-    })
+    }, { editorToken: options?.editorToken || null })
     return true
 }
 
@@ -232,7 +232,7 @@ export async function deleteTagGlobally(tag, dbAdapter = db) {
  * @param {number | null} [completedAt] Specific completion timestamp (optional)
  * @returns {Promise<boolean>}
  */
-export async function setReadingStatus(bookId, status, completedAt = undefined) {
+export async function setReadingStatus(bookId, status, completedAt = undefined, options = {}) {
     if (!bookId || !VALID_READING_STATUSES.includes(status)) return false
     const book = await db.getBook(bookId)
     if (!book) return false
@@ -251,6 +251,6 @@ export async function setReadingStatus(bookId, status, completedAt = undefined) 
         patch.completedAt = null
     }
 
-    await db.saveBook(patch)
+    await db.saveBook(patch, { editorToken: options?.editorToken || null })
     return true
 }

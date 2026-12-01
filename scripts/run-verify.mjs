@@ -25,6 +25,7 @@ const steps = [
   { name: 'Roadmap Upgrades Suite', args: ['--test', 'scripts/test-roadmap-upgrades.mjs'] },
   { name: 'PP-OCRv6 Engine & Layout Suite', args: ['--test', 'scripts/test-ppocr-engine.mjs'] },
   { name: 'Phase 0 Security & Data Hardening', args: ['--test', 'scripts/test-phase0-hardening.mjs'] },
+  { name: 'EP-SCK+ Sync v3 Core', args: ['--test', 'scripts/test-sync-v3-core.mjs'] },
 ];
 
 const results = [];

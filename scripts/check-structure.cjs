@@ -33,7 +33,16 @@ if (process.argv.includes('--check-runner')) {
     process.exit(found.length ? 1 : 0);
 }
 let failures = 0;
-const files = fs.readdirSync(path.join(root, 'js')).filter(f => f.endsWith('.js'));
+function collectJsFiles(dir, prefix = '') {
+    const out = [];
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+        if (entry.isDirectory()) out.push(...collectJsFiles(path.join(dir, entry.name), rel));
+        else if (entry.name.endsWith('.js')) out.push(rel);
+    }
+    return out.sort();
+}
+const files = collectJsFiles(path.join(root, 'js'));
 for (const file of files) {
     const ast = parse(fs.readFileSync(path.join(root, 'js', file), 'utf8'));
     for (const duplicate of duplicateMembers(ast)) {
@@ -49,11 +58,14 @@ for (const file of files) {
         }
     }
 }
-const pure = ['sync-model.js', 'book-metadata.js', 'reading-data.js', 'document-identity.js'];
+const pure = [
+    'sync-model.js', 'book-metadata.js', 'reading-data.js', 'document-identity.js',
+    'sync-v3/kernel.js', 'sync-v3/codec.js', 'sync-v3/domain.js'
+];
 for (const file of pure) {
     const ast = parse(fs.readFileSync(path.join(root, 'js', file), 'utf8'));
     for (const node of ast.body) {
-        if (node.type === 'ImportDeclaration' && ['db.js', 'app.js', 'platformBridge.js', 'advanced-settings.js', 'tts-player.js'].includes(path.posix.basename(node.source.value))) {
+        if (node.type === 'ImportDeclaration' && ['db.js', 'app.js', 'platformBridge.js', 'advanced-settings.js', 'tts-player.js', 'repository.js', 'locks.js'].includes(path.posix.basename(node.source.value))) {
             failures++;
             console.error(`[FAIL] pure model ${file} depends on ${node.source.value}`);
         }

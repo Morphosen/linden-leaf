@@ -678,13 +678,20 @@ export class PdfDrawingController {
                 if (!isNoOpEraser) {
                     strokes.push(strokeToSave)
                     this._enqueuePdfDrawingMutation(bookId, pageIdx, snapshot, async () => {
-                        const drawingRecord = await db.getPdfPageDrawing(bookId, pageIdx, snapshot)
-                        const existingStrokes = drawingRecord?.strokes || []
-                        existingStrokes.push(strokeToSave)
-                        await db.savePdfPageDrawing(bookId, pageIdx, existingStrokes, snapshot)
+                        let nextStrokes = null
+                        if (typeof db.appendPdfDrawingStroke === 'function') {
+                            const res = await db.appendPdfDrawingStroke(bookId, pageIdx, strokeToSave, snapshot)
+                            nextStrokes = res?.strokes || null
+                        } else {
+                            const drawingRecord = await db.getPdfPageDrawing(bookId, pageIdx, snapshot)
+                            const existingStrokes = drawingRecord?.strokes || []
+                            existingStrokes.push(strokeToSave)
+                            await db.savePdfPageDrawing(bookId, pageIdx, existingStrokes, snapshot)
+                            nextStrokes = existingStrokes
+                        }
                         if (session && !session.isCurrent()) return
-                        if (this.app.currentBookId === bookId && this.app.currentPdfPageIndex === pageIdx) {
-                            this._currentPdfPageStrokes = existingStrokes
+                        if (nextStrokes && this.app.currentBookId === bookId && this.app.currentPdfPageIndex === pageIdx) {
+                            this._currentPdfPageStrokes = nextStrokes
                         }
                     }).catch(err => console.warn('[PdfDrawing] Save mutation error:', err))
                 }

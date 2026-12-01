@@ -146,6 +146,11 @@ export class BookDetailsModal {
         }
 
         const { formatMinutesClean } = await import('./stats-heatmap.js')
+        const bookEditorToken = await db.openBookEditorToken?.(bookId)
+        if (this._renderGeneration !== gen || this.currentBookId !== bookId || this.currentContainer !== container) {
+            return
+        }
+        this._bookEditorToken = bookEditorToken || null
         const b = stats.book
         const hasFraction = typeof b.progress?.fraction === 'number' && !Number.isNaN(b.progress.fraction)
         const hasPct = typeof b.progressPercentage === 'number' && !Number.isNaN(b.progressPercentage) && b.progressPercentage > 0
@@ -287,7 +292,7 @@ export class BookDetailsModal {
         container.querySelectorAll('.status-btn').forEach(btn => {
             btn.addEventListener('click', async () => {
                 const newStatus = btn.dataset.status
-                await setReadingStatus(bookId, newStatus)
+                await setReadingStatus(bookId, newStatus, undefined, { editorToken: this._bookEditorToken || null })
                 if (this._renderGeneration === gen && this.currentBookId === bookId && this.currentContainer === container) {
                     await this.render(container, bookId, callbacks)
                 }
@@ -331,7 +336,7 @@ export class BookDetailsModal {
                 const isLeft = (e.clientX - rect.left) < rect.width / 2
                 const newRating = isLeft ? starIndex - 0.5 : starIndex
                 try {
-                    await db.saveBookRating(bookId, newRating)
+                    await db.saveBookRating(bookId, newRating, { editorToken: this._bookEditorToken || null })
                     if (this._renderGeneration === gen && this.currentBookId === bookId && this.currentContainer === container) {
                         await this.render(container, bookId, callbacks)
                     }
@@ -362,7 +367,7 @@ export class BookDetailsModal {
 
                 if (nextRating !== undefined) {
                     try {
-                        await db.saveBookRating(bookId, nextRating)
+                        await db.saveBookRating(bookId, nextRating, { editorToken: this._bookEditorToken || null })
                         if (this._renderGeneration === gen && this.currentBookId === bookId && this.currentContainer === container) {
                             await this.render(container, bookId, callbacks)
                         }
@@ -380,7 +385,7 @@ export class BookDetailsModal {
         container.querySelector('#btn-clear-rating')?.addEventListener('click', async (e) => {
             e.stopPropagation()
             try {
-                await db.saveBookRating(bookId, null)
+                await db.saveBookRating(bookId, null, { editorToken: this._bookEditorToken || null })
                 if (this._renderGeneration === gen && this.currentBookId === bookId && this.currentContainer === container) {
                     await this.render(container, bookId, callbacks)
                 }
@@ -399,7 +404,7 @@ export class BookDetailsModal {
             const raw = inputTag?.value?.trim()
             if (raw) {
                 const nextTags = [...tags, raw]
-                await updateBookTags(bookId, nextTags)
+                await updateBookTags(bookId, nextTags, { editorToken: this._bookEditorToken || null })
                 if (this._renderGeneration === gen && this.currentBookId === bookId && this.currentContainer === container) {
                     await this.render(container, bookId, callbacks)
                 }
@@ -450,7 +455,7 @@ export class BookDetailsModal {
                 e.stopPropagation()
                 const target = bTag.dataset.tag
                 const nextTags = tags.filter(t => t !== target)
-                await updateBookTags(bookId, nextTags)
+                await updateBookTags(bookId, nextTags, { editorToken: this._bookEditorToken || null })
                 if (this._renderGeneration === gen && this.currentBookId === bookId && this.currentContainer === container) {
                     await this.render(container, bookId, callbacks)
                 }
@@ -585,6 +590,7 @@ export class BookDetailsModal {
         this._renderGeneration = (this._renderGeneration || 0) + 1
         this.currentBookId = null
         this.currentContainer = null
+        this._bookEditorToken = null
         this._revokeCoverUrl()
     }
 
