@@ -70,6 +70,16 @@ export function resolveReadingState(book) {
     return 'unread'
 }
 
+export function hasReadingHistory(book) {
+    // Imports can have a progress timestamp before the book has ever been opened.
+    return book != null && (
+        book.lastOpenedAt > 0 || book.lastReadAt > 0 ||
+        book.totalReadingSeconds > 0 || book.readingTimeSeconds > 0 ||
+        book.progress?.fraction > 0 || book.progressPercentage > 0 ||
+        book.progress?.page > 1 || Boolean(book.progress?.cfi)
+    )
+}
+
 export function getSafeCloudFileName(book) {
     if (!book) return 'book.epub'
     if (book.cloudBackup?.fileName) {

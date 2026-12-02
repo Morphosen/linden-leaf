@@ -6,8 +6,9 @@ import { normalizeCoverBlob } from './pdf-cover.js'
 import { fullTextSearchEngine } from './fulltext-search.js'
 import { batchAddTag, batchRemoveTag, normalizeTag, resolveReadingState, getAllTagsWithCounts, renameTagGlobally, deleteTagGlobally } from './tags-manager.js'
 import { resolveBookTitle, splitDisplayTitleAndSubtitle } from './book-title.js'
+import { hasReadingHistory } from './book-metadata.js'
 import { coverUrlPool } from './cover-url-pool.js'
-import { uiSymbol, escapeHTML, sanitizeSafeImageUrl, formatFileSize, DEFAULT_READER_NAME, getGreetingPeriodKey, renderEditorialCoverHTML } from './ui-format.js'
+import { uiSymbol, escapeHTML, sanitizeSafeImageUrl, formatFileSize, DEFAULT_READER_NAME, getGreetingPeriodKey, getGreetingSubtitleIndex, renderEditorialCoverHTML } from './ui-format.js'
 import { getIntlLocale, getLocale, t, tList } from './i18n.js'
 
 const DESKTOP_GRID_CARD_BUDGET = 100
@@ -46,6 +47,7 @@ export class BookshelfController {
         this.sortOrder = 'desc'
         this.searchQuery = ''
         this.currentBooksList = []
+        this._greetingSelections = new Map()
         this.sidebarUserCollapsed = true
         this.isGliding = false
         this.cachedShelfHeight = 0
@@ -2303,32 +2305,17 @@ export class BookshelfController {
         return false
     }
 
-    getDynamicGreeting({ reroll = false } = {}) {
-        const periodKey = getGreetingPeriodKey()
-        const locale = getLocale()
+    getDynamicGreeting({ reroll = false, date = new Date(), books = this.currentBooksList } = {}) {
+        const periodKey = getGreetingPeriodKey(date)
+        const rawName = this.app.getUserDisplayName?.()
+        const name = (typeof rawName === 'string' ? rawName.trim() : '') || DEFAULT_READER_NAME
+        const title = t('greeting.titleFormat', { prefix: t(`greeting.${periodKey}.title`), name })
+        if (!books?.length) return { title, subtitle: t('greeting.emptySubtitle') }
+        if (!books.some(hasReadingHistory)) return { title, subtitle: t('greeting.defaultSubtitle') }
 
-        const titlePrefix = t(`greeting.${periodKey}.title`)
-        const rawName = this.app.getUserDisplayName ? this.app.getUserDisplayName() : DEFAULT_READER_NAME
-        const resolvedName = (typeof rawName === 'string' ? rawName.trim() : '') || DEFAULT_READER_NAME
-        const greetingTitle = t('greeting.titleFormat', { prefix: titlePrefix, name: resolvedName })
-
-        const cached = this._activeGreetingSelection
-        if (!reroll && cached && cached.periodKey === periodKey && cached.locale === locale && cached.subtitle) {
-            return { title: greetingTitle, subtitle: cached.subtitle }
-        }
-
-        const rawOptions = tList(`greeting.${periodKey}.subtitles`)
-        const options = rawOptions.length > 0 ? rawOptions : [t('greeting.defaultSubtitle')]
-        if (!this._lastGreetingSubtitles) this._lastGreetingSubtitles = new Map()
-        const prevSubtitle = this._lastGreetingSubtitles.get(periodKey)
-        const pool = options.length > 1 && prevSubtitle
-            ? options.filter(item => item !== prevSubtitle)
-            : options
-        const selectedSubtitle = pool[Math.floor(Math.random() * pool.length)] || options[0]
-        this._lastGreetingSubtitles.set(periodKey, selectedSubtitle)
-        this._activeGreetingSelection = { periodKey, locale, subtitle: selectedSubtitle }
-
-        return { title: greetingTitle, subtitle: selectedSubtitle }
+        const options = tList(`greeting.${periodKey}.subtitles`)
+        const index = getGreetingSubtitleIndex(date, periodKey, options.length, this._greetingSelections, reroll)
+        return { title, subtitle: options[index] || t('greeting.defaultSubtitle') }
     }
 
     renderModernThreshold(books) {
@@ -2380,8 +2367,7 @@ export class BookshelfController {
             this.dom.modernShelfDivider.style.display = 'flex'
         }
 
-        // 1. Dynamic Greeting Based on 7 Time Slots & 3 Weighted Subtitles
-        const greetingData = this.getDynamicGreeting()
+        const greetingData = this.getDynamicGreeting({ books })
         if (this.dom.heroGreetingTitle) {
             this.dom.heroGreetingTitle.innerText = greetingData.title
         }
@@ -2389,13 +2375,10 @@ export class BookshelfController {
             this.dom.heroGreetingSubtitle.innerText = greetingData.subtitle
         }
 
-        // 2. Find Current Read Hero Book (Latest lastOpenedAt or lastReadAt, including 0% and 100%)
-        const candidateBooks = (books || []).map(b => ({
-            book: b,
-            effectiveSortTime: Math.max(b.lastOpenedAt || 0, b.lastReadAt || 0)
-        })).filter(item => item.effectiveSortTime > 0)
-        candidateBooks.sort((a, b) => b.effectiveSortTime - a.effectiveSortTime)
-        const heroBook = candidateBooks.length > 0 ? candidateBooks[0].book : (books && books.length > 0 ? books[0] : null)
+        const recentBook = (books || []).filter(hasReadingHistory).sort((a, b) =>
+            Math.max(b.lastOpenedAt || 0, b.lastReadAt || 0) - Math.max(a.lastOpenedAt || 0, a.lastReadAt || 0)
+        )[0]
+        const heroBook = recentBook ?? books?.[0]
 
         if (this.dom.heroBookShowcase) {
             if (heroBook) {
@@ -2429,7 +2412,7 @@ export class BookshelfController {
 
                 const heroAuthor = String(heroBook.author || '').trim()
                 const heroTitleParts = splitDisplayTitleAndSubtitle(heroBook.title || '')
-                const heroSig = `${heroBook.id}|${heroBook.title}|${heroAuthor}|${fillWidth}|${progressPct}|${readDurationStr}|${coverUrl}|${getLocale()}`
+                const heroSig = `${heroBook.id}|${heroBook.title}|${heroAuthor}|${fillWidth}|${progressPct}|${readDurationStr}|${coverUrl}|${getLocale()}|${Boolean(recentBook)}`
                 if (this.dom.heroBookShowcase._heroSig === heroSig && this.dom.heroBookShowcase.querySelector('.hero-book-card')) {
                     return
                 }
@@ -2445,7 +2428,7 @@ export class BookshelfController {
                         </div>
                         <div class="hero-book-info">
                             <div class="hero-book-head">
-                                <span class="hero-book-badge"><span class="hero-badge-dot"></span>${escapeHTML(t('bookshelf.heroRecentBadge'))}</span>
+                                ${recentBook ? `<span class="hero-book-badge"><span class="hero-badge-dot"></span>${escapeHTML(t('bookshelf.heroRecentBadge'))}</span>` : ''}
                                 <div class="hero-book-title" title="${escapeHTML(heroBook.title)}">${escapeHTML(heroTitleParts.mainTitle)}</div>
                                 ${heroTitleParts.subtitle ? `<div class="hero-book-subtitle" title="${escapeHTML(heroTitleParts.subtitle)}">${escapeHTML(heroTitleParts.subtitle)}</div>` : ''}
                                 ${heroAuthor ? `<div class="hero-book-author">${escapeHTML(heroAuthor)}</div>` : ''}
@@ -2459,7 +2442,7 @@ export class BookshelfController {
                                         ${escapeHTML(t('bookshelf.heroMeta', { pct: progressPct, duration: readDurationStr }))}
                                     </div>
                                     <button class="btn-hero-read-now" id="btn-hero-read-now" type="button">
-                                        ${escapeHTML(t('bookshelf.heroContinueBtn'))}
+                                        ${escapeHTML(t(recentBook ? 'bookshelf.heroContinueBtn' : 'bookshelf.heroStartBtn'))}
                                     </button>
                                 </div>
                             </div>
@@ -2494,7 +2477,7 @@ export class BookshelfController {
 
         document.getElementById('btn-hero-first-import')?.addEventListener('click', () => this.app.imports.dom.btnImport?.click())
 
-        // 3. Scroll Hint & Back-to-Hero High-Velocity Controls
+        // Scroll Hint & Back-to-Hero High-Velocity Controls
         if (this.dom.heroScrollHint) {
             this.dom.heroScrollHint.onclick = () => {
                 this.glideToShelf()

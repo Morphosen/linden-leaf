@@ -4,17 +4,55 @@ import { t, isEnglish, getIntlLocale } from './i18n.js'
 import { getHighlightUiHex } from './highlight-palette.js'
 
 export const DEFAULT_READER_NAME = 'Op. 1'
+const GREETING_DAY_START = 5
 
 /** Map a local Date to one of the 7 bookshelf greeting period keys. */
 export function getGreetingPeriodKey(date = new Date()) {
     const timeVal = date.getHours() + date.getMinutes() / 60
-    if (timeVal >= 5.0 && timeVal < 7.5) return 'dawn'
+    if (timeVal >= GREETING_DAY_START && timeVal < 7.5) return 'dawn'
     if (timeVal >= 7.5 && timeVal < 11.5) return 'morning'
     if (timeVal >= 11.5 && timeVal < 13.5) return 'noon'
     if (timeVal >= 13.5 && timeVal < 17.5) return 'afternoon'
     if (timeVal >= 17.5 && timeVal < 19.5) return 'evening'
     if (timeVal >= 19.5 && timeVal < 23.5) return 'night'
     return 'lateNight'
+}
+
+export function getGreetingSubtitleIndex(date, periodKey, count, selections, reroll) {
+    if (count === 0) return -1
+    // The late-night slot belongs to the same greeting day on both sides of midnight.
+    const greetingDate = new Date(date)
+    if (date.getHours() < GREETING_DAY_START) greetingDate.setDate(date.getDate() - 1)
+    const day = greetingDate.toDateString()
+    const previous = selections.get(periodKey)
+    if (!reroll && previous?.day === day && previous.index < count) return previous.index
+
+    const storageKey = 'linden_bookshelf_greeting_' + periodKey
+    let previousIndex = previous?.index
+    try {
+        const stored = globalThis.localStorage?.getItem(storageKey)
+        if (stored != null && /^\d+$/.test(stored) && Number(stored) < count) {
+            previousIndex = Number(stored)
+        }
+    } catch (_) {
+        // The session cache is available even when storage is blocked.
+    }
+
+    const remaining = Array.from({ length: count }, (_, index) => index)
+        .filter(index => count === 1 || index !== previousIndex)
+    // Both languages order their four regular lines before their two occasional lines.
+    const regular = remaining.filter(index => index < 4)
+    const occasional = remaining.filter(index => index >= 4)
+    const pool = !regular.length || (occasional.length > 0 && Math.random() >= 0.8)
+        ? occasional : regular
+    const index = pool[Math.floor(Math.random() * pool.length)]
+    selections.set(periodKey, { day, index })
+    try {
+        globalThis.localStorage?.setItem(storageKey, String(index))
+    } catch (_) {
+        // Keep the choice in the session cache.
+    }
+    return index
 }
 
 export const uiSymbol = (name = 'book') => {

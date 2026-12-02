@@ -24,8 +24,9 @@ globalThis.document = {
     documentElement: { dataset: {}, style: {} },
 }
 
-const { setLocale, onLocaleChange, subscribeLocaleSync, t, getLocale } = await import('../js/i18n.js')
+const { setLocale, onLocaleChange, subscribeLocaleSync, t, tList, getLocale } = await import('../js/i18n.js')
 const { BookDetailsModal } = await import('../js/book-details.js')
+const { BookshelfController } = await import('../js/bookshelf-controller.js')
 const { SyncController } = await import('../js/sync-controller.js')
 
 for (const locale of ['zh-CN', 'en']) {
@@ -87,3 +88,91 @@ assert.equal(presets[0].classList.active, true)
 assert.equal(presets[1].classList.active, false)
 unsubscribe()
 console.log('[PASS] Cross-window locale refresh preserves unsaved sync form and localizes status; initial render loads saved settings')
+
+const previousLocale = getLocale()
+const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+const previousWindow = globalThis.window
+const previousRandom = Math.random
+const localeOptions = { persist: false, broadcast: false, applyDom: false }
+const storage = new Map()
+Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) },
+})
+globalThis.window = {}
+try {
+    const periods = [
+        ['dawn', 5, 0], ['morning', 7, 30], ['noon', 11, 30], ['afternoon', 13, 30],
+        ['evening', 17, 30], ['night', 19, 30], ['lateNight', 23, 30],
+    ]
+    for (const locale of ['zh-CN', 'en']) {
+        for (const [period] of periods) {
+            const lines = tList(`greeting.${period}.subtitles`, locale)
+            assert.equal(lines.length, 6)
+            assert.equal(new Set(lines).size, 6)
+        }
+    }
+
+    setLocale('zh-CN', localeOptions)
+    const createShelf = () => new BookshelfController({})
+    const shelf = createShelf()
+    const unread = { id: 'first', title: 'First Book', progress: { fraction: 0, updatedAt: Date.now() } }
+    shelf.dom = {
+        modernHeroThreshold: { style: {}, offsetHeight: 480 },
+        heroGreetingSubtitle: {},
+        heroBookShowcase: {
+            innerHTML: '',
+            querySelector(selector) {
+                return selector === '.hero-book-card' && this.innerHTML.includes('hero-book-card')
+                    ? { addEventListener() {} } : null
+            },
+        },
+    }
+    shelf.renderModernThreshold([])
+    assert.equal(shelf.dom.heroGreetingSubtitle.innerText, t('greeting.emptySubtitle'))
+    shelf.renderModernThreshold([unread])
+    assert.equal(shelf.dom.heroGreetingSubtitle.innerText, t('greeting.defaultSubtitle'))
+    assert.ok(shelf.dom.heroBookShowcase.innerHTML.includes(t('bookshelf.heroStartBtn')))
+    assert.ok(!shelf.dom.heroBookShowcase.innerHTML.includes(t('bookshelf.heroRecentBadge')))
+    assert.equal(storage.size, 0)
+    const opened = { ...unread, lastOpenedAt: Date.now() }
+    shelf.renderModernThreshold([opened])
+    assert.ok(shelf.dom.heroBookShowcase.innerHTML.includes(t('bookshelf.heroRecentBadge')))
+    assert.ok(shelf.dom.heroBookShowcase.innerHTML.includes(t('bookshelf.heroContinueBtn')))
+    console.log('[PASS] Bookshelf greeting and reading card handle empty, unread, and opened shelves')
+
+    storage.clear()
+    const dateAt = (hour, minute, day = 9) => new Date(2026, 0, day, hour, minute)
+    const evening = dateAt(17, 30)
+    const chineseEvening = tList('greeting.evening.subtitles')
+    shelf.currentBooksList = [opened]
+    const getSubtitle = (controller, date) => controller.getDynamicGreeting({ date, books: [opened] }).subtitle
+    Math.random = () => 0.799
+    assert.equal(shelf.getDynamicGreeting({ date: evening }).subtitle, chineseEvening[3])
+    Math.random = () => 0.8
+    assert.equal(getSubtitle(shelf, dateAt(18, 0)), chineseEvening[3])
+    setLocale('en', localeOptions)
+    assert.equal(getSubtitle(shelf, evening), tList('greeting.evening.subtitles')[3])
+    setLocale('zh-CN', localeOptions)
+
+    Math.random = () => 0.799
+    assert.equal(getSubtitle(createShelf(), evening), chineseEvening[2])
+    Math.random = () => 0.8
+    assert.equal(getSubtitle(createShelf(), evening), chineseEvening[5])
+    assert.equal(getSubtitle(createShelf(), evening), chineseEvening[4])
+    for (const [period, hour, minute] of periods) {
+        const greeting = shelf.getDynamicGreeting({ date: dateAt(hour, minute) })
+        assert.ok(greeting.title.includes(t(`greeting.${period}.title`)))
+        assert.ok(tList(`greeting.${period}.subtitles`).includes(greeting.subtitle))
+    }
+    assert.equal(getSubtitle(shelf, dateAt(23, 40)), getSubtitle(shelf, dateAt(0, 15, 10)))
+    assert.notEqual(getSubtitle(shelf, evening), getSubtitle(shelf, dateAt(17, 30, 10)))
+    console.log('[PASS] Bilingual greetings use weighted choices, avoid restart repeats, and hold across rerenders and midnight')
+} finally {
+    Math.random = previousRandom
+    if (previousWindow === undefined) delete globalThis.window
+    else globalThis.window = previousWindow
+    if (previousStorage) Object.defineProperty(globalThis, 'localStorage', previousStorage)
+    else delete globalThis.localStorage
+    setLocale(previousLocale, localeOptions)
+}
