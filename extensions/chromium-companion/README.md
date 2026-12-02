@@ -1,12 +1,12 @@
 # Linden Leaf AI Companion (Chromium Manifest V3 Extension)
 
-The **Linden Leaf AI Companion** extension bridges the Windows desktop reader with your own logged-in web AI sessions in Chromium-based browsers (Chrome, Edge, Brave, etc.), enabling continuous per-book reading conversations without API keys, third-party relay servers, or fragile embedded WebViews.
+Browser AI companion requires the **Linden Leaf AI Companion** extension in Chrome or Edge on Windows. It reuses an open AI tab when possible and adds quotes from text selections and saved highlights to the draft for you to review and send.
 
 ## Why an External Browser Companion?
 
-- **No login breakage or anti-bot walls**: Google/OpenAI/DeepSeek OAuth and Cloudflare checks run inside your normal browser profile rather than a restricted WebView.
-- **Persistent per-book conversation threads**: Selected book passages, follow-up prompts, and custom instructions route back into the active book's browser conversation tab instead of spawning new tabs on every query.
-- **Two-way workflow**: Send selected text or context prompts from Linden Leaf and capture replies back into Linden Leaf book notes via `Alt+Shift+S` or the extension popup/dock action.
+- Sign in on the AI website in the browser profile where you loaded the extension.
+- Linden Leaf remembers the conversation tab for each book.
+- Copy an AI reply and use `Alt+Shift+S` or **Save clipboard reply** to attach it to the original book note.
 
 ## Supported Sites
 
@@ -19,17 +19,14 @@ Built-in rules in [`adapters/rules.json`](adapters/rules.json) support:
 
 ## Setup (Windows Desktop)
 
-1. Open Chrome or Edge and navigate to `chrome://extensions` (or `edge://extensions`).
-2. Enable **Developer mode** in the top-right corner.
-3. Click **Load unpacked** and select this `extensions/chromium-companion` directory (in an installed build, you can click **Open Extension Folder** directly inside Linden Leaf's AI Companion settings).
-4. Copy the generated **Extension ID** shown on the card.
-5. In Linden Leaf **Settings → AI Companion (External Browser)**:
-   - Choose your browser & profile and paste the Extension ID.
-   - Click **Install Native Messaging Host** to register `com.lindenleaf.companion` for your user account.
-   - Toggle **Side-by-Side Docking** if you want Linden Leaf and the companion browser window to snap neatly side by side.
+1. In Linden Leaf, open **Settings → Voice & Assistant → Browser AI → Connect extension**. Select **Open Extension Folder**.
+2. In the Chrome or Edge profile you use, open the browser’s Extensions page. Turn on **Developer mode**, select **Load unpacked**, and choose the folder from step 1. If an older copy is loaded from the same directory, reload it to version 1.0.1 or later.
+3. Copy the extension ID shown on its card. Paste it in Linden Leaf and select **Register this installation**.
+4. In the browser toolbar, open the Linden Leaf extension and select **Reconnect**. Back in Linden Leaf, select **Check connection** and continue when the extension is connected.
+
+Repeat registration if the application is moved to a new directory. For a custom HTTPS provider, allow editor detection in Linden Leaf. Open that site and use **绑定当前页** in the extension popup to grant access to its origin.
 
 ## Security & Privacy Model
 
-- **Local-only IPC**: Communication uses Chromium **Native Messaging** (`com.lindenleaf.companion`) over Windows user-SID DACL-protected IPC, with an authenticated `127.0.0.1` pair-token loopback fallback when needed, capped at strict 1 MiB message framing (`MAX_IPC_MESSAGE_BYTES` in `src-tauri/src/commands/ai_companion.rs`).
-- **Least-privilege permissions**: Only requests `nativeMessaging`, `scripting`, `tabs`, `contextMenus`, `storage`, and explicit hosts for the four built-in AI providers (`optional_host_permissions` requires explicit runtime grant).
-- **No external relay**: Linden Leaf does not proxy, store, or transmit your AI web session cookies or credentials.
+- Native Messaging (`com.lindenleaf.companion`) communicates through a Windows named pipe restricted to the current user. The host checks the registered extension ID and limits each message to 1 MiB.
+- Browser access covers the listed providers and custom HTTPS origins you explicitly grant. Your sign-in stays within the browser.

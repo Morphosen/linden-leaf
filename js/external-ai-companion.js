@@ -3,9 +3,9 @@
  * Manages Linden Leaf's External AI Browser Companion ("Bring Your Own AI"):
  * - Portable versioned ReadingReference snapshots & recent-reference anchor history
  * - Per-book external conversation URL / tab / window binding
- * - 3-tier reference delivery (Dedicated Adapter -> Explicit Generic -> Clipboard Fallback)
+ * - Extension-gated reference delivery to a trusted browser editor
  * - Low-coupling knowledge backflow (Clipboard / Explicit Selection Menu -> Confirmed Origin Reference Note)
- * - Windows Chrome/Edge App Mode launcher, DWM side-by-side docking, and lazy snap watcher
+ * - Browser tab reuse, DWM side-by-side docking, and lazy snap watcher
  */
 
 import { t } from './i18n.js'
@@ -79,12 +79,48 @@ export const DEFAULT_COMPANION_CONFIG = Object.freeze({
     extensionId: ''
 })
 
+export const isCompanionExtensionId = value => /^[a-p]{32}$/.test(value || '')
+
+export function companionConnectionReason(status, config = getCompanionConfig()) {
+    if (!isCompanionExtensionId(config.extensionId)) return 'setup_required'
+    if (status?.nativeHostNeedsRegistration) return 'registration_outdated'
+    if (status?.nativeConnected && status.nativeExtensionId === config.extensionId) {
+        const version = String(status.nativeExtensionVersion || '').split('.').map(Number)
+        if (version[0] > 1 || version[0] === 1 && (version[1] > 0 || version[2] >= 1)) return ''
+        return 'extension_update_required'
+    }
+    if (status && !status.chromeManifestRegistered && !status.edgeManifestRegistered) return 'setup_required'
+    return 'bridge_offline'
+}
+
+export const connectionLabel = reason => ({
+    setup_required: 'companion.extBridgeSetup',
+    bridge_offline: 'companion.extBridgeRegistered',
+    registration_outdated: 'companion.extBridgeRepair',
+    extension_update_required: 'companion.extBridgeUpdate',
+    platform_unavailable: 'companion.extBridgeUnavailable'
+}[reason] || 'companion.extBridgeConnected')
+
+const deliveryLabel = reason => ({
+    page_loading_timeout: 'companion.toastPageNotReady',
+    editor_not_found: 'companion.toastEditorMissing',
+    ambiguous_editor: 'companion.toastEditorAmbiguous',
+    low_confidence_editor: 'companion.toastEditorAmbiguous',
+    untrusted_or_changed_origin: 'companion.toastOriginMismatch',
+    provider_mismatch: 'companion.toastOriginMismatch',
+    ime_composing: 'companion.toastImeComposing',
+    insert_unverified: 'companion.toastInsertUnverified',
+    custom_permission_required: 'companion.toastCustomPermission',
+    generic_not_authorized: 'companion.toastCustomPermission',
+    timeout: 'companion.toastPageNotReady'
+}[reason] || 'companion.toastTabUnavailable')
+
 export function validateCustomHttpsUrl(raw) {
     const trimmed = String(raw || '').trim()
     if (!trimmed) return { valid: false, error: t('companion.error.customUrlEmpty') }
     try {
         const parsed = new URL(trimmed)
-        if (parsed.protocol !== 'https:' || !parsed.hostname) {
+        if (parsed.protocol !== 'https:' || !parsed.hostname || parsed.username || parsed.password) {
             return { valid: false, error: t('companion.error.customUrlHttpsOnly') }
         }
         return { valid: true, url: parsed.toString(), origin: parsed.origin }
@@ -213,7 +249,7 @@ export function resolveProviderTarget(cfg = getCompanionConfig(), bookSession = 
             const allowedOrigins = providerId === 'chatgpt'
                 ? ['https://chatgpt.com', 'https://chat.openai.com']
                 : [baseOrigin]
-            if (parsedSaved.protocol === 'https:' && allowedOrigins.includes(parsedSaved.origin)) {
+            if (!parsedSaved.username && !parsedSaved.password && allowedOrigins.includes(parsedSaved.origin)) {
                 effectiveUrl = parsedSaved.toString()
             }
         } catch (_) {}
@@ -224,6 +260,7 @@ export function resolveProviderTarget(cfg = getCompanionConfig(), bookSession = 
         providerName: spec.name,
         hasAdapter: spec.hasAdapter,
         url: effectiveUrl,
+        defaultUrl: baseUrl,
         baseOrigin
     }
 }
@@ -318,21 +355,26 @@ export class ExternalAiCompanionManager {
     _handleNativeBridgeEvent(msg) {
         if (!msg || typeof msg !== 'object') return
         if (msg.type === 'extension_hello') {
-            this.extensionConnected = true
-            this._syncExtensionSession().catch(() => {})
+            this.extensionConnected = !companionConnectionReason({
+                nativeConnected: true, nativeExtensionId: msg.extensionId, nativeExtensionVersion: msg.version
+            }, getCompanionConfig())
+            this.app?.appearance?.refreshCompanionBridgeStatusUI?.()
+            if (this.isActive && this.extensionConnected) void this._syncExtensionSession()
             this._refreshPillUI()
             return
         }
         if (msg.type === 'host_disconnected') {
             this.extensionConnected = false
+            this.app?.appearance?.refreshCompanionBridgeStatusUI?.()
             this._refreshPillUI()
             return
         }
+        if (!this.extensionConnected) return
         if (msg.type === 'tab_bound' || msg.type === 'tab_navigated') {
-            const bookId = msg.bookId || this.app?.currentBookId
-            if (bookId && msg.url && String(msg.url).startsWith('https://')) {
-                const cfg = getCompanionConfig()
-                saveBookCompanionSession(bookId, {
+            const cfg = getCompanionConfig()
+            const target = resolveProviderTarget(cfg, { providerId: cfg.providerId, conversationUrl: msg.url })
+            if (msg.bookId && target.ok && msg.url && target.url === msg.url) {
+                saveBookCompanionSession(msg.bookId, {
                     providerId: cfg.providerId,
                     conversationUrl: msg.url,
                     conversationTitle: msg.title || '',
@@ -340,7 +382,6 @@ export class ExternalAiCompanionManager {
                     windowId: msg.windowId ?? null
                 })
             }
-            this.extensionConnected = true
             this._refreshPillUI()
             return
         }
@@ -362,22 +403,6 @@ export class ExternalAiCompanionManager {
         return globalThis.__TAURI__.core.invoke(cmd, args)
     }
 
-    async _copyTextSafe(text) {
-        try {
-            if (globalThis.__TAURI__?.core?.invoke) {
-                const ok = await this._invokeTauri('companion_clipboard_write', { text })
-                if (ok) return true
-            }
-        } catch (_) {}
-        try {
-            if (navigator?.clipboard?.writeText) {
-                await navigator.clipboard.writeText(text)
-                return true
-            }
-        } catch (_) {}
-        return false
-    }
-
     async _readClipboardSafe() {
         try {
             if (globalThis.__TAURI__?.core?.invoke) {
@@ -393,233 +418,176 @@ export class ExternalAiCompanionManager {
         return ''
     }
 
-    async _startBridgeIfNeeded() {
+    async startConfiguredBridge() {
+        const cfg = getCompanionConfig()
+        if (!globalThis.__TAURI__?.core?.invoke || !isCompanionExtensionId(cfg.extensionId)) return null
         await this._ensureListenersAttached()
-        if (!globalThis.__TAURI__?.core?.invoke) return null
-        try {
-            const status = await this._invokeTauri('companion_start_bridge', { enableRelay: true })
-            this.extensionConnected = Boolean(status?.nativeConnected)
-            return status
-        } catch (_) {
-            return null
+        const status = await this._invokeTauri('companion_start_bridge', { extensionId: cfg.extensionId }).catch(() => null)
+        this.extensionConnected = !companionConnectionReason(status, cfg)
+        this._refreshPillUI()
+        return status
+    }
+
+    _showSetup(reason, retry) {
+        const session = this.app?._activeSession
+        const bookId = this.app?.currentBookId
+        const continueReading = retry && (() => {
+            if ((!session || session.isCurrent()) && this.app?.currentBookId === bookId) return retry()
+        })
+        if (reason !== 'platform_unavailable' && this.app?.appearance?.openCompanionExtWizard) {
+            this.app.appearance.openCompanionExtWizard({ reason, onReady: continueReading })
+        } else {
+            this.app?.dialogs?.showToast?.(t(connectionLabel(reason)), 'warning')
         }
     }
 
+    async _requireConnection(retry) {
+        const cfg = getCompanionConfig()
+        const status = await this.startConfiguredBridge()
+        const reason = globalThis.__TAURI__?.core?.invoke ? companionConnectionReason(status, cfg) : 'platform_unavailable'
+        if (reason) this._showSetup(reason, retry)
+        return reason
+    }
+
     async _syncExtensionSession() {
+        if (!this.extensionConnected) return
         const cfg = getCompanionConfig()
         const bookId = this.app?.currentBookId || null
         const target = resolveProviderTarget(cfg, bookId ? getBookCompanionSession(bookId) : null)
         await this._invokeTauri('companion_send_command', {
-            command: {
-                type: 'sync_session',
-                bookId,
-                providerId: cfg.providerId,
+            command: { type: 'sync_session', bookId, providerId: cfg.providerId,
                 expectedOrigin: target.ok ? target.baseOrigin : '',
-                compactMode: cfg.compactMode,
-                collapseSidebar: cfg.collapseSidebar,
-                zoomPercent: cfg.zoomPercent,
-                allowContextMenu: cfg.allowContextMenu,
-                allowGenericFallback: cfg.allowGenericCustomInsert
-            },
+                compactMode: cfg.compactMode, collapseSidebar: cfg.collapseSidebar, zoomPercent: cfg.zoomPercent,
+                allowContextMenu: cfg.allowContextMenu, allowGenericFallback: cfg.allowGenericCustomInsert },
             timeoutMs: 800
-        }).catch(() => {})
+        }).catch(error => console.debug('[Companion] Session sync:', error))
+    }
+
+    async _bindForBook(cfg, target, bookId, previous) {
+        const otherBookTabIds = Object.values(readSessionsMap())
+            .filter(item => item?.bookId !== bookId && item?.providerId === cfg.providerId && Number.isInteger(item.tabId))
+            .map(item => item.tabId)
+        const bound = await this._invokeTauri('companion_send_command', {
+            command: { type: 'open_or_bind_tab', bookId, providerId: target.providerId,
+                url: target.url, expectedOrigin: target.baseOrigin, preferredTabId: previous?.tabId,
+                reopenConversation: Boolean(previous?.conversationUrl && target.url !== target.defaultUrl),
+                otherBookTabIds, focusWindow: true, compactMode: cfg.compactMode,
+                collapseSidebar: cfg.collapseSidebar, zoomPercent: cfg.zoomPercent,
+                allowContextMenu: cfg.allowContextMenu, allowGenericFallback: cfg.allowGenericCustomInsert },
+            timeoutMs: 3000
+        }).catch(() => null)
+        if (!bound?.ok) return bound || { ok: false, reason: 'bridge_error' }
+        if (previous?.windowId !== bound.windowId) this.companionHwnd = null
+        if (bookId) saveBookCompanionSession(bookId, {
+            providerId: target.providerId, conversationUrl: bound.url || target.url,
+            conversationTitle: bound.title || '', tabId: bound.tabId, windowId: bound.windowId,
+            hwnd: previous?.windowId === bound.windowId ? previous?.hwnd || null : null
+        })
+        this.isActive = true
+        this._bindPillEvents()
+        this._refreshPillUI()
+        return bound
+    }
+
+    async _dockBoundTab(bound, cfg, bookId) {
+        if (!cfg.autoDock || this.app?.currentBookId !== bookId) return
+        const hwnd = bound.focused && bound.title
+            ? await this._invokeTauri('companion_active_browser_window', { tabTitle: bound.title }).catch(() => null)
+            : null
+        if (!hwnd || hwnd === this.companionHwnd || this.app?.currentBookId !== bookId) return
+        this.companionHwnd = hwnd
+        saveBookCompanionSession(bookId, { hwnd })
+        await this._dockWindow(false)
+    }
+
+    _reportDeliveryFailure(reason, retry) {
+        if (reason === 'bridge_offline' || reason === 'bridge_error') {
+            this.extensionConnected = false
+            this._refreshPillUI()
+            this._showSetup('bridge_offline', retry)
+        } else {
+            this.app?.dialogs?.showToast?.(t(deliveryLabel(reason)), 'warning')
+        }
+        return { ok: false, reason }
     }
 
     async openCompanionForBook({ autoLaunch = true } = {}) {
+        const retry = () => this.openCompanionForBook({ autoLaunch })
+        const reason = await this._requireConnection(retry)
+        if (reason) return { ok: false, reason }
+        if (!autoLaunch) return { ok: true, waitingLaunch: true }
         const cfg = getCompanionConfig()
         const bookId = this.app?.currentBookId || null
-        const savedSession = bookId ? getBookCompanionSession(bookId) : null
-        const target = resolveProviderTarget(cfg, savedSession)
+        const previous = getBookCompanionSession(bookId)
+        const target = resolveProviderTarget(cfg, previous)
         if (!target.ok) {
-            this.app?.dialogs?.showToast?.(target.error || t('companion.error.customUrlInvalid'), 'warning')
-            return { ok: false, error: target.error }
+            this.app?.dialogs?.showToast?.(target.error, 'warning')
+            return { ok: false, reason: 'invalid_url' }
         }
-
-        this.isActive = true
-        if (typeof window !== 'undefined') window.mobileShell?.handleResize?.()
-        this._bindPillEvents()
-        this._refreshPillUI()
-
-        const bridgeStatus = await this._startBridgeIfNeeded()
-
-        if (!globalThis.__TAURI__?.core?.invoke) {
-            window.open(target.url, '_blank', 'noopener,noreferrer')
-            return { ok: true, webFallback: true }
-        }
-
-        let reuseHwnd = savedSession?.hwnd || this.companionHwnd || null
-        if (reuseHwnd) {
-            const alive = await this._invokeTauri('companion_is_window_alive', { companionHwnd: reuseHwnd }).catch(() => false)
-            if (!alive) reuseHwnd = null
-        }
-
-        if (!autoLaunch && !reuseHwnd) {
-            this._refreshPillUI()
-            return { ok: true, waitingLaunch: true }
-        }
-
-        const isCompactReader = (typeof window !== 'undefined' && window.innerWidth <= 1100) || (typeof document !== 'undefined' && Boolean(document.body?.classList?.contains('compact-reader-layout')))
-        let launchRes = null
-
-        if (bridgeStatus?.nativeConnected && !reuseHwnd) {
-            const beforeHwnds = (await this._invokeTauri('companion_snapshot_browser_hwnds').catch(() => [])) || []
-            const bindRes = await this._invokeTauri('companion_send_command', {
-                command: {
-                    type: 'open_or_bind_tab',
-                    bookId,
-                    providerId: target.providerId,
-                    url: target.url,
-                    windowType: 'popup',
-                    forceNewPopup: true,
-                    focusWindow: true,
-                    compactMode: cfg.compactMode,
-                    collapseSidebar: cfg.collapseSidebar,
-                    zoomPercent: cfg.zoomPercent,
-                    allowGenericFallback: target.providerId === 'custom' && Boolean(cfg.allowGenericCustomInsert)
-                },
-                timeoutMs: 2600
-            }).catch(() => null)
-            if (bindRes?.ok) {
-                launchRes = await this._invokeTauri('companion_dock_new_browser_window', {
-                    beforeHwnds,
-                    placement: cfg.placement,
-                    splitRatio: cfg.splitRatio,
-                    compactReader: isCompactReader,
-                    snapEnabled: cfg.autoDock && cfg.snapEnabled
-                }).catch(() => ({ ok: true, windowFound: false, docked: false }))
-            }
-        }
-
-        if (!launchRes) {
-            launchRes = await this._invokeTauri('companion_launch_app_window', {
-                options: {
-                    browserId: cfg.browserId,
-                    url: target.url,
-                    profileDirectory: cfg.profileDirectory,
-                    reuseHwnd,
-                    autoDock: cfg.autoDock,
-                    placement: cfg.placement,
-                    splitRatio: cfg.splitRatio,
-                    compactReader: isCompactReader,
-                    snapEnabled: cfg.autoDock && cfg.snapEnabled
-                }
-            }).catch((err) => ({ ok: false, error: err?.message || String(err) }))
-        }
-
-        if (launchRes?.hwnd) {
-            this.companionHwnd = launchRes.hwnd
-            if (bookId) {
-                saveBookCompanionSession(bookId, {
-                    sessionId: savedSession?.sessionId || `ext_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-                    providerId: target.providerId,
-                    conversationUrl: target.url,
-                    hwnd: launchRes.hwnd
-                })
-            }
-        }
-        if (launchRes?.tightScreen && !this.tightScreenWarned) {
-            this.tightScreenWarned = true
-            this.app?.dialogs?.showToast?.(t('companion.toastTightScreen'), 'info')
-        }
-        if (!launchRes?.windowFound && !launchRes?.fallbackDefaultBrowser) {
-            this.app?.dialogs?.showToast?.(t('companion.toastWindowPickHint'), 'info')
-        }
-        if (bridgeStatus?.nativeConnected) {
-            this.extensionConnected = true
-            await this._syncExtensionSession()
-        }
-        this._refreshPillUI()
-        return launchRes || { ok: true }
+        const bound = await this._bindForBook(cfg, target, bookId, previous)
+        if (!bound.ok) return this._reportDeliveryFailure(bound.reason, retry)
+        await this._dockBoundTab(bound, cfg, bookId)
+        return bound
     }
 
     async sendReference(selectionInfo, { isWordContext = false, userQuestion = '' } = {}) {
+        const retry = () => this.sendReference(selectionInfo, { isWordContext, userQuestion })
+        const reader = this.app?._activeSession
+        const activeBook = this.app?.currentBookId
+        const reason = await this._requireConnection(retry)
+        if (reason) return { ok: false, reason }
         const ref = await this.buildSelectionReference(selectionInfo, { isWordContext })
-        if (!ref || !ref.selectedText) return { ok: false, reason: 'empty_selection' }
-        this.recordReference(ref)
-
+        if (!ref?.selectedText) return { ok: false, reason: 'empty_selection' }
+        const current = () => (!reader || reader.isCurrent()) && activeBook === this.app?.currentBookId
+        if (!current()) return { ok: false, reason: 'session_changed' }
         const cfg = getCompanionConfig()
-        const bookId = ref.bookId || this.app?.currentBookId || null
-        const savedSession = bookId ? getBookCompanionSession(bookId) : null
-        const target = resolveProviderTarget(cfg, savedSession)
+        const bookId = ref.bookId || activeBook || null
+        const previous = getBookCompanionSession(bookId)
+        const target = resolveProviderTarget(cfg, previous)
         if (!target.ok) {
-            this.app?.dialogs?.showToast?.(target.error || t('companion.error.customUrlInvalid'), 'warning')
+            this.app?.dialogs?.showToast?.(target.error, 'warning')
             return { ok: false, reason: 'invalid_url' }
         }
-
-        const promptText = formatExternalAiReferencePrompt(ref, {
-            surroundingContext: ref.context,
-            userQuestion
+        const bound = await this._bindForBook(cfg, target, bookId, previous)
+        if (!current()) return { ok: false, reason: 'session_changed' }
+        if (!bound.ok) return this._reportDeliveryFailure(bound.reason, retry)
+        if (bound.created) this.app?.dialogs?.showToast?.(t('companion.toastWaitingEditor'), 'info')
+        const inserted = await this._invokeTauri('companion_send_command', {
+            command: {
+                type: 'insert_reference', bookId, providerId: target.providerId, tabId: bound.tabId,
+                expectedOrigin: target.baseOrigin, deadline: Date.now() + 8000,
+                promptText: formatExternalAiReferencePrompt(ref, { surroundingContext: ref.context, userQuestion }),
+                verifySnippet: ref.selectedText.trim().slice(0, 28),
+                allowGenericFallback: target.providerId === 'custom' && Boolean(cfg.allowGenericCustomInsert)
+            },
+            timeoutMs: 10000
+        }).catch(() => ({ ok: false, reason: 'bridge_error' }))
+        if (!inserted?.ok) return this._reportDeliveryFailure(inserted?.reason, retry)
+        this.recordReference(ref)
+        if (bookId && inserted.url) saveBookCompanionSession(bookId, {
+            conversationUrl: inserted.url, conversationTitle: inserted.title || ''
         })
-        const verifySnippet = ref.selectedText.trim().slice(0, 28)
-
-        // Ensure companion window & bridge are started cleanly before dispatching reference
-        await this.openCompanionForBook({ autoLaunch: true })
-
-        const requestId = `cmp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
-        let inserted = { ok: false, reason: 'bridge_offline' }
-
-        if (globalThis.__TAURI__?.core?.invoke) {
-            inserted = await this._invokeTauri('companion_send_command', {
-                command: {
-                    type: 'insert_reference',
-                    requestId,
-                    bookId,
-                    providerId: target.providerId,
-                    expectedOrigin: target.baseOrigin,
-                    allowAutoBindExisting: true,
-                    promptText,
-                    verifySnippet,
-                    allowGenericFallback: target.providerId === 'custom' && Boolean(cfg.allowGenericCustomInsert),
-                    compactMode: cfg.compactMode,
-                    collapseSidebar: cfg.collapseSidebar,
-                    zoomPercent: cfg.zoomPercent
-                },
-                timeoutMs: 2600
-            }).catch(() => ({ ok: false, reason: 'bridge_error' }))
+        if (current()) {
+            this.app?.dialogs?.showToast?.(t(inserted.focused ? 'companion.toastSentToAi' : 'companion.toastSentManualFocus',
+                { provider: target.providerName }), 'success')
+            await this._dockBoundTab(inserted, cfg, bookId)
         }
-
-        if (inserted?.ok) {
-            this.extensionConnected = true
-            let focused = false
-            if (this.companionHwnd) {
-                focused = Boolean(await this._invokeTauri('companion_activate_window', { companionHwnd: this.companionHwnd }).catch(() => false))
-            }
-            const msg = focused
-                ? t('companion.toastSentToAi', { provider: target.providerName })
-                : t('companion.toastSentManualFocus', { provider: target.providerName })
-            this.app?.dialogs?.showToast?.(msg, 'success')
-            this._refreshPillUI()
-            return { ok: true, method: inserted.method || 'adapter', referenceId: ref.referenceId }
-        }
-
-        // Level C Clipboard Fallback (guaranteed draft-safe, zero data loss, never auto-submits!)
-        const copied = await this._copyTextSafe(promptText)
-        let focused = false
-        if (this.companionHwnd) {
-            focused = Boolean(await this._invokeTauri('companion_activate_window', { companionHwnd: this.companionHwnd }).catch(() => false))
-        }
-
-        const reason = inserted?.reason || 'bridge_offline'
-        let fallbackKey = focused ? 'companion.toastClipboardPasteReady' : 'companion.toastClipboardManualSwitch'
-        if (reason === 'ime_composing') {
-            fallbackKey = 'companion.toastImeComposingFallback'
-        } else if (reason === 'untrusted_or_changed_origin' || reason === 'provider_mismatch') {
-            fallbackKey = 'companion.toastOriginMismatchFallback'
-        } else if (reason === 'insert_unverified') {
-            fallbackKey = 'companion.toastInsertUnverifiedFallback'
-        }
-        if (!copied) fallbackKey = 'companion.toastClipboardFailed'
-
-        this.app?.dialogs?.showToast?.(t(fallbackKey, { provider: target.providerName }), copied ? 'info' : 'warning')
-        this._refreshPillUI()
-        return { ok: copied, fallback: 'clipboard', reason, referenceId: ref.referenceId }
+        return { ok: true, method: inserted.method || 'adapter', referenceId: ref.referenceId }
     }
 
     async dockNow() {
-        const cfg = getCompanionConfig()
+        const reason = await this._requireConnection(() => this.dockNow())
+        if (reason) return { ok: false, reason }
         if (!this.companionHwnd) {
-            return this.openCompanionForBook({ autoLaunch: true })
+            const bound = await this.openCompanionForBook({ autoLaunch: true })
+            if (bound?.ok && !this.companionHwnd) return this.openWindowPickerModal()
+            return bound
         }
+        return this._dockWindow()
+    }
+
+    async _dockWindow(notify = true) {
+        const cfg = getCompanionConfig()
         const isCompactReader = (typeof window !== 'undefined' && window.innerWidth <= 1100) || (typeof document !== 'undefined' && Boolean(document.body?.classList?.contains('compact-reader-layout')))
         try {
             const res = await this._invokeTauri('companion_dock_side_by_side', {
@@ -631,7 +599,7 @@ export class ExternalAiCompanionManager {
             })
             if (res?.tightScreen) {
                 this.app?.dialogs?.showToast?.(t('companion.toastTightScreen'), 'info')
-            } else {
+            } else if (notify) {
                 this.app?.dialogs?.showToast?.(t('companion.toastDocked'), 'success')
             }
             this._refreshPillUI()
@@ -670,6 +638,7 @@ export class ExternalAiCompanionManager {
     }
 
     async openWindowPickerModal() {
+        if (await this._requireConnection(() => this.openWindowPickerModal())) return
         const modal = document.getElementById('modal-companion-window-picker')
         const listEl = document.getElementById('companion-window-picker-list')
         if (!modal || !listEl) return
@@ -827,10 +796,7 @@ export class ExternalAiCompanionManager {
     }
 
     onReaderClosed() {
-        if (typeof document !== 'undefined') {
-            const pill = document.getElementById('companion-floating-bar')
-            if (pill) pill.style.display = 'none'
-        }
+        void this.closeCompanion()
         this.closeBackflowModal()
     }
 
@@ -844,10 +810,10 @@ export class ExternalAiCompanionManager {
                 timeoutMs: 450
             }).catch(() => {})
         }
-        if (globalThis.__TAURI__?.core?.invoke) {
-            this._invokeTauri('companion_stop_bridge').catch(() => {})
+        if (this.companionHwnd) {
+            await this._invokeTauri('companion_set_snap_state', { enabled: false, restoreReaderLayout: true }).catch(() => {})
+            this.companionHwnd = null
         }
-        this.extensionConnected = false
     }
 
     _bindPillEvents() {
@@ -855,6 +821,7 @@ export class ExternalAiCompanionManager {
         this._pillBound = true
 
         document.getElementById('btn-companion-dock')?.addEventListener('click', () => this.dockNow())
+        document.getElementById('btn-companion-connection')?.addEventListener('click', () => this.app?.appearance?.openCompanionExtWizard?.())
         document.getElementById('btn-companion-snap')?.addEventListener('click', () => this.toggleSnap())
         document.getElementById('btn-companion-compact')?.addEventListener('click', () => this.toggleCompactMode())
         document.getElementById('btn-companion-pick-win')?.addEventListener('click', () => this.openWindowPickerModal())
@@ -878,21 +845,29 @@ export class ExternalAiCompanionManager {
         const pill = document.getElementById('companion-floating-bar')
         if (!pill) return
         pill.style.display = this.isActive ? 'flex' : 'none'
+        pill.classList.toggle('is-open', this.isActive)
         if (!this.isActive) return
 
         const cfg = getCompanionConfig()
         const provider = EXTERNAL_AI_PROVIDERS[cfg.providerId] || EXTERNAL_AI_PROVIDERS.chatgpt
         const label = document.getElementById('companion-bar-provider-label')
         const dot = document.getElementById('companion-bar-conn-dot')
+        const status = document.getElementById('companion-bar-status')
         if (label) {
             label.textContent = provider.name
         }
         if (dot) {
             dot.classList.toggle('is-connected', this.extensionConnected)
-            dot.title = this.extensionConnected ? t('companion.statusExtConnected') : t('companion.statusClipboardMode')
         }
-        document.getElementById('btn-companion-snap')?.classList?.toggle?.('active', Boolean(cfg.snapEnabled))
-        document.getElementById('btn-companion-compact')?.classList?.toggle?.('active', Boolean(cfg.compactMode))
+        if (status) status.textContent = t(this.extensionConnected ? 'companion.statusExtConnected' : 'companion.statusDisconnected')
+        const connect = document.getElementById('btn-companion-connection')
+        if (connect) connect.hidden = this.extensionConnected
+        for (const [id, active] of [['btn-companion-snap', cfg.snapEnabled], ['btn-companion-compact', cfg.compactMode]]) {
+            const button = document.getElementById(id)
+            button?.classList.toggle('active', Boolean(active))
+            button?.setAttribute('aria-pressed', String(Boolean(active)))
+            if (button) button.disabled = !this.extensionConnected
+        }
         const refCount = this.recentReferences.length
         const saveBtn = document.getElementById('btn-companion-save-back')
         if (saveBtn) {

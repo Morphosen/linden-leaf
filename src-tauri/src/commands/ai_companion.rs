@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager, Window};
@@ -20,17 +20,24 @@ pub struct CompanionState {
 #[derive(Default)]
 pub struct CompanionBridgeInner {
     pub bridge_running: bool,
-    pub native_connected: bool,
+    pub expected_extension_id: Option<String>,
     pub native_extension_id: Option<String>,
-    pub relay_port: Option<u16>,
-    pub relay_token: Option<String>,
+    pub native_extension_version: Option<String>,
     pub stop_signal: Option<Arc<AtomicBool>>,
-    pub pending_commands: VecDeque<serde_json::Value>,
     pub active_pipe_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
     pub active_pipe_conn_id: u64,
     pub response_waiters: HashMap<String, tokio::sync::oneshot::Sender<serde_json::Value>>,
     pub tracked_companion_hwnd: Option<isize>,
     pub snap_enabled: bool,
+}
+
+impl CompanionBridgeInner {
+    fn disconnect(&mut self) {
+        self.active_pipe_tx = None;
+        self.native_extension_id = None;
+        self.native_extension_version = None;
+        self.response_waiters.clear();
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -133,8 +140,8 @@ pub struct BridgeStatusInfo {
     pub running: bool,
     pub native_connected: bool,
     pub native_extension_id: Option<String>,
-    pub relay_port: Option<u16>,
-    pub relay_token: Option<String>,
+    pub native_extension_version: Option<String>,
+    pub native_host_needs_registration: bool,
     pub pipe_name: String,
     pub extension_dir: String,
     pub tracked_hwnd: Option<isize>,
@@ -1575,25 +1582,26 @@ mod win32 {
     }
 }
 
-fn handle_extension_incoming(app: &tauri::AppHandle, state: &CompanionState, msg: serde_json::Value) {
-    let msg_type = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    if msg_type == "extension_hello" {
-        if let Ok(mut g) = state.inner.lock() {
-            g.native_connected = true;
-            g.native_extension_id = msg
-                .get("extensionId")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
-        }
+#[cfg(windows)]
+fn accept_extension(
+    inner: &mut CompanionBridgeInner,
+    tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    message: &serde_json::Value,
+) -> Option<u64> {
+    if !inner.bridge_running || inner.active_pipe_tx.is_some() || message.get("type")?.as_str()? != "extension_hello" {
+        return None;
     }
-    if let Some(req_id) = msg.get("requestId").and_then(|v| v.as_str()) {
-        if let Ok(mut g) = state.inner.lock() {
-            if let Some(tx) = g.response_waiters.remove(req_id) {
-                let _ = tx.send(msg.clone());
-            }
-        }
+    let id = message.get("extensionId")?.as_str()?;
+    if !is_valid_chromium_extension_id(id) || inner.expected_extension_id.as_deref() != Some(id) {
+        return None;
     }
-    let _ = app.emit("companion:event", msg);
+    let version = message.get("version")?.as_str()?.to_string();
+    tx.send(encode_framed_message(br#"{"type":"host_ready"}"#).ok()?).ok()?;
+    inner.active_pipe_conn_id = inner.active_pipe_conn_id.wrapping_add(1).max(1);
+    inner.native_extension_id = Some(id.to_string());
+    inner.native_extension_version = Some(version);
+    inner.active_pipe_tx = Some(tx);
+    Some(inner.active_pipe_conn_id)
 }
 
 #[cfg(windows)]
@@ -1607,18 +1615,14 @@ fn start_pipe_server(app: tauri::AppHandle, stop: Arc<AtomicBool>) {
         while !stop.load(Ordering::Relaxed) {
             let mut opts = ServerOptions::new();
             opts.reject_remote_clients(true);
-            if first {
-                opts.first_pipe_instance(true);
-                first = false;
-            }
+            if first { opts.first_pipe_instance(true); }
             let Ok(server) = win32::create_user_scoped_named_pipe(&opts, &pipe_name) else {
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                 continue;
             };
+            first = false;
             tokio::select! {
-                res = server.connect() => {
-                    if res.is_err() { continue; }
-                }
+                res = server.connect() => { if res.is_err() { continue; } }
                 _ = async {
                     while !stop.load(Ordering::Relaxed) {
                         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -1627,59 +1631,55 @@ fn start_pipe_server(app: tauri::AppHandle, stop: Arc<AtomicBool>) {
             }
 
             let app_conn = app.clone();
-            let stop_conn = stop.clone();
             tauri::async_runtime::spawn(async move {
                 let (mut rd, mut wr) = tokio::io::split(server);
                 let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-                let my_conn_id = {
-                    let state = app_conn.state::<CompanionState>();
-                    let mut id = 0u64;
-                    if let Ok(mut g) = state.inner.lock() {
-                        g.active_pipe_conn_id = g.active_pipe_conn_id.wrapping_add(1).max(1);
-                        id = g.active_pipe_conn_id;
-                        g.native_connected = true;
-                        g.active_pipe_tx = Some(tx);
-                    }
-                    id
-                };
-
-                let writer_task = tauri::async_runtime::spawn(async move {
+                let mut writer = tauri::async_runtime::spawn(async move {
                     while let Some(frame) = rx.recv().await {
-                        if wr.write_all(&frame).await.is_err() || wr.flush().await.is_err() {
-                            break;
-                        }
+                        if wr.write_all(&frame).await.is_err() || wr.flush().await.is_err() { break; }
                     }
                 });
-
-                let mut hdr = [0u8; 4];
-                while !stop_conn.load(Ordering::Relaxed) {
-                    if rd.read_exact(&mut hdr).await.is_err() {
-                        break;
-                    }
-                    let Ok(len) = decode_framed_header(hdr) else {
-                        break;
-                    };
-                    let mut body = vec![0u8; len];
-                    if rd.read_exact(&mut body).await.is_err() {
-                        break;
-                    }
-                    if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body) {
-                        let st = app_conn.state::<CompanionState>();
-                        handle_extension_incoming(&app_conn, &st, json);
-                    }
-                }
-
-                writer_task.abort();
                 let state = app_conn.state::<CompanionState>();
-                let mut cleared = false;
-                if let Ok(mut g) = state.inner.lock() {
-                    if g.active_pipe_conn_id == my_conn_id {
-                        g.native_connected = false;
-                        g.active_pipe_tx = None;
-                        cleared = true;
+                let mut handshake = Some(tx);
+                let mut connection_id = 0;
+                loop {
+                    let read = async {
+                        let mut header = [0; 4];
+                        rd.read_exact(&mut header).await.ok()?;
+                        let mut bytes = vec![0; decode_framed_header(header).ok()?];
+                        rd.read_exact(&mut bytes).await.ok()?;
+                        serde_json::from_slice::<serde_json::Value>(&bytes).ok()
+                    };
+                    let message = if handshake.is_some() {
+                        tokio::time::timeout(std::time::Duration::from_secs(2), read).await.ok().flatten()
+                    } else {
+                        tokio::select! {
+                            result = read => result,
+                            _ = &mut writer => None,
+                        }
+                    };
+                    let Some(message) = message else { break };
+                    {
+                        let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(tx) = handshake.take() {
+                            let Some(id) = accept_extension(&mut inner, tx, &message) else { break };
+                            connection_id = id;
+                        } else if inner.active_pipe_conn_id != connection_id || inner.active_pipe_tx.is_none() {
+                            break;
+                        }
+                        if let Some(waiter) = message.get("requestId").and_then(|id| id.as_str())
+                            .and_then(|id| inner.response_waiters.remove(id)) {
+                            let _ = waiter.send(message.clone());
+                        }
                     }
+                    let _ = app_conn.emit("companion:event", message);
                 }
-                if cleared {
+
+                writer.abort();
+                let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if connection_id != 0 && inner.active_pipe_conn_id == connection_id && inner.active_pipe_tx.is_some() {
+                    inner.disconnect();
+                    drop(inner);
                     let _ = app_conn.emit("companion:event", serde_json::json!({ "type": "host_disconnected" }));
                 }
             });
@@ -1690,110 +1690,6 @@ fn start_pipe_server(app: tauri::AppHandle, stop: Arc<AtomicBool>) {
 #[cfg(not(windows))]
 fn start_pipe_server(_app: tauri::AppHandle, _stop: Arc<AtomicBool>) {}
 
-async fn start_relay_server(app: tauri::AppHandle, stop: Arc<AtomicBool>, expected_token: String) -> Option<u16> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.ok()?;
-    let port = listener.local_addr().ok()?.port();
-
-    tauri::async_runtime::spawn(async move {
-        while !stop.load(Ordering::Relaxed) {
-            let accept_res = tokio::time::timeout(std::time::Duration::from_millis(250), listener.accept()).await;
-            let Ok(Ok((mut stream, _))) = accept_res else {
-                continue;
-            };
-            let app_c = app.clone();
-            let token_c = expected_token.clone();
-            tauri::async_runtime::spawn(async move {
-                let mut buf = vec![0u8; 65536];
-                let n = stream.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    return;
-                }
-                let raw = String::from_utf8_lossy(&buf[..n]).to_string();
-                let Some((head, initial_body)) = raw.split_once("\r\n\r\n") else {
-                    let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
-                    return;
-                };
-                let mut lines = head.lines();
-                let req_line = lines.next().unwrap_or("");
-                let mut parts = req_line.split_whitespace();
-                let method = parts.next().unwrap_or("");
-                let path = parts.next().unwrap_or("/");
-
-                let mut origin: Option<String> = None;
-                let mut auth_tok: Option<String> = None;
-                let mut content_len: usize = 0;
-                for line in lines {
-                    if let Some((k, v)) = line.split_once(':') {
-                        let kl = k.trim().to_ascii_lowercase();
-                        let val = v.trim();
-                        if kl == "origin" {
-                            origin = Some(val.to_string());
-                        } else if kl == "x-linden-token" {
-                            auth_tok = Some(val.to_string());
-                        } else if kl == "content-length" {
-                            content_len = val.parse().unwrap_or(0);
-                        }
-                    }
-                }
-
-                if content_len > MAX_IPC_MESSAGE_BYTES {
-                    let _ = stream.write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
-                    return;
-                }
-                if !is_allowed_extension_origin(origin.as_deref())
-                    || !auth_tok.as_deref().map(|t| constant_time_eq(t, &token_c)).unwrap_or(false)
-                {
-                    let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
-                    return;
-                }
-
-                let (status_line, json_resp) = match (method, path) {
-                    ("GET", "/ping") => ("200 OK", serde_json::json!({ "ok": true })),
-                    ("GET", "/pull") => {
-                        let cmds: Vec<serde_json::Value> = {
-                            let st = app_c.state::<CompanionState>();
-                            let mut g = st.inner.lock().unwrap_or_else(|e| e.into_inner());
-                            g.pending_commands.drain(..).collect()
-                        };
-                        ("200 OK", serde_json::json!({ "ok": true, "commands": cmds }))
-                    }
-                    ("POST", "/event") => {
-                        let mut body_bytes = initial_body.as_bytes().to_vec();
-                        while body_bytes.len() < content_len {
-                            let mut chunk = [0u8; 4096];
-                            let m = stream.read(&mut chunk).await.unwrap_or(0);
-                            if m == 0 {
-                                break;
-                            }
-                            body_bytes.extend_from_slice(&chunk[..m]);
-                        }
-                        if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body_bytes[..content_len.min(body_bytes.len())]) {
-                            let st = app_c.state::<CompanionState>();
-                            handle_extension_incoming(&app_c, &st, json);
-                            ("200 OK", serde_json::json!({ "ok": true }))
-                        } else {
-                            ("400 Bad Request", serde_json::json!({ "ok": false, "error": "invalid_json" }))
-                        }
-                    }
-                    _ => ("404 Not Found", serde_json::json!({ "ok": false })),
-                };
-                let body_str = json_resp.to_string();
-                let resp = format!(
-                    "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    status_line,
-                    body_str.len(),
-                    body_str
-                );
-                let _ = stream.write_all(resp.as_bytes()).await;
-            });
-        }
-    });
-    Some(port)
-}
-
 #[tauri::command]
 pub fn companion_detect_browsers() -> Vec<DetectedBrowserInfo> {
     win32::detect_browsers()
@@ -1802,6 +1698,21 @@ pub fn companion_detect_browsers() -> Vec<DetectedBrowserInfo> {
 #[tauri::command]
 pub fn companion_list_candidate_windows() -> Vec<CandidateWindowInfo> {
     win32::list_candidate_windows()
+}
+
+#[tauri::command]
+pub fn companion_active_browser_window(tab_title: String) -> Option<isize> {
+    #[cfg(windows)]
+    {
+        if tab_title.trim().is_empty() { return None; }
+        let active = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as isize };
+        return win32::list_candidate_windows().into_iter()
+            .find(|window| window.hwnd == active && window.is_browser &&
+                (window.title == tab_title || window.title.strip_prefix(&tab_title).is_some_and(|tail| tail.starts_with(" - "))))
+            .map(|window| window.hwnd);
+    }
+    #[cfg(not(windows))]
+    { let _ = tab_title; None }
 }
 
 fn relax_reader_min_size(window: &Window) {
@@ -1955,6 +1866,7 @@ pub fn companion_set_snap_state(
     placement: Option<String>,
     split_ratio: Option<f64>,
     compact_reader: Option<bool>,
+    restore_reader_layout: Option<bool>,
 ) -> bool {
     #[cfg(windows)]
     let reader_hwnd = window.hwnd().map(|h| h.0 as isize).unwrap_or(0);
@@ -1975,6 +1887,7 @@ pub fn companion_set_snap_state(
         compact_reader.unwrap_or(false),
         enabled && target_hwnd != 0,
     );
+    if restore_reader_layout.unwrap_or(false) { restore_reader_min_size(&app); }
     enabled
 }
 
@@ -1989,48 +1902,30 @@ pub fn companion_is_window_alive(companion_hwnd: isize) -> bool {
 }
 
 #[tauri::command]
-pub async fn companion_start_bridge(
+pub fn companion_start_bridge(
     app: tauri::AppHandle,
     state: tauri::State<'_, CompanionState>,
-    enable_relay: Option<bool>,
+    extension_id: String,
 ) -> Result<BridgeStatusInfo, String> {
-    let want_relay = enable_relay.unwrap_or(true);
-    let (already_running, need_relay, existing_token) = {
-        let g = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-        (g.bridge_running, want_relay && g.relay_port.is_none(), g.relay_token.clone())
-    };
-    if !already_running {
-        let stop = Arc::new(AtomicBool::new(false));
-        let token = existing_token.unwrap_or_else(|| generate_random_hex_token(16));
-        {
-            let mut g = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-            g.bridge_running = true;
-            g.stop_signal = Some(stop.clone());
-            g.relay_token = Some(token.clone());
-        }
-        start_pipe_server(app.clone(), stop.clone());
-        if want_relay {
-            if let Some(port) = start_relay_server(app.clone(), stop, token).await {
-                if let Ok(mut g) = state.inner.lock() {
-                    g.relay_port = Some(port);
-                }
-            }
-        }
-    } else if need_relay {
-        let (stop_opt, tok) = {
-            let mut g = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let t = g.relay_token.clone().unwrap_or_else(|| generate_random_hex_token(16));
-            g.relay_token = Some(t.clone());
-            (g.stop_signal.clone(), t)
-        };
-        if let Some(stop) = stop_opt {
-            if let Some(port) = start_relay_server(app.clone(), stop, tok).await {
-                if let Ok(mut g) = state.inner.lock() {
-                    g.relay_port = Some(port);
-                }
-            }
-        }
+    if !cfg!(windows) || !is_valid_chromium_extension_id(&extension_id) {
+        return Err("A registered Chromium extension ID is required on Windows".into());
     }
+    let stop = {
+        let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.expected_extension_id.as_deref() != Some(extension_id.as_str()) {
+            inner.disconnect();
+            inner.expected_extension_id = Some(extension_id);
+        }
+        if inner.bridge_running {
+            None
+        } else {
+            let stop = Arc::new(AtomicBool::new(false));
+            inner.bridge_running = true;
+            inner.stop_signal = Some(stop.clone());
+            Some(stop)
+        }
+    };
+    if let Some(stop) = stop { start_pipe_server(app.clone(), stop); }
     Ok(companion_get_status(app, state))
 }
 
@@ -2043,16 +1938,24 @@ pub fn companion_stop_bridge(app: tauri::AppHandle, state: tauri::State<'_, Comp
             stop.store(true, Ordering::Relaxed);
         }
         g.bridge_running = false;
-        g.native_connected = false;
-        g.active_pipe_tx = None;
-        g.relay_port = None;
+        g.disconnect();
         g.snap_enabled = false;
-        g.pending_commands.clear();
-        g.response_waiters.clear();
         true
     } else {
         false
     }
+}
+
+fn manifest_matches(path: &Path, exe: Option<&Path>, extension: Option<&str>) -> bool {
+    let Some(exe) = exe else { return false; };
+    let manifest = std::fs::read(path).ok().and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    let Some(manifest) = manifest else { return false; };
+    let matches_exe = manifest.get("path").and_then(|path| path.as_str()).is_some_and(|path| Path::new(path) == exe);
+    matches_exe && extension.is_none_or(|id| {
+        let origin = format!("chrome-extension://{id}/");
+        manifest.get("allowed_origins").and_then(|items| items.as_array())
+            .is_some_and(|items| items.iter().any(|item| item.as_str() == Some(origin.as_str())))
+    })
 }
 
 #[tauri::command]
@@ -2065,18 +1968,24 @@ pub fn companion_get_status(
     let edge_str = edge_manifest.to_string_lossy().to_string();
     let ext_dir = resolve_extension_dir(Some(&app)).to_string_lossy().to_string();
     let g = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let chrome = win32::is_native_host_registered("chrome", &chrome_str);
+    let edge = win32::is_native_host_registered("edge", &edge_str);
+    let exe = std::env::current_exe().ok();
+    let extension = g.expected_extension_id.as_deref();
+    let current_registration = chrome && manifest_matches(&chrome_manifest, exe.as_deref(), extension)
+        || edge && manifest_matches(&edge_manifest, exe.as_deref(), extension);
     BridgeStatusInfo {
         running: g.bridge_running,
-        native_connected: g.native_connected,
+        native_connected: g.active_pipe_tx.is_some(),
         native_extension_id: g.native_extension_id.clone(),
-        relay_port: g.relay_port,
-        relay_token: g.relay_token.clone(),
+        native_extension_version: g.native_extension_version.clone(),
+        native_host_needs_registration: (chrome || edge) && !current_registration,
         pipe_name: user_scoped_pipe_name(),
         extension_dir: ext_dir,
         tracked_hwnd: g.tracked_companion_hwnd,
         snap_enabled: g.snap_enabled,
-        chrome_manifest_registered: win32::is_native_host_registered("chrome", &chrome_str),
-        edge_manifest_registered: win32::is_native_host_registered("edge", &edge_str),
+        chrome_manifest_registered: chrome,
+        edge_manifest_registered: edge,
     }
 }
 
@@ -2136,7 +2045,6 @@ pub fn companion_uninstall_native_host(
 
 #[tauri::command]
 pub async fn companion_send_command(
-    app: tauri::AppHandle,
     state: tauri::State<'_, CompanionState>,
     command: serde_json::Value,
     timeout_ms: Option<u64>,
@@ -2155,42 +2063,27 @@ pub async fn companion_send_command(
     let json_bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
     let frame = encode_framed_message(&json_bytes)?;
 
+    let offline = || serde_json::json!({ "ok": false, "reason": "bridge_offline", "requestId": request_id });
     let rx = {
-        let mut g = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let (tx, rx) = tokio::sync::oneshot::channel::<serde_json::Value>();
-        g.response_waiters.insert(request_id.clone(), tx);
-
-        if let Some(ref pipe_tx) = g.active_pipe_tx {
-            let _ = pipe_tx.send(frame);
-        } else if g.relay_port.is_some() {
-            g.pending_commands.push_back(payload);
-            while g.pending_commands.len() > 24 {
-                g.pending_commands.pop_front();
-            }
-        } else {
-            g.response_waiters.remove(&request_id);
-            return Ok(serde_json::json!({
-                "ok": false,
-                "reason": "bridge_offline",
-                "requestId": request_id
-            }));
+        let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pipe) = &inner.active_pipe_tx else { return Ok(offline()); };
+        if pipe.send(frame).is_err() {
+            inner.disconnect();
+            return Ok(offline());
         }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        inner.response_waiters.insert(request_id.clone(), tx);
         rx
     };
-
-    let wait_dur = std::time::Duration::from_millis(timeout_ms.unwrap_or(2800).clamp(300, 10000));
-    let res = tokio::time::timeout(wait_dur, rx).await;
-    let _ = &app;
-    if let Ok(mut g) = state.inner.lock() {
-        g.response_waiters.remove(&request_id);
-    }
-    match res {
-        Ok(Ok(val)) => Ok(val),
-        _ => Ok(serde_json::json!({
-            "ok": false,
-            "reason": "timeout",
-            "requestId": request_id
-        })),
+    let duration = std::time::Duration::from_millis(timeout_ms.unwrap_or(2800).clamp(300, 10000));
+    match tokio::time::timeout(duration, rx).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(_)) => Ok(offline()),
+        Err(_) => {
+            let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.response_waiters.remove(&request_id);
+            Ok(serde_json::json!({ "ok": false, "reason": "timeout", "requestId": request_id }))
+        }
     }
 }
 
@@ -2228,6 +2121,30 @@ pub fn companion_clipboard_read() -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn companion_accepts_only_the_configured_extension_and_releases_waiters() {
+        let id = "a".repeat(32);
+        let mut inner = CompanionBridgeInner {
+            bridge_running: true,
+            expected_extension_id: Some(id.clone()),
+            ..Default::default()
+        };
+        let (wrong, _) = tokio::sync::mpsc::unbounded_channel();
+        assert!(accept_extension(&mut inner, wrong, &serde_json::json!({
+            "type": "extension_hello", "extensionId": "b".repeat(32), "version": "1.0.1"
+        })).is_none());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let hello = serde_json::json!({"type": "extension_hello", "extensionId": id, "version": "1.0.1"});
+        assert!(accept_extension(&mut inner, tx, &hello).is_some());
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&rx.try_recv().unwrap()[4..]).unwrap()["type"], "host_ready");
+        let (waiting, mut result) = tokio::sync::oneshot::channel();
+        inner.response_waiters.insert("test".into(), waiting);
+        inner.disconnect();
+        assert!(matches!(result.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Closed)));
+        assert!(inner.active_pipe_tx.is_none());
+    }
 
     #[test]
     fn test_extension_id_and_https_validation() {

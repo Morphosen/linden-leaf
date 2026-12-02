@@ -13,7 +13,7 @@ import {
     getHighlightUiHex,
     matchesHighlightColorFilter
 } from './highlight-palette.js'
-import { EpubRangeEditor } from './epub-range-editor.js'
+import { EpubRangeEditor, validateEditedHighlightRange } from './epub-range-editor.js'
 
 const PEN_STYLE_STORAGE_KEY = 'linden_active_pen_style_v1'
 const PEN_COLOR_STORAGE_KEY = 'linden_active_pen_color_v1'
@@ -35,17 +35,13 @@ export class AnnotationsDrawerController {
         this.noteComposer = new NoteComposer(app)
         this.activePenStyle = this._loadPref(PEN_STYLE_STORAGE_KEY, 'highlight', v => VALID_PEN_STYLES.has(v))
         this.activePenColor = normalizeHighlightColor(this._loadPref(PEN_COLOR_STORAGE_KEY, DEFAULT_HIGHLIGHT_COLOR))
-        this._crossPageAnchor = null
         this._portalAnchor = null
         this._portalNextDirection = new Map()
         this._undoStack = []
         this.rangeEditor = new EpubRangeEditor({
             getWritingMode: () => this.app.settings?.writingMode || 'horizontal',
-            onCommit: payload => {
-                this.updateHighlightRange(payload).catch(err => {
-                    console.warn('[Annotations] Range edit commit failed:', err)
-                })
-            },
+            onCommit: payload => this.updateHighlightRange(payload),
+            onSaveError: () => this.app.dialogs?.showToast?.(t('annotations.rangeSaveFailed'), 'warning'),
             onCancel: () => {
                 this.hideHighlightActionPopup()
             }
@@ -128,7 +124,6 @@ export class AnnotationsDrawerController {
             popupStyleButtons: document.querySelectorAll('#selection-popup .popup-pen-style-btn'),
             btnPopupUnderline: document.getElementById('popup-underline'),
             btnPopupDashed: document.getElementById('popup-dashed'),
-            btnPopupAnchorStart: document.getElementById('popup-anchor-start'),
             btnPopupCopy: document.getElementById('popup-copy'),
             btnPopupSearch: document.getElementById('popup-search'),
             btnPopupNote: document.getElementById('popup-note'),
@@ -140,12 +135,10 @@ export class AnnotationsDrawerController {
             hlActionNote: document.getElementById('hl-action-note'),
             hlActionPortal: document.getElementById('hl-action-portal'),
             hlActionCopy: document.getElementById('hl-action-copy'),
+            hlActionAi: document.getElementById('hl-action-ai'),
             hlActionShare: document.getElementById('hl-action-share'),
             hlActionDel: document.getElementById('hl-action-del'),
             hlActionColorDots: document.querySelectorAll('#highlight-action-popup .color-dot'),
-            epubAnchorBanner: document.getElementById('epub-anchor-banner'),
-            epubAnchorText: document.getElementById('epub-anchor-text'),
-            btnCancelEpubAnchor: document.getElementById('btn-cancel-epub-anchor'),
             portalBanner: document.getElementById('reader-portal-banner'),
             portalBannerText: document.getElementById('portal-banner-text'),
             btnCancelPortalArm: document.getElementById('btn-cancel-portal-arm'),
@@ -218,12 +211,6 @@ export class AnnotationsDrawerController {
                 this._syncPenSelectorUi()
                 this.createHighlight(this.activePenColor, this.activePenStyle || 'highlight')
             })
-        });
-        this.events.on(this.dom.btnPopupAnchorStart, 'click', () => {
-            this.armCrossPageAnchor()
-        });
-        this.events.on(this.dom.btnCancelEpubAnchor, 'click', () => {
-            this.clearCrossPageAnchor()
         });
         this.events.on(this.dom.btnCancelPortalArm, 'click', () => {
             this.clearPortalAnchor()
@@ -338,6 +325,16 @@ export class AnnotationsDrawerController {
                 this.hideHighlightActionPopup()
             }
         });
+        this.events.on(this.dom.hlActionAi, 'click', async () => {
+            const clicked = this.clickedHighlightInfo
+            if (!clicked) return
+            const bookId = this.app.currentBookId
+            const hl = await this.findHighlightByCFI(clicked.value)
+            if (!hl?.text || this.clickedHighlightInfo !== clicked || this.app.currentBookId !== bookId) return
+            this.clearActiveTextSelection()
+            this.hideHighlightActionPopup()
+            await this.app.openAiWithReference?.({ ...hl, highlightId: hl.id, range: clicked.range })
+        })
         this.events.on(this.dom.hlActionDel, 'click', async () => {
             if (this.clickedHighlightInfo) {
                 await this.deleteHighlightByCFI(this.clickedHighlightInfo.value, {
@@ -471,7 +468,6 @@ export class AnnotationsDrawerController {
     resetSessionState() {
         this.noteComposer?.close?.(false)
         this.rangeEditor?.hide?.({ commitPending: false })
-        this.clearCrossPageAnchor()
         this.clearActiveTextSelection()
         this.hideSelectionPopup()
         this.hideHighlightActionPopup()
@@ -978,41 +974,46 @@ export class AnnotationsDrawerController {
         return this.restyleHighlight(value, { color: newColor })
     }
 
-    async updateHighlightRange({ oldHighlight, newCfi, newText, newRange } = {}, { skipUndo = false, editorToken = null } = {}) {
+    async updateHighlightRange({ oldHighlight, sectionIndex, newCfi, newText, newRange } = {}, { skipUndo = false, editorToken = null } = {}) {
         if (!oldHighlight || !newCfi || !newText) return false
+        const view = this.app.foliateView
+        const popup = this.clickedHighlightInfo
+        const bookId = this.app.currentBookId
+        const session = this.app._activeSession
+        const stillReading = () => view === this.app.foliateView && bookId === this.app.currentBookId && (!session || session.isCurrent())
+        if (!view || !validateEditedHighlightRange(view, sectionIndex, newCfi, newRange)) return false
         const current = await this.findHighlightByCFI(oldHighlight.id)
-        if (!current) return false
-        const before = { ...current }
-        const activeToken = editorToken || this.clickedHighlightInfo?.editorToken || null
-        current.cfi = newCfi
-        current.text = newText
-        current.updatedAt = Date.now()
-        await db.saveHighlight(current, { editorToken: activeToken })
-
-        const style = current.style || 'highlight'
-        if (this.app.foliateView) {
-            if (before.cfi) {
-                try {
-                    await this.app.foliateView.deleteAnnotation({ value: `${before.cfi}::${style}`, id: current.id })
-                } catch {}
-            }
-            try {
-                await this.app.foliateView.addAnnotation(this._buildFoliateAnnotation(current))
-            } catch {}
+        const token = editorToken || popup?.editorToken || await db.openHighlightEditorToken(oldHighlight.id, ['anchor'])
+        if (!current || current.bookId !== bookId || !token || !stillReading()) return false
+        const patch = { cfi: newCfi, text: newText, updatedAt: Date.now() }
+        const updated = { ...current, ...patch }
+        if (!await view.addAnnotation(this._buildFoliateAnnotation(updated), false, { requireDraw: true })) return false
+        try {
+            const committed = await db.commitHighlightEditorToken(token, {
+                anchor: ['put', {
+                    cfi: newCfi, text: newText, formatType: updated.formatType || null,
+                    pageIndex: updated.pageIndex ?? null, pdfTarget: updated.pdfTarget || null,
+                    chapterTitle: updated.chapterTitle || '', createdAt: updated.createdAt || 0
+                }]
+            }, { recordPatch: patch })
+            if (!committed?.results?.length) throw new Error('Highlight range update produced no commit')
+        } catch (error) {
+            if (stillReading()) await view.addAnnotation(this._buildFoliateAnnotation(current))
+            throw error
         }
         if (!skipUndo) {
-            this._pushUndoEntry({ type: 'range-edit', before, after: { ...current } })
+            this._pushUndoEntry({ type: 'range-edit', before: current, after: updated })
         }
-        if (this.clickedHighlightInfo) {
-            const absRect = newRange ? this._computeRangeAbsRect(newRange) : this.clickedHighlightInfo.rect
+        if (popup && this.clickedHighlightInfo === popup && stillReading()) {
+            const absRect = this._computeRangeAbsRect(newRange)
             this.clickedHighlightInfo = {
-                ...this.clickedHighlightInfo,
-                value: `${newCfi}::${style}`,
-                range: newRange || this.clickedHighlightInfo.range,
+                ...popup,
+                value: `${newCfi}::${updated.style || 'highlight'}`,
+                range: newRange,
                 rect: absRect,
             }
             if (absRect) this.showHighlightActionPopup(absRect)
-            this._syncHighlightActionUi(current)
+            this._syncHighlightActionUi(updated)
         }
         this.loadNotesList()
         this.scheduleMarkdownSidecarSync(current.bookId || this.app.currentBookId)
@@ -1161,7 +1162,7 @@ export class AnnotationsDrawerController {
                     await db.saveHighlight(before)
                 }
                 if (this.app.foliateView) {
-                    if (after?.cfi) {
+                    if (after?.cfi && !before.cfi) {
                         try { await this.app.foliateView.deleteAnnotation({ value: `${after.cfi}::${after.style || 'highlight'}`, id: before.id }) } catch {}
                     }
                     if (before.cfi) {
@@ -1179,70 +1180,6 @@ export class AnnotationsDrawerController {
         this.loadNotesList()
         this.app.dialogs?.showToast?.(t('annotations.undoToast'), 'info')
         return true
-    }
-
-    armCrossPageAnchor() {
-        const sel = this.selectedTextInfo || this._frozenSelectionSnapshot
-        if (!sel || !sel.cfi || !this.app.foliateView) return false
-        this._crossPageAnchor = {
-            bookId: this.app.currentBookId,
-            index: sel.index,
-            cfi: sel.cfi,
-            text: (sel.text || '').trim().slice(0, 32),
-        }
-        if (this.dom.epubAnchorText) {
-            this.dom.epubAnchorText.textContent = t('reader.anchorArmedSnippet', { snippet: this._crossPageAnchor.text })
-        }
-        if (this.dom.epubAnchorBanner) this.dom.epubAnchorBanner.hidden = false
-        this.clearActiveTextSelection()
-        this.hideSelectionPopup()
-        return true
-    }
-
-    clearCrossPageAnchor() {
-        this._crossPageAnchor = null
-        if (this.dom.epubAnchorBanner) this.dom.epubAnchorBanner.hidden = true
-    }
-
-    tryCompleteCrossPageAnchor(endSelection) {
-        const anchor = this._crossPageAnchor
-        if (!anchor || anchor.bookId !== this.app.currentBookId || !this.app.foliateView) return null
-        if (endSelection.index !== anchor.index) {
-            this.app.dialogs?.showToast?.(t('reader.anchorCrossChapterNotice'), 'info')
-            this.clearCrossPageAnchor()
-            return null
-        }
-        try {
-            const doc = endSelection.range?.startContainer?.ownerDocument
-            const resolved = this.app.foliateView.resolveCFI?.(anchor.cfi)
-            const startRange = resolved?.anchor && doc ? resolved.anchor(doc) : null
-            if (!startRange || !doc) return null
-
-            const cmp = startRange.compareBoundaryPoints(Range.START_TO_START, endSelection.range)
-            const merged = doc.createRange()
-            if (cmp <= 0) {
-                merged.setStart(startRange.startContainer, startRange.startOffset)
-                merged.setEnd(endSelection.range.endContainer, endSelection.range.endOffset)
-            } else {
-                merged.setStart(endSelection.range.startContainer, endSelection.range.startOffset)
-                merged.setEnd(startRange.endContainer, startRange.endOffset)
-            }
-            const mergedText = merged.toString().trim()
-            const mergedCfi = this.app.foliateView.getCFI(endSelection.index, merged)
-            this.clearCrossPageAnchor()
-            if (!mergedText || !mergedCfi) return null
-            return {
-                ...endSelection,
-                text: mergedText,
-                cfi: mergedCfi,
-                range: merged,
-                rect: this._computeRangeAbsRect(merged),
-            }
-        } catch (err) {
-            console.warn('[Annotations] Cross-page anchor merge failed:', err)
-            this.clearCrossPageAnchor()
-            return null
-        }
     }
 
     clearPortalAnchor() {

@@ -34,9 +34,13 @@ const files = collectJsRelPaths(path.join(root, 'js'), 'js')
   .concat([
     'foliate-js-main/txt.js',
     'foliate-js-main/paginator.js',
+    'foliate-js-main/overlayer.js',
     'foliate-js-main/view.js',
     'foliate-js-main/epub.js',
     'services/webdav.js',
+    'extensions/chromium-companion/background.js',
+    'extensions/chromium-companion/content.js',
+    'extensions/chromium-companion/popup.js',
     'sw.js',
     'offline-shell.js'
   ]);

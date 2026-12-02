@@ -239,15 +239,18 @@ export class Overlayer {
     get element() {
         return this.#svg
     }
-    add(key, range, draw, options = {}) {
+    add(key, range, draw, options = {}, requireVisible = false) {
         this.#ensureDefs()
-        if (this.#map.has(key)) this.remove(key)
         if (typeof range === 'function') range = range(this.#svg.getRootNode())
         const rects = getTextRects(range, options?.writingMode)
+        if (requireVisible && !rects.length) return false
         const opts = { ...options, filterId: this.#filterId, rootSvg: this.#svg, annotationKey: key }
         const element = draw(rects, opts)
+        if (!element?.nodeType) return false
         this.#svg.append(element)
+        this.remove(key)
         this.#map.set(key, { range, draw, options: opts, element, rects })
+        return true
     }
     remove(key) {
         if (!this.#map.has(key)) return

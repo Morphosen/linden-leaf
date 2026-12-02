@@ -416,6 +416,7 @@ pub fn run() {
             companion_detect_browsers,
             companion_snapshot_browser_hwnds,
             companion_list_candidate_windows,
+            companion_active_browser_window,
             companion_launch_app_window,
             companion_dock_new_browser_window,
             companion_dock_side_by_side,

@@ -10,6 +10,8 @@
  */
 
 const BLOCK_SELECTOR = 'p, li, blockquote, dd, dt, pre, h1, h2, h3, h4, h5, h6, div, section, article'
+const EDITOR_SELECTOR = '[data-linden-range-editor]'
+const NON_BOOK_TEXT = `${EDITOR_SELECTOR}, .linden-bilingual-target, .linden-inline-translation, .bilingual-translation-block, .bilingual-derived-view, [data-injected-translation], script, style`
 const SENTENCE_TERMINATORS = new Set(['。', '！', '？', '；', '.', '!', '?', '\n'])
 const TRAILING_CLOSERS = new Set(['”', '’', '」', '』', '）', '】', '"', "'", ')', ']', '》', '〉'])
 const LEADING_OPENERS_SKIP = new Set([' ', '\t', '\r', '\n', '　'])
@@ -90,7 +92,7 @@ function collectBlockTextSegments(blockEl) {
         acceptNode: node => {
             if (!node.nodeValue || node.nodeValue.length === 0) return NodeFilter.FILTER_SKIP
             const parent = node.parentElement
-            if (parent?.closest?.('[data-linden-range-editor], .linden-bilingual-target, .linden-inline-translation, [data-injected-translation]')) {
+            if (parent?.closest?.(NON_BOOK_TEXT)) {
                 return NodeFilter.FILTER_REJECT
             }
             return NodeFilter.FILTER_ACCEPT
@@ -254,6 +256,29 @@ function getCaretFromClientPoint(doc, clientX, clientY) {
     return null
 }
 
+function isBookTextPoint(doc, node, offset) {
+    return node?.nodeType === 3 && node.ownerDocument === doc && node.isConnected &&
+        doc.body?.contains(node) && !node.parentElement?.closest(NON_BOOK_TEXT) &&
+        Number.isInteger(offset) && offset >= 0 && offset <= node.length
+}
+
+export function validateEditedHighlightRange(foliateView, sectionIndex, cfi, range) {
+    const doc = range?.startContainer?.ownerDocument
+    if (!doc || !cfi || range.collapsed || !range.toString().trim()) return false
+    if (!isBookTextPoint(doc, range.startContainer, range.startOffset) ||
+        !isBookTextPoint(doc, range.endContainer, range.endOffset)) return false
+    try {
+        const resolved = foliateView.resolveCFI(cfi)
+        if (resolved?.index !== sectionIndex || typeof resolved.anchor !== 'function') return false
+        const reopened = resolved.anchor(doc)
+        return reopened?.startContainer === range.startContainer && reopened.startOffset === range.startOffset &&
+            reopened.endContainer === range.endContainer && reopened.endOffset === range.endOffset
+    } catch (error) {
+        console.warn('[EpubRangeEditor] Could not resolve edited CFI:', error)
+        return false
+    }
+}
+
 function comparePoints(aNode, aOffset, bNode, bOffset, doc) {
     try {
         const rA = doc.createRange()
@@ -264,7 +289,7 @@ function comparePoints(aNode, aOffset, bNode, bOffset, doc) {
         rB.collapse(true)
         return rA.compareBoundaryPoints(Range.START_TO_START, rB)
     } catch {
-        return 0
+        return null
     }
 }
 
@@ -273,9 +298,10 @@ function isVerticalMode(writingMode) {
 }
 
 export class EpubRangeEditor {
-    constructor({ onCommit, onCancel, getWritingMode } = {}) {
+    constructor({ onCommit, onCancel, onSaveError, getWritingMode } = {}) {
         this.onCommit = onCommit
         this.onCancel = onCancel
+        this.onSaveError = onSaveError
         this.getWritingMode = getWritingMode || (() => 'horizontal')
         this._session = null
         this._overlayHost = null
@@ -334,7 +360,9 @@ export class EpubRangeEditor {
     }
 
     snapToSentence() {
-        if (!this._session) return false
+        if (!this._session || this._session.saving || this._dragState) return false
+        clearTimeout(this._nudgeTimer)
+        this._nudgePendingRange = null
         const nextRange = expandDomRangeToSentenceBoundary(this._session.currentRange)
         if (!nextRange || !nextRange.toString().trim()) return false
         this._session.currentRange = nextRange
@@ -362,6 +390,7 @@ export class EpubRangeEditor {
             if (!e.shiftKey || (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight')) return
             e.preventDefault()
             e.stopPropagation()
+            if (this._session.saving || this._dragState) return
             const which = e.altKey ? 'start' : 'end'
             const delta = e.key === 'ArrowRight' ? 1 : -1
             const base = this._nudgePendingRange || this._session.currentRange
@@ -380,6 +409,19 @@ export class EpubRangeEditor {
         }
         doc.addEventListener('keydown', onKeydown, true)
         this._docListeners.push([doc, 'keydown', onKeydown, true])
+        const onClick = e => {
+            const release = this._session?.releaseClick
+            if (!release || e.detail === 0) return
+            this._session.releaseClick = null
+            if (!e.target?.closest?.(EDITOR_SELECTOR) && performance.now() - release.time < 350 &&
+                (e.pointerId == null || e.pointerId === release.pointerId) &&
+                Math.hypot(e.clientX - release.x, e.clientY - release.y) < 6) {
+                e.preventDefault()
+                e.stopImmediatePropagation()
+            }
+        }
+        doc.addEventListener('click', onClick, true)
+        this._docListeners.push([doc, 'click', onClick, true])
         if (typeof window !== 'undefined') {
             window.addEventListener('keydown', onKeydown, true)
             this._docListeners.push([window, 'keydown', onKeydown, true])
@@ -400,6 +442,10 @@ export class EpubRangeEditor {
         const host = doc.createElement('div')
         host.setAttribute('data-linden-range-editor', 'true')
         host.className = 'linden-range-editor-overlay'
+        host.addEventListener('click', e => {
+            e.preventDefault()
+            e.stopPropagation()
+        })
         Object.assign(host.style, {
             position: 'fixed',
             inset: '0',
@@ -451,9 +497,9 @@ export class EpubRangeEditor {
         const vertical = isVerticalMode(this.getWritingMode())
 
         const startX = vertical ? (first.left + first.width / 2) : first.left
-        const startY = vertical ? first.top : first.top
+        const startY = first.top
         const endX = vertical ? (last.left + last.width / 2) : last.right
-        const endY = vertical ? last.bottom : last.bottom
+        const endY = last.bottom
 
         if (!this._startHandle || this._startHandle.ownerDocument !== doc || !host.contains(this._startHandle)) {
             this._startHandle = this._createHandleEl('start', startX, startY, first.height, vertical, color)
@@ -490,48 +536,43 @@ export class EpubRangeEditor {
             justifyContent: role === 'start' ? 'flex-start' : 'flex-end',
             userSelect: 'none',
         })
-        return { size, stemH, accent: color || '#d4a644' }
+        handle.dataset.handleRole = role
+        const svg = handle.firstElementChild
+        const [stem, knob] = svg.children
+        const height = size + stemH + 4
+        svg.setAttribute('height', String(height))
+        svg.setAttribute('viewBox', `0 0 20 ${height}`)
+        stem.setAttribute('stroke', color || '#d4a644')
+        knob.setAttribute('fill', color || '#d4a644')
+        stem.setAttribute('y1', role === 'start' ? '12' : '2')
+        stem.setAttribute('y2', String(role === 'start' ? size + stemH : stemH + 2))
+        knob.setAttribute('cy', String(role === 'start' ? 7 : stemH + 9))
     }
 
     _createHandleEl(role, x, y, lineH, vertical, color) {
         const doc = this._session.doc
         const handle = doc.createElement('div')
-        handle.dataset.handleRole = role
-        const { size, stemH, accent } = this._positionHandleEl(handle, role, x, y, lineH, vertical, color)
 
         const svgNs = 'http://www.w3.org/2000/svg'
         const svg = doc.createElementNS(svgNs, 'svg')
         svg.setAttribute('width', '20')
-        svg.setAttribute('height', String(size + stemH + 4))
-        svg.setAttribute('viewBox', `0 0 20 ${size + stemH + 4}`)
         svg.style.overflow = 'visible'
 
         const stem = doc.createElementNS(svgNs, 'line')
         stem.setAttribute('x1', '10')
         stem.setAttribute('x2', '10')
-        stem.setAttribute('stroke', accent)
         stem.setAttribute('stroke-width', '2.2')
         stem.setAttribute('stroke-linecap', 'round')
 
         const knob = doc.createElementNS(svgNs, 'circle')
         knob.setAttribute('cx', '10')
         knob.setAttribute('r', '6')
-        knob.setAttribute('fill', accent)
         knob.setAttribute('stroke', '#ffffff')
         knob.setAttribute('stroke-width', '1.8')
 
-        if (role === 'start') {
-            knob.setAttribute('cy', '7')
-            stem.setAttribute('y1', '12')
-            stem.setAttribute('y2', String(size + stemH))
-        } else {
-            stem.setAttribute('y1', '2')
-            stem.setAttribute('y2', String(stemH + 2))
-            knob.setAttribute('cy', String(stemH + 9))
-        }
-
         svg.append(stem, knob)
         handle.appendChild(svg)
+        this._positionHandleEl(handle, role, x, y, lineH, vertical, color)
 
         handle.addEventListener('dblclick', e => {
             e.preventDefault()
@@ -543,7 +584,11 @@ export class EpubRangeEditor {
             if (e.button !== 0 && e.pointerType === 'mouse') return
             e.preventDefault()
             e.stopPropagation()
+            if (!this._session || this._session.saving || this._dragState) return
+            clearTimeout(this._nudgeTimer)
+            this._nudgePendingRange = null
             try { handle.setPointerCapture(e.pointerId) } catch {}
+            const role = handle.dataset.handleRole
             const fixed = role === 'start'
                 ? { node: this._session.currentRange.endContainer, offset: this._session.currentRange.endOffset }
                 : { node: this._session.currentRange.startContainer, offset: this._session.currentRange.startOffset }
@@ -559,35 +604,18 @@ export class EpubRangeEditor {
             if (!this._dragState || this._dragState.pointerId !== e.pointerId) return
             e.preventDefault()
             e.stopPropagation()
-            const caret = getCaretFromClientPoint(doc, e.clientX, e.clientY)
-            if (!caret) return
-            const { fixed } = this._dragState
-            if (caret.node === fixed.node && caret.offset === fixed.offset) return
-            const cmp = comparePoints(caret.node, caret.offset, fixed.node, fixed.offset, doc)
-            const r = doc.createRange()
-            try {
-                if (cmp <= 0) {
-                    r.setStart(caret.node, caret.offset)
-                    r.setEnd(fixed.node, fixed.offset)
-                } else {
-                    r.setStart(fixed.node, fixed.offset)
-                    r.setEnd(caret.node, caret.offset)
-                }
-                if (r.toString().trim().length === 0) return
-                this._dragState.previewRange = r
-                this._renderHandlesAndPreview(r, true)
-            } catch {
-                // Ignore cross-boundary transient points during drag
-            }
+            this._updateDrag(doc, e.clientX, e.clientY)
         })
 
         const finishDrag = e => {
             if (!this._dragState || this._dragState.pointerId !== e.pointerId) return
             e.preventDefault()
             e.stopPropagation()
-            try { handle.releasePointerCapture(e.pointerId) } catch {}
+            this._updateDrag(doc, e.clientX, e.clientY)
             const nextRange = this._dragState.previewRange
             this._dragState = null
+            this._session.releaseClick = { x: e.clientX, y: e.clientY, pointerId: e.pointerId, time: performance.now() }
+            try { handle.releasePointerCapture(e.pointerId) } catch {}
             if (nextRange && nextRange.toString().trim()) {
                 this._session.currentRange = nextRange
                 this._renderHandlesAndPreview(nextRange, false)
@@ -600,39 +628,74 @@ export class EpubRangeEditor {
             if (!this._dragState || this._dragState.pointerId !== e.pointerId) return
             e.preventDefault()
             e.stopPropagation()
-            try { handle.releasePointerCapture(e.pointerId) } catch {}
             this._dragState = null
+            try { handle.releasePointerCapture(e.pointerId) } catch {}
             if (this._session?.currentRange) {
                 this._renderHandlesAndPreview(this._session.currentRange, false)
             }
         }
         handle.addEventListener('pointerup', finishDrag)
         handle.addEventListener('pointercancel', cancelDrag)
+        handle.addEventListener('lostpointercapture', cancelDrag)
 
         return handle
     }
 
-    _commitRange(nextRange) {
-        if (!this._session || !nextRange) return
-        const { highlight, sectionIndex, foliateView } = this._session
-        const newText = nextRange.toString().trim()
-        if (!newText || !foliateView?.getCFI) return
-        let newCfi = null
+    _updateDrag(doc, x, y) {
+        const drag = this._dragState
+        const handles = [this._startHandle, this._endHandle]
+        let caret
+        for (const handle of handles) handle.style.pointerEvents = 'none'
         try {
-            newCfi = foliateView.getCFI(sectionIndex, nextRange)
-        } catch (err) {
-            console.warn('[EpubRangeEditor] Failed to compute CFI:', err)
-            return
+            caret = getCaretFromClientPoint(doc, x, y)
+        } finally {
+            for (const handle of handles) handle.style.pointerEvents = 'auto'
         }
-        if (!newCfi || (newCfi === highlight.cfi && newText === highlight.text)) return
-        const prevHighlight = { ...highlight }
-        this._session.highlight = { ...highlight, cfi: newCfi, text: newText }
-        this._session.originalRange = nextRange.cloneRange()
-        this.onCommit?.({
-            oldHighlight: prevHighlight,
-            newCfi,
-            newText,
-            newRange: nextRange,
-        })
+        if (!caret || !isBookTextPoint(doc, caret.node, caret.offset)) return
+        const { fixed } = drag
+        const cmp = comparePoints(caret.node, caret.offset, fixed.node, fixed.offset, doc)
+        if (!cmp) return
+        const role = cmp < 0 ? 'start' : 'end'
+        const [start, end] = cmp < 0 ? [caret, fixed] : [fixed, caret]
+        const range = doc.createRange()
+        range.setStart(start.node, start.offset)
+        range.setEnd(end.node, end.offset)
+        if (!range.toString().trim()) return
+        if (drag.role !== role) {
+            [this._startHandle, this._endHandle] = [this._endHandle, this._startHandle]
+            drag.role = role
+        }
+        drag.previewRange = range
+        this._renderHandlesAndPreview(range, true)
+    }
+
+    async _commitRange(nextRange) {
+        const session = this._session
+        if (!session || session.saving || !nextRange) return false
+        const { highlight, sectionIndex, foliateView } = session
+        const newText = nextRange.toString().trim()
+        if (!newText || !foliateView?.getCFI) return false
+        session.saving = true
+        try {
+            const newCfi = foliateView.getCFI(sectionIndex, nextRange)
+            if (newCfi === highlight.cfi && newText === highlight.text) return true
+            if (!validateEditedHighlightRange(foliateView, sectionIndex, newCfi, nextRange) ||
+                !await this.onCommit?.({ oldHighlight: highlight, sectionIndex, newCfi, newText, newRange: nextRange })) {
+                throw new Error('Edited highlight could not be saved')
+            }
+            session.highlight = { ...highlight, cfi: newCfi, text: newText }
+            session.originalRange = nextRange.cloneRange()
+            return true
+        } catch (err) {
+            console.warn('[EpubRangeEditor] Range edit failed:', err)
+            if (this._session === session) {
+                session.currentRange = session.originalRange.cloneRange()
+                this._renderHandlesAndPreview(session.currentRange, false)
+                this.onSaveError?.()
+            }
+            return false
+        } finally {
+            session.saving = false
+        }
     }
 }

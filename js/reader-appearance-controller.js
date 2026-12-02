@@ -10,7 +10,8 @@ import {
     cancelSiwcSignIn,
     signOutSiwc
 } from './reading-ai-assistant.js'
-import { getCompanionConfig, saveCompanionConfig } from './external-ai-companion.js'
+import { companionConnectionReason, connectionLabel, getCompanionConfig, isCompanionExtensionId, saveCompanionConfig } from './external-ai-companion.js'
+import { ensureExternalCompanionLoaded } from './app-modules.js'
 import { readingPresetsManager, MAX_READING_PRESETS } from './reading-presets.js'
 import { customFontManager } from './custom-font-manager.js'
 import { themeCustomizer } from './theme-customizer.js'
@@ -139,9 +140,6 @@ export class ReaderAppearanceController {
             companionCustomUrlWrap: document.getElementById('companion-custom-url-wrap'),
             settingCompanionCustomUrl: document.getElementById('setting-companion-custom-url'),
             settingCompanionGenericInsert: document.getElementById('setting-companion-generic-insert'),
-            settingCompanionBrowser: document.getElementById('setting-companion-browser'),
-            settingCompanionProfile: document.getElementById('setting-companion-profile'),
-            btnCompanionRefreshBrowsers: document.getElementById('btn-companion-refresh-browsers'),
             settingCompanionAutoDock: document.getElementById('setting-companion-auto-dock'),
             settingCompanionSnap: document.getElementById('setting-companion-snap'),
             settingCompanionCompact: document.getElementById('setting-companion-compact'),
@@ -570,16 +568,7 @@ export class ReaderAppearanceController {
         this.events.on(this.dom.settingCompanionGenericInsert, 'change', e => {
             saveCompanionConfig({ allowGenericCustomInsert: e.target.checked })
         })
-        this.events.on(this.dom.settingCompanionBrowser, 'change', e => {
-            saveCompanionConfig({ browserId: e.target.value })
-            this.refreshCompanionBrowsersUI()
-        })
-        this.events.on(this.dom.settingCompanionProfile, 'change', e => {
-            saveCompanionConfig({ profileDirectory: e.target.value })
-        })
-        this.events.on(this.dom.btnCompanionRefreshBrowsers, 'click', () => {
-            this.refreshCompanionBrowsersUI()
-        })
+        if (isCompanionExtensionId(getCompanionConfig().extensionId)) this.warmCompanionBridge()
         this.events.on(this.dom.settingCompanionAutoDock, 'change', e => {
             saveCompanionConfig({ autoDock: e.target.checked })
         })
@@ -601,13 +590,30 @@ export class ReaderAppearanceController {
         this.events.on(this.dom.btnCloseExtWizard, 'click', () => {
             this.closeCompanionExtWizard()
         })
-        this.events.on(this.dom.btnWizardDone, 'click', () => {
+        this.events.on(this.dom.btnWizardDone, 'click', async () => {
+            if (await this.refreshCompanionBridgeStatusUI()) return
+            const onReady = this.companionWizardOnReady
             this.closeCompanionExtWizard()
+            await onReady?.()
         })
         this.events.on(this.dom.modalCompanionExtWizard, 'click', (e) => {
             if (e.target === this.dom.modalCompanionExtWizard) {
                 this.closeCompanionExtWizard()
             }
+        })
+        this.events.on(this.dom.modalCompanionExtWizard, 'keydown', (e) => {
+            if (e.key === 'Escape') {
+                e.stopPropagation()
+                this.closeCompanionExtWizard()
+            }
+            if (e.key !== 'Tab') return
+            const focusable = [...e.currentTarget.querySelectorAll('button:not(:disabled), input:not(:disabled)')]
+            const first = focusable[0]
+            const last = focusable.at(-1)
+            if (e.target !== (e.shiftKey ? first : last)) return
+            e.preventDefault()
+            const next = e.shiftKey ? last : first
+            next.focus()
         })
         const copyBrowserExtUrl = async (url) => {
             let copied = false
@@ -639,30 +645,40 @@ export class ReaderAppearanceController {
         })
         this.events.on(this.dom.btnCompanionInstallHost, 'click', async () => {
             const extId = (this.dom.settingCompanionExtId?.value || '').trim().toLowerCase()
-            saveCompanionConfig({ extensionId: extId })
+            if (!isCompanionExtensionId(extId)) {
+                this.app.dialogs.showToast(t('companion.extInvalidId'), 'warning')
+                this.dom.settingCompanionExtId?.focus()
+                return
+            }
+            const install = this.dom.btnCompanionInstallHost
+            install.disabled = true
             try {
-                await globalThis.__TAURI__?.core?.invoke?.('companion_install_native_host', {
+                await globalThis.__TAURI__.core.invoke('companion_install_native_host', {
                     extensionId: extId,
                     browser: 'both'
                 })
-                await globalThis.__TAURI__?.core?.invoke?.('companion_start_bridge', { enableRelay: true }).catch(() => {})
+                saveCompanionConfig({ extensionId: extId })
+                await this.warmCompanionBridge()
                 this.app.dialogs.showToast(t('companion.extHostInstalledToast'), 'success')
                 await this.refreshCompanionBridgeStatusUI()
             } catch (err) {
                 this.app.dialogs.showToast(err?.message || String(err), 'warning')
+            } finally {
+                install.disabled = false
             }
         })
         this.events.on(this.dom.btnCompanionUninstallHost, 'click', async () => {
-            await globalThis.__TAURI__?.core?.invoke?.('companion_uninstall_native_host').catch(() => {})
-            this.app.dialogs.showToast(t('companion.extHostUninstalledToast'), 'info')
+            try {
+                await globalThis.__TAURI__.core.invoke('companion_uninstall_native_host')
+                await globalThis.__TAURI__.core.invoke('companion_stop_bridge')
+                this.app.dialogs.showToast(t('companion.extHostUninstalledToast'), 'info')
+            } catch (err) {
+                this.app.dialogs.showToast(err?.message || String(err), 'warning')
+            }
             await this.refreshCompanionBridgeStatusUI()
         })
         this.events.on(this.dom.btnWizardRetestBridge, 'click', async () => {
-            await globalThis.__TAURI__?.core?.invoke?.('companion_start_bridge', { enableRelay: true }).catch(() => {})
-            await globalThis.__TAURI__?.core?.invoke?.('companion_send_command', {
-                command: { type: 'ping' },
-                timeoutMs: 800
-            }).catch(() => null)
+            await this.warmCompanionBridge()
             await this.refreshCompanionBridgeStatusUI()
         })
         this.events.on(this.dom.btnCompanionLaunchNow, 'click', async () => {
@@ -1280,26 +1296,34 @@ export class ReaderAppearanceController {
         this.updateSettingsUI()
     }
 
-    openCompanionExtWizard() {
+    openCompanionExtWizard({ reason, onReady } = {}) {
         const modal = this.dom.modalCompanionExtWizard
         if (!modal) return
-        if (typeof localStorage !== 'undefined') {
-            const cfg = getCompanionConfig()
-            if (this.dom.settingCompanionExtId && cfg.extensionId) {
-                this.dom.settingCompanionExtId.value = cfg.extensionId
-            }
-        }
+        if (!this.companionWizardShown) this.companionWizardReturnFocus = document.activeElement
+        this.companionWizardShown = true
+        this.companionWizardOnReady = onReady
+        if (this.dom.settingCompanionExtId) this.dom.settingCompanionExtId.value = getCompanionConfig().extensionId || ''
+        if (reason) this.dom.wizardBridgeStatusText.textContent = t(connectionLabel(reason))
+        this.dom.btnWizardDone.disabled = true
+        this.dom.btnWizardDone.textContent = t(onReady ? 'companion.wizardContinueBtn' : 'companion.wizardDoneBtn')
         modal.style.display = 'flex'
-        requestAnimationFrame(() => modal.classList.add('show'))
+        requestAnimationFrame(() => {
+            if (!this.companionWizardShown) return
+            modal.classList.add('show')
+            this.dom.btnCloseExtWizard?.focus()
+        })
         this.refreshCompanionBridgeStatusUI()
     }
 
     closeCompanionExtWizard() {
         const modal = this.dom.modalCompanionExtWizard
         if (!modal) return
+        this.companionWizardShown = false
+        this.companionWizardOnReady = null
         modal.classList.remove('show')
+        this.companionWizardReturnFocus?.focus()
         setTimeout(() => {
-            if (!modal.classList.contains('show')) modal.style.display = 'none'
+            if (!this.companionWizardShown) modal.style.display = 'none'
         }, 180)
     }
 
@@ -1352,9 +1376,6 @@ export class ReaderAppearanceController {
         if (this.dom.settingCompanionGenericInsert) {
             this.dom.settingCompanionGenericInsert.checked = Boolean(compCfg.allowGenericCustomInsert)
         }
-        if (this.dom.settingCompanionBrowser) {
-            this.dom.settingCompanionBrowser.value = compCfg.browserId || 'auto'
-        }
         if (this.dom.settingCompanionAutoDock) {
             this.dom.settingCompanionAutoDock.checked = Boolean(compCfg.autoDock)
         }
@@ -1370,14 +1391,9 @@ export class ReaderAppearanceController {
         if (this.dom.settingCompanionContextMenu) {
             this.dom.settingCompanionContextMenu.checked = Boolean(compCfg.allowContextMenu)
         }
-        if (this.dom.settingCompanionExtId && compCfg.extensionId) {
-            this.dom.settingCompanionExtId.value = compCfg.extensionId
-        }
-
         if (activeMode === 'siwc') {
             this.refreshSiwcStatusUI()
         } else if (activeMode === 'external') {
-            this.refreshCompanionBrowsersUI()
             this.refreshCompanionBridgeStatusUI()
         }
     }
@@ -1403,46 +1419,26 @@ export class ReaderAppearanceController {
         }
     }
 
-    async refreshCompanionBrowsersUI() {
-        if (!globalThis.__TAURI__?.core?.invoke || !this.dom.settingCompanionProfile) return
-        const browsers = await globalThis.__TAURI__.core.invoke('companion_detect_browsers').catch(() => [])
-        if (!Array.isArray(browsers) || !browsers.length) return
+    async warmCompanionBridge() {
         const cfg = getCompanionConfig()
-        const target = cfg.browserId === 'auto'
-            ? browsers[0]
-            : (browsers.find(b => b.id === cfg.browserId) || browsers[0])
-        if (!target || !Array.isArray(target.profiles)) return
-        const sel = this.dom.settingCompanionProfile
-        sel.innerHTML = ''
-        for (const p of target.profiles) {
-            const opt = document.createElement('option')
-            opt.value = p.id
-            opt.textContent = p.name && p.name !== p.id ? `${p.name} (${p.id})` : p.id
-            if (p.id === cfg.profileDirectory) opt.selected = true
-            sel.appendChild(opt)
-        }
+        if (!globalThis.__TAURI__?.core?.invoke || !isCompanionExtensionId(cfg.extensionId)) return
+        const companion = await ensureExternalCompanionLoaded(this.app).catch(() => null)
+        await companion?.startConfiguredBridge()
     }
 
     async refreshCompanionBridgeStatusUI() {
         const badge = this.dom.companionBridgeStatusBadge
         const wizardBadge = this.dom.wizardBridgeStatusText
-        if (!globalThis.__TAURI__?.core?.invoke || (!badge && !wizardBadge)) return
-        const st = await globalThis.__TAURI__.core.invoke('companion_get_status').catch(() => null)
-        if (!st) return
-        let text = t('companion.extBridgeM0Only')
-        let isOk = false
-        if (st.nativeConnected) {
-            text = t('companion.extBridgeConnected')
-            isOk = true
-        } else if (st.chromeManifestRegistered || st.edgeManifestRegistered) {
-            text = t('companion.extBridgeRegistered')
-            isOk = true
-        }
+        const status = await globalThis.__TAURI__?.core?.invoke?.('companion_get_status').catch(() => null)
+        const reason = companionConnectionReason(status)
         for (const el of [badge, wizardBadge]) {
             if (!el) continue
-            el.textContent = text
-            el.classList.toggle('is-ok', isOk)
+            el.textContent = t(connectionLabel(reason))
+            el.classList.toggle('is-ok', !reason)
         }
+        if (this.dom.btnWizardDone) this.dom.btnWizardDone.disabled = Boolean(reason)
+        if (this.dom.btnCompanionLaunchNow) this.dom.btnCompanionLaunchNow.disabled = Boolean(reason)
+        return reason
     }
 
     initCustomPaletteUI() {

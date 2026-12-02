@@ -8,37 +8,41 @@ const extBoundUrl = document.getElementById('ext-bound-url')
 const chkCompact = document.getElementById('chk-compact')
 const selZoom = document.getElementById('sel-zoom')
 const chkContextMenu = document.getElementById('chk-context-menu')
-const inpRelayPort = document.getElementById('inp-relay-port')
-const inpPairingToken = document.getElementById('inp-pairing-token')
-const btnSaveRelay = document.getElementById('btn-save-relay')
+let customOrigin = ''
+let refreshTimer
 
 async function refresh() {
+    clearTimeout(refreshTimer)
     const state = await chrome.runtime.sendMessage({ type: 'POPUP_GET_STATE' })
     extIdCode.textContent = state?.extensionId || chrome.runtime.id
     if (state?.nativeStatus === 'connected') {
-        statusPill.textContent = 'Native 已连接'
+        statusPill.textContent = '已连接'
         statusPill.className = 'll-ext-pill is-ok'
         extNativeErr.textContent = ''
     } else if (state?.nativeStatus === 'bridge_inactive') {
-        statusPill.textContent = '等待阅读器启动伴读'
+        statusPill.textContent = '等待阅读器'
         statusPill.className = 'll-ext-pill'
-        extNativeErr.textContent = '宿主已注册。在 Linden Leaf 中开启伴读窗或发送引用时会自动连接。'
+        extNativeErr.textContent = '请打开 Linden Leaf，再点「重连」。升级过安装目录时，请在阅读器重新注册。'
+    } else if (state?.nativeStatus === 'connecting') {
+        statusPill.textContent = '正在连接'
+        statusPill.className = 'll-ext-pill'
+        extNativeErr.textContent = ''
+        refreshTimer = setTimeout(refresh, 400)
     } else {
-        statusPill.textContent = state?.session?.relayPort ? '本地配对中' : '未连接宿主'
+        statusPill.textContent = '未连接'
         statusPill.className = 'll-ext-pill is-err'
-        extNativeErr.textContent = state?.lastNativeError
-            ? `提示: ${state.lastNativeError}`
-            : '请在 Linden Leaf「AI 伴读设置」粘贴上方扩展 ID 并点击注册。'
+        extNativeErr.textContent = ['在 Linden Leaf「连接浏览器伴读」中注册当前安装后点「重连」。', state?.lastNativeError]
+            .filter(Boolean).join(' ')
     }
     const session = state?.session || {}
     extBoundUrl.textContent = session.expectedOrigin
-        ? `${session.expectedOrigin}${session.tabId != null ? ` (Tab #${session.tabId})` : ''}`
+        ? session.expectedOrigin
         : '尚未绑定（可点击右侧绑定当前伴读页）'
     chkCompact.checked = Boolean(session.compactMode)
     selZoom.value = String(session.zoomPercent || 100)
     chkContextMenu.checked = Boolean(session.allowContextMenu)
-    inpRelayPort.value = session.relayPort || ''
-    inpPairingToken.value = session.pairingToken || ''
+    customOrigin = session.providerId === 'custom' && /^https:\/\//.test(session.expectedOrigin || '')
+        ? session.expectedOrigin : ''
 }
 
 btnReconnectNative?.addEventListener('click', async () => {
@@ -62,8 +66,16 @@ btnCopyExtId.addEventListener('click', async () => {
 })
 
 btnBindCurrent.addEventListener('click', async () => {
+    if (customOrigin) {
+        const allowed = await chrome.permissions.request({ origins: [`${customOrigin}/*`] }).catch(() => false)
+        if (!allowed) {
+            extBoundUrl.textContent = '需要授予扩展访问自定义站点的权限。'
+            return
+        }
+    }
     const res = await chrome.runtime.sendMessage({ type: 'POPUP_BIND_ACTIVE_TAB' })
     if (res?.ok) await refresh()
+    else extBoundUrl.textContent = '请先在当前标签页打开阅读器中选择的 AI 站点。'
 })
 
 chkCompact.addEventListener('change', async () => {
@@ -76,21 +88,6 @@ selZoom.addEventListener('change', async () => {
 
 chkContextMenu.addEventListener('change', async () => {
     await chrome.runtime.sendMessage({ type: 'POPUP_UPDATE_PREFS', allowContextMenu: chkContextMenu.checked })
-})
-
-btnSaveRelay.addEventListener('click', async () => {
-    const port = Number(inpRelayPort.value) || null
-    const token = inpPairingToken.value.trim()
-    if (port && chrome.permissions?.request) {
-        await chrome.permissions.request({ origins: ['http://127.0.0.1/*'] }).catch(() => false)
-    }
-    await chrome.runtime.sendMessage({
-        type: 'POPUP_UPDATE_PREFS',
-        relayPort: port,
-        pairingToken: token
-    })
-    await chrome.runtime.sendMessage({ type: 'POPUP_CONNECT_NATIVE' })
-    await refresh()
 })
 
 refresh()

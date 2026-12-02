@@ -606,19 +606,12 @@ export class FoliateSectionBinder {
                     console.warn('getCFI fallback on index:', index, cfiErr)
                 }
 
-                let currentItem = {
+                const currentItem = {
                     text,
                     range,
                     cfi,
                     index,
                     rect: absRect
-                }
-
-                if (this.app.annotations?.tryCompleteCrossPageAnchor) {
-                    const completed = this.app.annotations.tryCompleteCrossPageAnchor(currentItem)
-                    if (completed) {
-                        currentItem = completed
-                    }
                 }
 
                 const isCtrl = evt?.ctrlKey || evt?.metaKey || isCtrlActive || this.isCtrlPressed || this._activeSelectionGestureCtrl || this._pointerDownWithCtrl
@@ -1114,7 +1107,7 @@ export class FoliateSectionBinder {
 
             this.app.cards.hideFootnotePopup()
 
-            if (e.target.closest('button') || e.target.closest('input') || e.target.closest('.selection-popup') || e.target.closest('.highlight-action-popup') || e.target.closest('.reader-dictionary-card')) {
+            if (e.target.closest('button, input, .selection-popup, .highlight-action-popup, .reader-dictionary-card, [data-linden-range-editor]')) {
                 this.app.cancelPendingReaderUIToggle()
                 return
             }

@@ -612,7 +612,7 @@ export class View extends HTMLElement {
             doc.head?.append(style)
         } catch (e) {}
     }
-    async addAnnotation(annotation, remove) {
+    async addAnnotation(annotation, remove, { requireDraw = false } = {}) {
         const { value } = annotation || {}
         if (remove && (!value || typeof value !== 'string') && annotation.id) {
             for (const item of this.renderer?.getContents?.() || []) {
@@ -668,15 +668,18 @@ export class View extends HTMLElement {
         if (!resolved) return null
         const { index, anchor } = resolved
         const obj = this.#getOverlayer(index)
+        let drawn = false
         if (obj) {
             const { overlayer, doc } = obj
-            overlayer.remove(annotKey)
-            if (!remove) {
+            if (remove) overlayer.remove(annotKey)
+            else {
                 const range = doc ? anchor(doc) : anchor
-                const draw = (func, opts) => overlayer.add(annotKey, range, func, opts)
+                if (!range || (requireDraw && range.collapsed)) return null
+                const draw = (func, opts) => { drawn = overlayer.add(annotKey, range, func, opts, requireDraw) }
                 this.#emit('draw-annotation', { draw, annotation, doc, range })
             }
         }
+        if (requireDraw && !drawn) return null
         const label = this.#tocProgress?.getProgress(index)?.label ?? ''
         return { index, label }
     }
@@ -690,6 +693,7 @@ export class View extends HTMLElement {
     #createOverlayer({ doc, index }) {
         const overlayer = new Overlayer()
         doc.addEventListener('click', e => {
+            if (e.target?.closest?.('[data-linden-range-editor]')) return
             const [value, range, hitMeta] = overlayer.hitTest(e)
             if (value && !value.startsWith(SEARCH_PREFIX) && !value.startsWith(ACTIVE_SEARCH_PREFIX)) {
                 this.#emit('show-annotation', { value, index, range, hitBadge: Boolean(hitMeta?.hitBadge) })

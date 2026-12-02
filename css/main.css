@@ -10298,7 +10298,7 @@ input[type="range"].control-input::-moz-range-thumb,
   }
 
   /* Compact/Hide desktop floating PDF zoom bar on mobile */
-  .pdf-zoom-control-bar {
+  html.is-mobile-viewport .pdf-zoom-control-bar {
     display: none !important;
   }
 

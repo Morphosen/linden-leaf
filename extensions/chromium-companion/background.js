@@ -1,7 +1,6 @@
 /**
  * Linden Leaf Chromium Companion - MV3 Service Worker
- * Transport: Native Messaging Host ('com.lindenleaf.companion') primary +
- * optional pair-token authenticated loopback fallback (127.0.0.1).
+ * Transport: Native Messaging Host ('com.lindenleaf.companion').
  */
 
 const NATIVE_HOST_NAME = 'com.lindenleaf.companion'
@@ -12,15 +11,16 @@ const OFFICIAL_PATTERNS = [
     'https://aistudio.google.com/*',
     'https://chat.deepseek.com/*'
 ]
-const RECONNECT_DELAYS_MS = [2500, 5000, 10000]
+const RECONNECT_DELAYS_MS = [800, 1600, 3200, 6400]
+const RECONNECT_ALARM = 'linden-native-reconnect'
 
 let nativePort = null
-let nativeStatus = 'disconnected' // 'connected' | 'bridge_inactive' | 'disconnected' | 'error'
+let nativeStatus = 'disconnected'
 let lastNativeError = ''
-let relayTimer = null
 let reconnectTimer = null
 let reconnectAttempts = 0
 let rulesCache = null
+let sessionQueue = Promise.resolve()
 let activeSession = {
     bookId: null,
     providerId: 'chatgpt',
@@ -33,9 +33,7 @@ let activeSession = {
     prevZoomFactor: null,
     allowContextMenu: false,
     allowGenericFallback: false,
-    pendingInitialApply: false,
-    relayPort: null,
-    pairingToken: ''
+    pendingInitialApply: false
 }
 
 const MAX_RECENT_RESULTS = 40
@@ -45,7 +43,9 @@ async function loadState() {
     try {
         const stored = await chrome.storage.local.get('llCompanionSession')
         if (stored?.llCompanionSession && typeof stored.llCompanionSession === 'object') {
-            activeSession = { ...activeSession, ...stored.llCompanionSession }
+            for (const key of Object.keys(activeSession)) {
+                if (Object.hasOwn(stored.llCompanionSession, key)) activeSession[key] = stored.llCompanionSession[key]
+            }
         }
     } catch (_) {}
 }
@@ -57,26 +57,18 @@ async function saveState() {
 }
 
 function postToDesktop(message) {
-    if (nativePort) {
+    const port = nativePort
+    if (port) {
         try {
-            nativePort.postMessage(message)
+            port.postMessage(message)
             return true
         } catch (err) {
             nativeStatus = 'error'
             lastNativeError = err?.message || String(err)
             nativePort = null
+            port.disconnect()
+            scheduleReconnect()
         }
-    }
-    if (activeSession.relayPort && activeSession.pairingToken) {
-        fetch(`http://127.0.0.1:${activeSession.relayPort}/event`, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'X-Linden-Token': activeSession.pairingToken
-            },
-            body: JSON.stringify(message)
-        }).catch(() => {})
-        return true
     }
     return false
 }
@@ -96,90 +88,98 @@ async function loadRulesInBackground() {
     return { providers: {}, generic: { unsafeExcludeSelectors: [] } }
 }
 
-function isFatalManifestError(errMsg = '') {
-    const low = String(errMsg || '').toLowerCase()
-    return low.includes('not found') || low.includes('forbidden') || low.includes('access to the specified native messaging host')
+function clearReconnect() {
+    clearTimeout(reconnectTimer)
+    reconnectTimer = null
+    void chrome.alarms.clear(RECONNECT_ALARM)
 }
 
 function scheduleReconnect() {
-    if (nativePort || reconnectTimer || reconnectAttempts >= RECONNECT_DELAYS_MS.length) return
-    const delay = RECONNECT_DELAYS_MS[reconnectAttempts] || 10000
-    reconnectAttempts += 1
-    reconnectTimer = setTimeout(() => {
-        reconnectTimer = null
-        if (!nativePort) connectNative()
-    }, delay)
+    if (nativePort || reconnectTimer) return
+    const delay = RECONNECT_DELAYS_MS[reconnectAttempts++]
+    if (delay) {
+        reconnectTimer = setTimeout(() => {
+            reconnectTimer = null
+            connectNative()
+        }, delay)
+    }
+    // Alarms can wake a suspended MV3 service worker after the short retries.
+    chrome.alarms.create(RECONNECT_ALARM, { delayInMinutes: 0.5 })
 }
 
 function connectNative({ resetBackoff = false } = {}) {
     if (resetBackoff) {
         reconnectAttempts = 0
-        if (reconnectTimer) {
-            clearTimeout(reconnectTimer)
-            reconnectTimer = null
-        }
+        clearReconnect()
     }
     if (nativePort) return nativePort
     try {
         const port = chrome.runtime.connectNative(NATIVE_HOST_NAME)
         nativePort = port
-        nativeStatus = 'connected'
+        nativeStatus = 'connecting'
         lastNativeError = ''
-
-        port.onMessage.addListener((msg) => {
+        const disconnected = (status, error = '') => {
+            clearTimeout(handshakeTimer)
+            if (nativePort !== port) return
+            nativePort = null
+            nativeStatus = status
+            lastNativeError = error
+            scheduleReconnect()
+        }
+        const handshakeTimer = setTimeout(() => {
+            disconnected('bridge_inactive')
+            port.disconnect()
+        }, 3000)
+        port.onMessage.addListener(msg => {
+            if (nativePort !== port) return
             if (msg?.type === 'host_offline') {
-                nativeStatus = 'bridge_inactive'
-                lastNativeError = ''
-                if (nativePort === port) {
-                    nativePort = null
-                    try { port.disconnect() } catch (_) {}
-                }
-                scheduleReconnect()
+                disconnected('bridge_inactive')
+                port.disconnect()
                 return
             }
-            reconnectAttempts = 0
-            handleDesktopCommand(msg).catch((err) => {
-                if (msg?.requestId) {
-                    postToDesktop({
-                        type: 'command_error',
-                        requestId: msg.requestId,
-                        ok: false,
-                        error: err?.message || String(err)
-                    })
-                }
+            if (msg?.type === 'host_ready') {
+                clearTimeout(handshakeTimer)
+                nativeStatus = 'connected'
+                reconnectAttempts = 0
+                clearReconnect()
+                return
+            }
+            if (nativeStatus !== 'connected') return
+            const handle = () => {
+                if (nativePort === port) return handleDesktopCommand(msg)
+            }
+            const changesSession = ['sync_session', 'open_or_bind_tab', 'deactivate_companion'].includes(msg?.type)
+            const command = changesSession ? sessionQueue.then(handle) : Promise.resolve().then(handle)
+            const reported = command.catch(error => {
+                if (msg?.requestId) postToDesktop({
+                    type: 'command_error', requestId: msg.requestId, ok: false,
+                    reason: 'command_failed', error: error?.message || String(error)
+                })
             })
+            if (changesSession) sessionQueue = reported
         })
-
         port.onDisconnect.addListener(() => {
-            const err = chrome.runtime.lastError?.message || ''
-            if (nativePort === port) nativePort = null
-            if (nativeStatus !== 'bridge_inactive') {
-                nativeStatus = err ? 'error' : 'disconnected'
-            }
-            if (err) lastNativeError = err
-            if (!err || !isFatalManifestError(err)) {
-                scheduleReconnect()
-            }
+            const error = chrome.runtime.lastError?.message || ''
+            disconnected(error ? 'error' : 'disconnected', error)
         })
-
         port.postMessage({
-            type: 'extension_hello',
-            extensionId: chrome.runtime.id,
+            type: 'extension_hello', extensionId: chrome.runtime.id,
             version: chrome.runtime.getManifest().version,
-            session: {
-                tabId: activeSession.tabId,
-                windowId: activeSession.windowId,
-                bookId: activeSession.bookId
-            }
+            session: { tabId: activeSession.tabId, windowId: activeSession.windowId, bookId: activeSession.bookId }
         })
         return port
-    } catch (err) {
+    } catch (error) {
         nativeStatus = 'error'
-        lastNativeError = err?.message || String(err)
+        lastNativeError = error?.message || String(error)
         nativePort = null
+        scheduleReconnect()
         return null
     }
 }
+
+chrome.alarms.onAlarm.addListener(alarm => {
+    if (alarm.name === RECONNECT_ALARM) connectNative()
+})
 
 function originFromUrl(raw) {
     try { return new URL(raw).origin } catch (_) { return '' }
@@ -209,30 +209,34 @@ function isOfficialAiUrl(urlStr) {
     return OFFICIAL_PATTERNS.some(pat => originsEquivalent(actualOrigin, originFromUrl(pat.replace('/*', ''))))
 }
 
-async function resolveBoundTab(msg = {}) {
-    if (activeSession.tabId != null) {
-        try {
-            const tab = await chrome.tabs.get(activeSession.tabId)
-            if (tab && tab.url) return tab
-        } catch (_) {
-            activeSession.tabId = null
-            activeSession.windowId = null
-        }
+async function findTab(tabId) {
+    if (!Number.isInteger(tabId)) return null
+    return chrome.tabs.get(tabId).catch(() => null)
+}
+
+function candidateOrigin(tab) {
+    return originFromUrl(tab?.pendingUrl || tab?.url)
+}
+
+async function findCompanionTab(msg, expectedOrigin) {
+    const tabId = msg.preferredTabId ?? (activeSession.bookId === msg.bookId ? activeSession.tabId : null)
+    const known = await findTab(tabId)
+    if (known && originsEquivalent(candidateOrigin(known), expectedOrigin) &&
+        (!msg.reopenConversation || (known.pendingUrl || known.url) === msg.url)) return known
+    const tabs = await chrome.tabs.query({})
+    const excluded = new Set(msg.otherBookTabIds || [])
+    const matches = tabs.filter(tab => originsEquivalent(candidateOrigin(tab), expectedOrigin) && !excluded.has(tab.id))
+    const exact = matches.find(tab => (tab.pendingUrl || tab.url) === msg.url)
+    return exact || (!msg.reopenConversation && (matches.find(tab => tab.active) || matches[0])) || null
+}
+
+async function focusTab(tab) {
+    try {
+        await chrome.tabs.update(tab.id, { active: true })
+        return Boolean((await chrome.windows.update(tab.windowId, { focused: true })).focused)
+    } catch (_) {
+        return false
     }
-    if (msg.allowAutoBindExisting && msg.targetOrigin) {
-        const tabs = await chrome.tabs.query({})
-        const matches = tabs.filter(t => t.url && originsEquivalent(originFromUrl(t.url), msg.targetOrigin))
-        if (matches.length) {
-            const allWins = await chrome.windows.getAll().catch(() => [])
-            const popupWinIds = new Set(allWins.filter(w => w.type === 'popup').map(w => w.id))
-            const chosen = matches.find(t => popupWinIds.has(t.windowId)) || matches[0]
-            activeSession.tabId = chosen.id
-            activeSession.windowId = chosen.windowId
-            await saveState()
-            return chosen
-        }
-    }
-    return null
 }
 
 async function applyTabZoom(tabId, zoomPercent, enabled) {
@@ -280,6 +284,11 @@ async function applyTabCompactStyle(tabId, enabled, providerId, collapseSidebar,
     } catch (_) {}
 }
 
+async function restoreTabLayout(tabId) {
+    await applyTabCompactStyle(tabId, false, activeSession.providerId, false)
+    await applyTabZoom(tabId, 100, false)
+}
+
 function syncContextMenu() {
     chrome.contextMenus.removeAll(() => {
         if (!activeSession.allowContextMenu) return
@@ -321,9 +330,16 @@ async function handleDesktopCommand(msg) {
     }
 
     if (msg.type === 'sync_session') {
+        const bookId = msg.bookId === undefined ? activeSession.bookId : msg.bookId
+        const changedDestination = bookId !== activeSession.bookId ||
+            (msg.expectedOrigin && !originsEquivalent(msg.expectedOrigin, activeSession.expectedOrigin))
+        if (changedDestination && activeSession.tabId != null) {
+            await restoreTabLayout(activeSession.tabId)
+        }
         activeSession = {
             ...activeSession,
-            bookId: msg.bookId ?? activeSession.bookId,
+            ...(changedDestination ? { tabId: null, windowId: null, prevZoomFactor: null } : {}),
+            bookId,
             providerId: msg.providerId || activeSession.providerId,
             expectedOrigin: msg.expectedOrigin ?? activeSession.expectedOrigin,
             compactMode: msg.compactMode ?? activeSession.compactMode,
@@ -334,6 +350,7 @@ async function handleDesktopCommand(msg) {
         }
         await saveState()
         syncContextMenu()
+        postToDesktop({ type: 'session_result', requestId: msg.requestId, ok: true })
         if (activeSession.tabId != null) {
             await applyTabCompactStyle(activeSession.tabId, activeSession.compactMode, activeSession.providerId, activeSession.collapseSidebar)
             await applyTabZoom(activeSession.tabId, activeSession.zoomPercent, activeSession.compactMode)
@@ -344,9 +361,10 @@ async function handleDesktopCommand(msg) {
     if (msg.type === 'deactivate_companion') {
         activeSession.compactMode = false
         activeSession.pendingInitialApply = false
+        activeSession.allowContextMenu = false
+        syncContextMenu()
         if (activeSession.tabId != null) {
-            await applyTabCompactStyle(activeSession.tabId, false, activeSession.providerId, false)
-            await applyTabZoom(activeSession.tabId, 100, false)
+            await restoreTabLayout(activeSession.tabId)
         }
         await saveState()
         postToDesktop({ type: 'deactivate_result', requestId: msg.requestId || null, ok: true })
@@ -355,52 +373,40 @@ async function handleDesktopCommand(msg) {
 
     if (msg.type === 'open_or_bind_tab') {
         const url = String(msg.url || '').trim()
-        if (!url.startsWith('https://')) {
+        const expectedOrigin = originFromUrl(url)
+        if (!url.startsWith('https://') || !expectedOrigin ||
+            (msg.expectedOrigin && !originsEquivalent(expectedOrigin, msg.expectedOrigin))) {
             postToDesktop({ type: 'bind_result', requestId: msg.requestId, ok: false, reason: 'invalid_url' })
             return
         }
-        activeSession.bookId = msg.bookId ?? activeSession.bookId
-        activeSession.providerId = msg.providerId || activeSession.providerId
-        activeSession.expectedOrigin = originFromUrl(url)
-        activeSession.compactMode = Boolean(msg.compactMode)
-        activeSession.collapseSidebar = Boolean(msg.collapseSidebar)
-        activeSession.zoomPercent = Number(msg.zoomPercent) || 100
-        activeSession.allowGenericFallback = Boolean(msg.allowGenericFallback)
-
-        let tab = msg.forceNewPopup
-            ? null
-            : await resolveBoundTab({
-                targetOrigin: activeSession.expectedOrigin,
-                allowAutoBindExisting: Boolean(msg.allowAutoBindExisting)
-            })
-        if (!tab) {
-            const win = await chrome.windows.create({
-                url,
-                type: msg.windowType === 'normal' ? 'normal' : 'popup',
-                focused: Boolean(msg.focusWindow)
-            })
-            tab = win?.tabs?.[0] || null
-            activeSession.pendingInitialApply = true
-        } else if (msg.navigateIfDifferent && tab.url !== url && msg.allowNavigate) {
-            tab = await chrome.tabs.update(tab.id, { url, active: true })
-            activeSession.pendingInitialApply = true
+        let tab = await findCompanionTab(msg, expectedOrigin)
+        const created = !tab
+        if (created) {
+            const windows = await chrome.windows.getAll({ windowTypes: ['normal'] })
+            const win = windows.find(window => window.focused) || windows[0]
+            tab = win ? await chrome.tabs.create({ windowId: win.id, url, active: true })
+                : (await chrome.windows.create({ type: 'normal', url, focused: true })).tabs?.[0]
         }
-
-        if (tab) {
-            activeSession.tabId = tab.id
-            activeSession.windowId = tab.windowId
-            await saveState()
-            postToDesktop({
-                type: 'bind_result',
-                requestId: msg.requestId,
-                ok: true,
-                tabId: tab.id,
-                windowId: tab.windowId,
-                url: tab.url || url,
-                title: tab.title || ''
-            })
-        } else {
+        if (!tab) {
             postToDesktop({ type: 'bind_result', requestId: msg.requestId, ok: false, reason: 'tab_create_failed' })
+            return
+        }
+        if (activeSession.tabId != null && activeSession.tabId !== tab.id) {
+            await restoreTabLayout(activeSession.tabId)
+        }
+        const focused = msg.focusWindow === false ? false : await focusTab(tab)
+        activeSession = { ...activeSession, bookId: msg.bookId ?? null, providerId: msg.providerId || 'chatgpt',
+            expectedOrigin, tabId: tab.id, windowId: tab.windowId, compactMode: Boolean(msg.compactMode),
+            collapseSidebar: Boolean(msg.collapseSidebar), zoomPercent: Number(msg.zoomPercent) || 100,
+            allowContextMenu: Boolean(msg.allowContextMenu), allowGenericFallback: Boolean(msg.allowGenericFallback),
+            pendingInitialApply: created }
+        await saveState()
+        syncContextMenu()
+        postToDesktop({ type: 'bind_result', requestId: msg.requestId, ok: true, tabId: tab.id, windowId: tab.windowId,
+            url: tab.pendingUrl || tab.url || url, title: tab.title || '', focused, created })
+        if (!created && tab.status === 'complete') {
+            await applyTabCompactStyle(tab.id, activeSession.compactMode, activeSession.providerId, activeSession.collapseSidebar)
+            await applyTabZoom(tab.id, activeSession.zoomPercent, activeSession.compactMode)
         }
         return
     }
@@ -411,110 +417,58 @@ async function handleDesktopCommand(msg) {
             postToDesktop(recentRequestResults.get(requestId))
             return
         }
-
-        activeSession.providerId = msg.providerId || activeSession.providerId
-        if (msg.expectedOrigin) activeSession.expectedOrigin = msg.expectedOrigin
-        const tab = await resolveBoundTab({
-            targetOrigin: activeSession.expectedOrigin,
-            allowAutoBindExisting: Boolean(msg.allowAutoBindExisting)
-        })
-        if (!tab) {
-            const fail = { type: 'insert_result', requestId, ok: false, reason: 'no_bound_tab' }
-            postToDesktop(fail)
-            return
-        }
-        if (!isUrlAllowedForSession(tab.url)) {
-            const fail = {
-                type: 'insert_result',
-                requestId,
-                ok: false,
-                reason: 'untrusted_or_changed_origin',
-                actualUrl: tab.url
-            }
-            postToDesktop(fail)
-            return
-        }
-
-        if (msg.allowGenericFallback) {
-            await ensureCustomScriptInjected(tab.id, tab.url)
-        }
-
+        const tabId = msg.tabId ?? (msg.bookId === activeSession.bookId ? activeSession.tabId : null)
+        const origin = msg.expectedOrigin
+        const providerId = msg.providerId
         const rules = await loadRulesInBackground()
-        const effProviderId = msg.providerId || activeSession.providerId
-        const providerSpec = (effProviderId && effProviderId !== 'custom')
-            ? (rules.providers?.[effProviderId] || null)
-            : null
-
-        try {
-            const res = await chrome.tabs.sendMessage(tab.id, {
-                type: 'LL_INSERT_REF',
-                requestId,
-                expectedProviderId: msg.providerId,
-                providerId: effProviderId,
-                providerSpec,
-                genericRules: rules.generic || null,
-                promptText: msg.promptText,
-                verifySnippet: msg.verifySnippet,
-                allowGenericFallback: Boolean(msg.allowGenericFallback || activeSession.allowGenericFallback),
-                compactMode: msg.compactMode ?? activeSession.compactMode,
-                collapseSidebar: msg.collapseSidebar ?? activeSession.collapseSidebar
-            })
-            if (msg.compactMode ?? activeSession.compactMode) {
-                await applyTabCompactStyle(tab.id, true, effProviderId, activeSession.collapseSidebar, rules)
-                await applyTabZoom(tab.id, msg.zoomPercent || activeSession.zoomPercent, true)
+        const providerSpec = rules.providers?.[providerId] || null
+        const mayInject = Boolean(providerSpec || msg.allowGenericFallback)
+        const deadline = Math.min(Number(msg.deadline) || Date.now() + 8000, Date.now() + 8500)
+        let result = { ok: false, reason: 'page_loading_timeout' }
+        let tab = null
+        let injected = false
+        while (Date.now() < deadline) {
+            tab = await findTab(tabId)
+            if (activeSession.tabId !== tabId || activeSession.bookId !== (msg.bookId ?? null)) {
+                result = { ok: false, reason: 'no_bound_tab' }
+                break
             }
-            const out = {
-                type: 'insert_result',
-                requestId,
-                ok: Boolean(res?.ok),
-                method: res?.method || 'none',
-                reason: res?.reason || '',
-                tabId: tab.id,
-                windowId: tab.windowId,
-                url: res?.url || tab.url,
-                title: res?.title || tab.title || ''
+            if (!tab) { result = { ok: false, reason: 'no_bound_tab' }; break }
+            const expected = originsEquivalent(candidateOrigin(tab), origin)
+            if (!expected && (tab.url?.startsWith('https://') || tab.status === 'complete')) {
+                result = { ok: false, reason: 'untrusted_or_changed_origin' }
+                break
             }
-            recentRequestResults.set(requestId, out)
-            if (recentRequestResults.size > MAX_RECENT_RESULTS) {
-                const firstKey = recentRequestResults.keys().next().value
-                recentRequestResults.delete(firstKey)
+            if (expected && originsEquivalent(originFromUrl(tab.url), origin)) {
+                try {
+                    result = await chrome.tabs.sendMessage(tab.id, {
+                        type: 'LL_INSERT_REF', requestId, expectedOrigin: origin, deadline, providerId, providerSpec,
+                        genericRules: rules.generic, promptText: msg.promptText, verifySnippet: msg.verifySnippet,
+                        allowGenericFallback: Boolean(msg.allowGenericFallback)
+                    }, { frameId: 0 }) || { ok: false, reason: 'insert_unverified' }
+                    if (result.ok || result.reason !== 'editor_not_found') break
+                } catch (error) {
+                    // A closed channel may already have delivered the quote. Only retry a missing receiver.
+                    if (!/receiving end does not exist/i.test(error?.message || '')) {
+                        result = { ok: false, reason: 'insert_unverified' }
+                        break
+                    }
+                    result = { ok: false, reason: 'page_loading_timeout' }
+                    if (!injected && mayInject && tab.status === 'complete') {
+                        injected = true
+                        const allowed = await ensureCustomScriptInjected(tab.id, tab.url)
+                        if (!allowed && !providerSpec) { result.reason = 'custom_permission_required'; break }
+                    }
+                }
             }
-            postToDesktop(out)
-        } catch (err) {
-            postToDesktop({
-                type: 'insert_result',
-                requestId,
-                ok: false,
-                reason: 'tab_message_failed',
-                error: err?.message || String(err)
-            })
+            await new Promise(resolve => setTimeout(resolve, 160))
         }
-    }
-}
-
-async function pollRelayOnce() {
-    if (!activeSession.relayPort || !activeSession.pairingToken) return
-    try {
-        const resp = await fetch(`http://127.0.0.1:${activeSession.relayPort}/pull`, {
-            headers: { 'X-Linden-Token': activeSession.pairingToken }
-        })
-        if (!resp.ok) return
-        const payload = await resp.json()
-        if (Array.isArray(payload?.commands)) {
-            for (const cmd of payload.commands) {
-                await handleDesktopCommand(cmd)
-            }
-        }
-    } catch (_) {}
-}
-
-function refreshRelayLoop() {
-    if (relayTimer) {
-        clearInterval(relayTimer)
-        relayTimer = null
-    }
-    if (activeSession.relayPort && activeSession.pairingToken && !nativePort) {
-        relayTimer = setInterval(pollRelayOnce, 1200)
+        const focused = result.ok && tab ? await focusTab(tab) : false
+        const out = { ...result, type: 'insert_result', requestId, focused, tabId: tab?.id,
+            windowId: tab?.windowId, url: result.url || tab?.url, title: result.title || tab?.title }
+        recentRequestResults.set(requestId, out)
+        if (recentRequestResults.size > MAX_RECENT_RESULTS) recentRequestResults.delete(recentRequestResults.keys().next().value)
+        postToDesktop(out)
     }
 }
 
@@ -579,7 +533,7 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (!msg || typeof msg !== 'object') return false
     if (msg.type === 'POPUP_GET_STATE') {
-        if (!nativePort) connectNative()
+        if (!nativePort && !reconnectTimer) connectNative()
         sendResponse({
             extensionId: chrome.runtime.id,
             nativeStatus,
@@ -597,8 +551,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     }
     if (msg.type === 'POPUP_BIND_ACTIVE_TAB') {
         chrome.tabs.query({ active: true, currentWindow: true }).then(async ([tab]) => {
-            if (!tab || !tab.url?.startsWith('https://')) {
-                sendResponse({ ok: false, reason: 'not_https' })
+            if (!tab || !isUrlAllowedForSession(tab.url)) {
+                sendResponse({ ok: false, reason: 'unexpected_site' })
                 return
             }
             activeSession.tabId = tab.id
@@ -614,7 +568,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
                 title: tab.title || ''
             })
             sendResponse({ ok: true, tabId: tab.id, url: tab.url })
-        })
+        }).catch(() => sendResponse({ ok: false, reason: 'tab_unavailable' }))
         return true
     }
     if (msg.type === 'POPUP_UPDATE_PREFS') {
@@ -622,11 +576,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
             if (msg.compactMode !== undefined) activeSession.compactMode = Boolean(msg.compactMode)
             if (msg.zoomPercent !== undefined) activeSession.zoomPercent = Number(msg.zoomPercent) || 100
             if (msg.allowContextMenu !== undefined) activeSession.allowContextMenu = Boolean(msg.allowContextMenu)
-            if (msg.relayPort !== undefined) activeSession.relayPort = msg.relayPort ? Number(msg.relayPort) : null
-            if (msg.pairingToken !== undefined) activeSession.pairingToken = String(msg.pairingToken || '').trim()
             await saveState()
             syncContextMenu()
-            refreshRelayLoop()
             if (activeSession.tabId != null) {
                 await applyTabCompactStyle(activeSession.tabId, activeSession.compactMode, activeSession.providerId, activeSession.collapseSidebar)
                 await applyTabZoom(activeSession.tabId, activeSession.zoomPercent, activeSession.compactMode)
@@ -641,5 +592,4 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 loadState().then(() => {
     connectNative()
     syncContextMenu()
-    refreshRelayLoop()
 })

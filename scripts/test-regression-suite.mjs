@@ -5170,7 +5170,7 @@ await runAsyncTest('U17: PdfViewport touch long-press selects word and drag exte
     }
 })
 
-await runAsyncTest('U19: ReadingReference v2, Dictionary context explain, External Companion Level C fallback, and SIWC config work cleanly', async () => {
+await runAsyncTest('U19: Reading references, dictionary context, extension-only AI delivery, and SIWC config', async () => {
     const {
         createReferenceSnapshot,
         extractEnclosingSentenceContext,
@@ -5229,47 +5229,86 @@ await runAsyncTest('U19: ReadingReference v2, Dictionary context explain, Extern
 
     const prevLs = globalThis.localStorage
     const prevWin = globalThis.window
+    const prevTauri = globalThis.__TAURI__
     const mem = new Map()
     globalThis.localStorage = {
         getItem: k => mem.get(k) ?? null,
         setItem: (k, v) => mem.set(k, String(v)),
         removeItem: k => mem.delete(k)
     }
-    globalThis.window = { open() {}, innerWidth: 1280 }
+    globalThis.window = { open() { throw new Error('Unexpected browser popup') }, innerWidth: 1280 }
     try {
         saveCompanionConfig({ companionMode: 'external', providerId: 'gemini' })
         await saveAiConfig({ authMode: 'siwc', siwcModel: 'gpt-5-codex' })
         assert.strictEqual(getAiConfig().authMode, 'siwc')
 
-        let copiedPayload = ''
-        const toasts = []
+        const extensionId = 'a'.repeat(32)
+        const status = { nativeConnected: true, nativeExtensionId: extensionId, nativeExtensionVersion: '1.0.1', edgeManifestRegistered: true }
+        const calls = []
+        globalThis.__TAURI__ = { core: { async invoke(command, args) {
+            calls.push({ command, args })
+            if (command === 'companion_start_bridge') return status
+            if (args?.command?.type === 'open_or_bind_tab') {
+                return { ok: true, tabId: 42, url: 'https://gemini.google.com/app', title: 'Gemini', focused: false }
+            }
+            if (args?.command?.type === 'insert_reference') return { ok: true, method: 'adapter', focused: true }
+            throw new Error(`Unexpected IPC: ${command}`)
+        } } }
+        let setup
         const mgr = new ExternalAiCompanionManager({
             currentBookId: 'b_ephem',
             currentBookData: { id: 'b_ephem', title: 'Dawn Essays' },
-            dialogs: { showToast(m) { toasts.push(m) } }
+            appearance: { openCompanionExtWizard(options) { setup = options } }
         })
-        mgr._copyTextSafe = async (txt) => { copiedPayload = txt; return true }
 
-        const delivery = await mgr.sendReference({
+        const selection = {
             text: 'ephemeral',
             cfi: 'epubcfi(/6/4!/4/2:10)',
             sentenceContext: sentence,
-            chapterOrPage: 'Ch. 1'
-        }, { isWordContext: true })
-        assert.strictEqual(delivery.ok, true)
-        assert.strictEqual(delivery.fallback, 'clipboard')
-        assert.ok(copiedPayload.includes('ephemeral') && copiedPayload.includes('Dawn Essays'))
+            chapterOrPage: 'Ch. 1',
+            highlightId: 'saved-highlight'
+        }
+        assert.deepEqual(await mgr.sendReference(selection), { ok: false, reason: 'setup_required' })
+        assert.equal(setup.reason, 'setup_required')
+        assert.equal(calls.length, 0, 'No transport, clipboard, or tab request without a configured extension')
+
+        saveCompanionConfig({ extensionId, autoDock: false })
+        status.nativeHostNeedsRegistration = true
+        assert.equal((await mgr.sendReference(selection)).reason, 'registration_outdated')
+        status.nativeHostNeedsRegistration = false
+        status.nativeExtensionVersion = '1.0.0'
+        assert.equal((await mgr.sendReference(selection)).reason, 'extension_update_required')
+        status.nativeExtensionVersion = '1.0.1'
+        status.nativeConnected = false
+        assert.equal((await mgr.sendReference(selection)).reason, 'bridge_offline')
+        const retry = setup.onReady
+        status.nativeConnected = true
+        mgr.app.currentBookId = 'other_book'
+        const beforeRetry = calls.length
+        await retry()
+        assert.equal(calls.length, beforeRetry, 'A wizard must not send an old book reference after navigation')
+
+        mgr.app.currentBookId = 'b_ephem'
+        const delivery = await mgr.sendReference(selection, { isWordContext: true })
+        assert.equal(delivery.ok, true)
+        const insert = calls.find(({ args }) => args?.command?.type === 'insert_reference').args.command
+        assert.equal(insert.tabId, 42)
+        assert.match(insert.promptText, /ephemeral/)
+        assert.match(insert.promptText, /Dawn Essays/)
 
         // Origin anchor remains addressable after switching current book
         mgr.app.currentBookId = 'other_book'
         const resolved = mgr.getReferenceById(delivery.referenceId)
         assert.strictEqual(resolved.bookId, 'b_ephem')
         assert.strictEqual(resolved.cfi, 'epubcfi(/6/4!/4/2:10)')
+        assert.strictEqual(resolved.highlightId, 'saved-highlight')
     } finally {
         if (prevLs === undefined) delete globalThis.localStorage
         else globalThis.localStorage = prevLs
         if (prevWin === undefined) delete globalThis.window
         else globalThis.window = prevWin
+        if (prevTauri === undefined) delete globalThis.__TAURI__
+        else globalThis.__TAURI__ = prevTauri
     }
 })
 

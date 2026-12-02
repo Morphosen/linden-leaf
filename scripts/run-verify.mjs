@@ -17,6 +17,7 @@ const steps = [
   { name: 'App Composition', args: ['scripts/test-app-composition.mjs'] },
   { name: 'Reader Search', args: ['scripts/test-reader-search.mjs'] },
   { name: 'Reader UX Fixes', args: ['scripts/test-reader-ux-fixes.mjs'] },
+  { name: 'Browser Companion', args: ['--test', 'scripts/test-browser-companion.mjs'] },
   { name: 'Android TTS', args: ['scripts/test-android-tts.mjs'] },
   { name: 'PDF / TTS / Rust Contracts', args: ['scripts/test-pdf-tts-rust-fixes.mjs'] },
   { name: 'Pre-beta Hardening', args: ['scripts/test-prebeta-hardening.mjs'] },

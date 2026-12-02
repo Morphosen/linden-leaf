@@ -10,7 +10,7 @@
     <header class="ll-ext-head">
       <div class="ll-ext-title">Linden Leaf 伴读扩展</div>
       <div class="ll-ext-head-actions">
-        <span id="ext-status-pill" class="ll-ext-pill">检测中…</span>
+        <span id="ext-status-pill" class="ll-ext-pill" role="status">检测中…</span>
         <button id="btn-reconnect-native" type="button" class="ll-ext-btn ll-ext-btn-mini" title="尝试重新连接 Linden Leaf 阅读器宿主">重连</button>
       </div>
     </header>
@@ -52,14 +52,6 @@
       </label>
     </section>
 
-    <details class="ll-ext-card">
-      <summary class="ll-ext-label">开发回退：本地配对端口（可选）</summary>
-      <div class="ll-ext-stack">
-        <input id="inp-relay-port" type="number" class="ll-ext-input" placeholder="端口 (如 18530)" />
-        <input id="inp-pairing-token" type="password" class="ll-ext-input" placeholder="配对密钥" />
-        <button id="btn-save-relay" type="button" class="ll-ext-btn">保存并重连</button>
-      </div>
-    </details>
   </main>
   <script type="module" src="popup.js"></script>
 </body>

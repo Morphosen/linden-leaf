@@ -83,6 +83,7 @@
   <link rel="stylesheet" href="./css/main.css"/>
   <link rel="stylesheet" href="./css/desktop-settings.css"/>
   <link rel="stylesheet" href="./css/desktop-ui.css"/>
+  <link rel="stylesheet" href="./css/reader-companion.css"/>
   <link rel="stylesheet" href="./css/opds-browser.css"/>
   <link rel="icon" type="image/png" href="./assets/icon.png"/>
   <link rel="manifest" href="./manifest.webmanifest"/>
@@ -918,10 +919,6 @@
             <span data-i18n="reader.peekBannerText">临时查阅 · 不计进度</span>
             <button type="button" id="btn-promote-peek" class="state-pill-btn" data-i18n="reader.peekPromoteBtn">转为正式阅读</button>
           </div>
-          <div id="epub-anchor-banner" class="reader-state-pill reader-state-pill--anchor" hidden>
-            <span id="epub-anchor-text" data-i18n="reader.anchorArmed">已锚定起点 — 请翻页后选择终点</span>
-            <button type="button" id="btn-cancel-epub-anchor" class="state-pill-btn" data-i18n="common.cancel">取消</button>
-          </div>
           <div id="reader-portal-banner" class="reader-state-pill reader-state-pill--portal" hidden>
             <span id="portal-banner-text" data-i18n="reader.portalArmed">传送门起点已就绪 — 点击目标高亮即可连接</span>
             <button type="button" id="btn-cancel-portal-arm" class="state-pill-btn" data-i18n="common.cancel">取消</button>
@@ -1046,15 +1043,16 @@
       </aside>
 
       <!-- Subtle Companion Floating Control Bar (shown only while External Browser AI is active) -->
-      <div id="companion-floating-bar" class="companion-floating-bar desktop-only" style="display: none;">
-        <span id="companion-bar-conn-dot" class="companion-conn-dot" title="窗口 + 剪贴板安全回退模式" data-i18n-title="companion.statusClipboardMode"></span>
-        <span id="companion-bar-provider-label" class="companion-bar-provider">ChatGPT</span>
+      <div id="companion-floating-bar" class="companion-floating-bar desktop-only" role="group" aria-label="浏览器 AI 伴读" data-i18n-aria-label="companion.firstRunExtTitle" style="display: none;">
+        <span id="companion-bar-provider-label" class="companion-bar-provider"></span>
+        <span class="companion-bar-connection"><span id="companion-bar-conn-dot" class="companion-conn-dot" aria-hidden="true"></span><span id="companion-bar-status" role="status"></span></span>
+        <button type="button" id="btn-companion-connection" class="companion-bar-btn is-primary" data-i18n="companion.extOpenWizardBtn" hidden>连接扩展</button>
         <button type="button" id="btn-companion-dock" class="companion-bar-btn" title="将外部 AI 窗口重新对齐到阅读器侧边" data-i18n-title="companion.barDockTitle" data-i18n="companion.barDockBtn">并排对齐</button>
         <button type="button" id="btn-companion-snap" class="companion-bar-btn active" title="开启或解除窗口松手磁吸（解除不丢引用）" data-i18n-title="companion.barSnapTitle" data-i18n="companion.barSnapBtn">磁吸</button>
         <button type="button" id="btn-companion-compact" class="companion-bar-btn active" title="切换伴读标签页可逆紧凑样式与缩放" data-i18n-title="companion.barCompactTitle" data-i18n="companion.barCompactBtn">紧凑</button>
         <button type="button" id="btn-companion-pick-win" class="companion-bar-btn" title="手动选择桌面已打开的浏览器或 AI 窗口进行并排" data-i18n-title="companion.barPickWinTitle" data-i18n="companion.barPickWinBtn">绑定窗口</button>
         <button type="button" id="btn-companion-save-back" class="companion-bar-btn is-primary" title="将复制的 AI 回答精确存回所选原文批注 (Alt+Shift+S)" data-i18n-title="companion.barSaveBackTitle" data-i18n="companion.barSaveBackBtn">保存剪贴板解释</button>
-        <button type="button" id="btn-companion-close-bar" class="btn-ai-close-action" title="收起伴读控制条并停用本地桥接" data-i18n-title="companion.barCloseTitle">✕</button>
+        <button type="button" id="btn-companion-close-bar" class="btn-ai-close-action" title="收起伴读控制条" data-i18n-title="companion.barCloseTitle" aria-label="收起伴读控制条" data-i18n-aria-label="companion.barCloseTitle">✕</button>
       </div>
 
       <!-- Floating PDF Zoom & Freehand Annotation Controller -->
@@ -1679,8 +1677,16 @@
               <p style="color: var(--text-muted); margin: 0; font-size: 0.73rem; line-height: 1.35;" data-i18n="companion.siwcQuotaNote">仅使用套餐包含额度，遇限流或耗尽时立即停止；不会继承网页聊天记忆或自动扣费。</p>
             </div>
             <div id="ai-external-wrap" class="desktop-only" style="display: none; border-top: 1px dashed var(--border-color); padding-top: 0.55rem; margin-top: 0.4rem; flex-direction: column; gap: 8px;">
-              <div style="font-weight: 600; font-size: 0.8rem;" data-i18n="companion.extTitle">外部 AI 浏览器伴读（自带 AI）</div>
-              <p style="color: var(--text-muted); margin: 0; font-size: 0.76rem; line-height: 1.4;" data-i18n="companion.extDesc">使用您自己的 Chrome / Edge 独立应用窗口并排伴读，选中引用一键直填（保留草稿，自行发送），不增加任何 API 费用。</p>
+              <div class="companion-bridge-card">
+                <div class="companion-wizard-actions">
+                  <strong data-i18n="companion.extBridgeTitle">使用浏览器伴读须连接扩展</strong>
+                  <span id="companion-bridge-status-badge" class="companion-bridge-status" role="status" data-i18n="companion.extBridgeSetup">请先加载扩展并注册当前安装。</span>
+                </div>
+                <div class="companion-wizard-actions">
+                  <button type="button" id="btn-open-companion-ext-wizard" class="btn-primary-action" data-i18n="companion.extOpenWizardBtn">连接扩展</button>
+                  <button type="button" id="btn-companion-launch-now" class="btn-secondary-action" data-i18n="companion.extLaunchNowBtn" disabled>打开浏览器伴读</button>
+                </div>
+              </div>
               <div class="control-row settings-row-pair">
                 <span class="control-label" data-i18n="companion.extProviderLabel">目标 AI 网站</span>
                 <select id="setting-companion-provider" class="leaf-modal-input">
@@ -1698,27 +1704,8 @@
                 </div>
                 <label class="control-row" style="gap: 6px; font-size: 0.75rem; cursor: pointer;">
                   <input type="checkbox" id="setting-companion-generic-insert" />
-                  <span data-i18n="companion.extGenericOptIn">试验性允许在自定义站点识别输入框（仍优先剪贴板兜底）</span>
+                  <span data-i18n="companion.extGenericOptIn">允许在自定义站点尝试识别输入框</span>
                 </label>
-              </div>
-              <div class="control-row settings-row-pair">
-                <span class="control-label" data-i18n="companion.extBrowserLabel">伴读浏览器</span>
-                <select id="setting-companion-browser" class="leaf-modal-input">
-                  <option value="auto" data-i18n="companion.extBrowserAuto">自动优先 Edge / Chrome</option>
-                  <option value="edge">Microsoft Edge</option>
-                  <option value="chrome">Google Chrome</option>
-                  <option value="brave">Brave</option>
-                  <option value="default" data-i18n="companion.extBrowserDefault">系统默认浏览器</option>
-                </select>
-              </div>
-              <div class="control-row settings-row-pair">
-                <span class="control-label" data-i18n="companion.extProfileLabel">浏览器账户 Profile</span>
-                <div style="display: flex; gap: 4px; flex: 1;">
-                  <select id="setting-companion-profile" class="leaf-modal-input" style="flex: 1;">
-                    <option value="Default">Default</option>
-                  </select>
-                  <button type="button" id="btn-companion-refresh-browsers" class="btn-secondary-action" style="padding: 3px 8px; font-size: 0.74rem;" data-i18n="companion.extProfileRefreshBtn">刷新检测</button>
-                </div>
               </div>
               <label class="control-row" style="gap: 6px; font-size: 0.77rem; cursor: pointer;">
                 <input type="checkbox" id="setting-companion-auto-dock" checked />
@@ -1750,16 +1737,6 @@
                   </label>
                 </div>
               </details>
-              <div class="companion-bridge-card">
-                <div style="display: flex; justify-content: space-between; align-items: center; gap: 6px; flex-wrap: wrap;">
-                  <span style="font-size: 0.76rem; font-weight: 600;" data-i18n="companion.extBridgeTitle">Native Messaging 扩展通信（可选增强）</span>
-                  <span id="companion-bridge-status-badge" class="settings-meta-chip" data-i18n="companion.extBridgeM0Only">基础模式（无扩展仍可并排+剪贴板）</span>
-                </div>
-                <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 4px;">
-                  <button type="button" id="btn-open-companion-ext-wizard" class="btn-secondary-action" style="padding: 4px 10px; font-size: 0.75rem;" data-i18n="companion.extOpenWizardBtn">配置自动填框扩展（3 步向导）…</button>
-                  <button type="button" id="btn-companion-launch-now" class="btn-primary-action" style="margin-left: auto; padding: 4px 10px; font-size: 0.75rem;" data-i18n="companion.extLaunchNowBtn">立即打开并排伴读</button>
-                </div>
-              </div>
             </div>
           </div>
 
@@ -2460,9 +2437,6 @@
       <div class="color-dot color-pink" data-color="#f472b6" title="珊瑚粉" data-i18n-title="readerToolbar.hlPink"></div>
       <div class="color-dot color-purple" data-color="#a855f7" title="丁香紫" data-i18n-title="notes.colorPurple"></div>
       <div class="popup-divider"></div>
-      <button id="popup-anchor-start" type="button" class="btn-tool" style="width: 28px; height: 28px;" title="锚定跨页起点" data-i18n-title="readerToolbar.anchorStart">
-        <svg class="icon icon-sm" viewBox="0 0 24 24"><circle cx="12" cy="5" r="3"/><line x1="12" y1="8" x2="12" y2="21"/><path d="M5 12H2a10 10 0 0 0 20 0h-3"/></svg>
-      </button>
       <button id="popup-note" type="button" class="btn-tool" style="width: 28px; height: 28px;" title="写想法/笔记" data-i18n-title="readerToolbar.addNote">
         <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
       </button>
@@ -2565,6 +2539,7 @@
       <button id="hl-action-copy" type="button" class="btn-tool" style="width: 28px; height: 28px;" title="复制划线文本" data-i18n-title="readerToolbar.copyHl">
         <svg class="icon icon-sm" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
       </button>
+      <button id="hl-action-ai" type="button" class="btn-tool hl-action-ai" title="问 AI" aria-label="问 AI" data-i18n-title="readerToolbar.aiAsk" data-i18n-aria-label="readerToolbar.aiAsk"><svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5Z"/></svg></button>
       <button id="hl-action-share" type="button" class="btn-tool" style="width: 28px; height: 28px; color: var(--accent-purple);" title="生成精美书摘图片 (可一键复制到剪贴板)" data-i18n-title="readerToolbar.shareQuote">
         <svg class="icon icon-sm" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
       </button>
@@ -3380,17 +3355,17 @@
   </div>
 
   <!-- Modal: External AI Companion 3-Step Extension Setup Wizard (Desktop Only) -->
-  <div id="modal-companion-ext-wizard" class="global-modal-backdrop desktop-only" style="display: none; z-index: 100001;">
-    <div class="global-modal-card" style="max-width: 580px; width: 92vw; display: flex; flex-direction: column; gap: 12px;">
-      <div class="global-modal-header" style="display: flex; justify-content: space-between; align-items: center; padding-bottom: 0.65rem; border-bottom: 1px solid var(--border-color);">
-        <span class="global-modal-title modal-title-lg" data-i18n="companion.wizardTitle">配置外部 AI 自动填框扩展（3 步向导）</span>
+  <div id="modal-companion-ext-wizard" class="global-modal-backdrop companion-setup-backdrop desktop-only" style="display: none;">
+    <div class="global-modal-card companion-setup-card" role="dialog" aria-modal="true" aria-labelledby="companion-wizard-heading" aria-describedby="companion-wizard-desc">
+      <div class="global-modal-header companion-setup-header">
+        <h2 id="companion-wizard-heading" data-i18n="companion.wizardTitle">连接浏览器伴读</h2>
         <button type="button" id="btn-close-ext-wizard" class="footnote-popup-close" title="关闭" data-i18n-title="common.close" aria-label="关闭" data-i18n-aria-label="common.close">×</button>
       </div>
-      <p style="font-size: 0.8rem; color: var(--text-muted); margin: 0; line-height: 1.5;" data-i18n="companion.wizardDesc">无需扩展也已支持窗口并排 + 剪贴板引用；安装下方本地 MV3 扩展后，划词引用可直接写入 AI 输入框并保护原有草稿。</p>
+      <p id="companion-wizard-desc" class="companion-setup-intro" data-i18n="companion.wizardDesc">先安装并连接 Linden Leaf 扩展，才能从阅读器将引文填入浏览器的 AI 输入框。</p>
 
       <div class="companion-wizard-step">
-        <div class="companion-wizard-step-title" data-i18n="companion.wizardStep1Title">第 1 步：在 Chrome / Edge 加载扩展文件夹</div>
-        <p class="companion-wizard-step-desc" data-i18n="companion.wizardStep1Desc">打开浏览器扩展页并开启右上角「开发者模式」，点击「加载解压缩的扩展」，选择下面打开的文件夹。</p>
+        <h3 class="companion-wizard-step-title" data-i18n="companion.wizardStep1Title">1. 在 Edge 或 Chrome 加载扩展</h3>
+        <p class="companion-wizard-step-desc" data-i18n="companion.wizardStep1Desc">在实际使用的浏览器账户打开扩展页，开启「开发者模式」，点击「加载解压缩的扩展」，选择下方打开的文件夹。</p>
         <div class="companion-wizard-actions">
           <button type="button" id="btn-companion-open-ext-dir" class="btn-primary-action" data-i18n="companion.extOpenFolderBtn">打开扩展目录</button>
           <button type="button" id="btn-copy-edge-ext-url" class="btn-secondary-action" data-i18n="companion.wizardCopyEdgeUrl">复制 edge://extensions</button>
@@ -3399,64 +3374,60 @@
       </div>
 
       <div class="companion-wizard-step">
-        <div class="companion-wizard-step-title" data-i18n="companion.wizardStep2Title">第 2 步：注册本机 Native Messaging 宿主</div>
-        <p class="companion-wizard-step-desc" data-i18n="companion.wizardStep2Desc">从浏览器扩展卡片复制 32 位小写字母 ID 粘贴到下方，点击一键注册（仅写入当前用户注册表，无需管理员权限）。</p>
+        <h3 class="companion-wizard-step-title" data-i18n="companion.wizardStep2Title">2. 将扩展连接到当前安装</h3>
+        <p class="companion-wizard-step-desc" data-i18n="companion.wizardStep2Desc">从浏览器的扩展卡片复制扩展 ID，粘贴到下方。注册只对当前 Windows 用户生效。</p>
         <div class="companion-wizard-actions">
-          <input type="text" id="setting-companion-ext-id" class="leaf-modal-input" style="flex: 1; min-width: 220px;" placeholder="粘贴 Chrome/Edge 扩展 ID（32 位字母）" data-i18n-placeholder="companion.extIdPlaceholder" />
-          <button type="button" id="btn-companion-install-host" class="btn-primary-action" data-i18n="companion.extInstallHostBtn">一键注册宿主</button>
+          <input type="text" id="setting-companion-ext-id" class="leaf-modal-input" maxlength="32" autocomplete="off" spellcheck="false" placeholder="扩展 ID（32 位字母）" aria-label="扩展 ID（32 位字母）" data-i18n-placeholder="companion.extIdPlaceholder" data-i18n-aria-label="companion.extIdPlaceholder" />
+          <button type="button" id="btn-companion-install-host" class="btn-primary-action" data-i18n="companion.extInstallHostBtn">注册当前安装</button>
           <button type="button" id="btn-companion-uninstall-host" class="btn-secondary-action" data-i18n="companion.extUninstallHostBtn">移除注册</button>
         </div>
       </div>
 
       <div class="companion-wizard-step">
-        <div class="companion-wizard-step-title" data-i18n="companion.wizardStep3Title">第 3 步：连接状态检查</div>
-        <div class="companion-wizard-actions" style="justify-content: space-between;">
-          <span id="wizard-bridge-status-text" class="settings-meta-chip" data-i18n="companion.extBridgeM0Only">基础模式（无扩展仍可并排+剪贴板）</span>
+        <h3 class="companion-wizard-step-title" data-i18n="companion.wizardStep3Title">3. 检查连接</h3>
+        <p class="companion-wizard-step-desc" data-i18n="companion.wizardStep3Desc">在浏览器点击 Linden Leaf 扩展图标，选择「重连」，再检查连接。</p>
+        <div class="companion-wizard-actions">
+          <span id="wizard-bridge-status-text" class="companion-bridge-status" role="status" data-i18n="companion.extBridgeSetup">请先加载扩展并注册当前安装。</span>
           <button type="button" id="btn-wizard-retest-bridge" class="btn-secondary-action" data-i18n="companion.wizardRetestBtn">检测连接</button>
         </div>
       </div>
 
-      <div style="display: flex; justify-content: flex-end; padding-top: 6px; border-top: 1px solid var(--border-color);">
-        <button type="button" id="btn-wizard-done" class="btn-primary-action" data-i18n="companion.wizardDoneBtn">完成</button>
+      <div class="companion-setup-footer">
+        <button type="button" id="btn-wizard-done" class="btn-primary-action" data-i18n="companion.wizardDoneBtn" disabled>完成</button>
       </div>
     </div>
   </div>
 
   <!-- Modal: Just-in-Time First-Run AI Mode Chooser (Desktop Only) -->
-  <div id="modal-ai-first-run" class="global-modal-backdrop desktop-only" style="display: none; z-index: 100001;">
-    <div class="global-modal-card" style="max-width: 620px; width: 92vw; display: flex; flex-direction: column; gap: 12px;">
-      <div class="global-modal-header" style="display: flex; justify-content: space-between; align-items: center; padding-bottom: 0.65rem; border-bottom: 1px solid var(--border-color);">
-        <span class="global-modal-title modal-title-lg" data-i18n="companion.firstRunTitle">选择你的 AI 伴读方式</span>
+  <div id="modal-ai-first-run" class="global-modal-backdrop companion-setup-backdrop desktop-only" style="display: none;">
+    <div class="global-modal-card companion-setup-card companion-chooser-card" role="dialog" aria-modal="true" aria-labelledby="companion-chooser-heading">
+      <div class="global-modal-header companion-setup-header">
+        <h2 id="companion-chooser-heading" data-i18n="companion.firstRunTitle">选择 AI 伴读方式</h2>
         <button type="button" id="btn-close-ai-first-run" class="footnote-popup-close" title="关闭" data-i18n-title="common.close" aria-label="关闭" data-i18n-aria-label="common.close">×</button>
       </div>
-      <p style="font-size: 0.8rem; color: var(--text-muted); margin: 0; line-height: 1.5;" data-i18n="companion.firstRunDesc">Linden Leaf 支持直接并排复用你自己的 AI 网页（免 API 费），也支持内置自配 API 侧栏。以后可在「设置 → 语音与助手」随时切换。</p>
+      <p class="companion-setup-intro" data-i18n="companion.firstRunDesc">可以在「设置 → 语音与助手」切换伴读方式。</p>
 
       <div class="ai-first-run-grid">
-        <div class="ai-first-run-card is-recommended">
-          <div class="ai-first-run-card-head">
-            <span class="ai-first-run-badge" data-i18n="companion.firstRunExtBadge">零额外费用 · 推荐</span>
-            <h4 class="ai-first-run-card-title" data-i18n="companion.firstRunExtTitle">外部浏览器 AI 伴读</h4>
-          </div>
-          <p class="ai-first-run-card-desc" data-i18n="companion.firstRunExtDesc">在右侧打开轻量浏览器应用窗，自动带出处复制到剪贴板（安装扩展后可直填输入框），保留草稿、自行发送，继续用你已有会员或免费额度。</p>
+        <div class="ai-first-run-card">
+          <h3 class="ai-first-run-card-title" data-i18n="companion.firstRunExtTitle">浏览器 AI 伴读</h3>
+          <p class="ai-first-run-card-desc" data-i18n="companion.firstRunExtDesc">须在 Edge 或 Chrome 安装并连接 Linden Leaf 扩展。引文会填入 AI 输入框，供你查看后发送。</p>
           <div class="ai-provider-chips" role="group">
             <button type="button" class="ai-provider-chip active" data-first-run-provider="chatgpt">ChatGPT</button>
             <button type="button" class="ai-provider-chip" data-first-run-provider="gemini">Gemini</button>
             <button type="button" class="ai-provider-chip" data-first-run-provider="aistudio">Google AI Studio</button>
             <button type="button" class="ai-provider-chip" data-first-run-provider="deepseek">DeepSeek</button>
           </div>
-          <button type="button" id="btn-ai-first-use-external" class="btn-primary-action" style="margin-top: auto;" data-i18n="companion.firstRunExtLaunchBtn">立即并排开启</button>
+          <button type="button" id="btn-ai-first-use-external" class="btn-primary-action" data-i18n="companion.firstRunExtLaunchBtn">安装并连接扩展</button>
         </div>
 
         <div class="ai-first-run-card">
-          <div class="ai-first-run-card-head">
-            <h4 class="ai-first-run-card-title" data-i18n="companion.firstRunApiTitle">内置自配 API 助手</h4>
-          </div>
+          <h3 class="ai-first-run-card-title" data-i18n="companion.firstRunApiTitle">内置自配 API 助手</h3>
           <p class="ai-first-run-card-desc" data-i18n="companion.firstRunApiDesc">填入自己的 OpenAI 兼容 API Key，直接在阅读器侧栏问答，并可使用 EPUB / TXT 整章双语翻译。</p>
-          <button type="button" id="btn-ai-first-use-api" class="btn-secondary-action" style="margin-top: auto;" data-i18n="companion.firstRunApiConfigBtn">去配置 API Key</button>
+          <button type="button" id="btn-ai-first-use-api" class="btn-secondary-action" data-i18n="companion.firstRunApiConfigBtn">去配置 API Key</button>
         </div>
       </div>
 
-      <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; padding-top: 6px; border-top: 1px solid var(--border-color);">
+      <div class="companion-setup-footer">
         <button type="button" id="btn-ai-first-use-siwc" class="btn-text-mini" data-i18n="companion.firstRunSiwcLink">使用官方 ChatGPT 套餐直连 (实验)</button>
         <button type="button" id="btn-ai-first-use-skip" class="btn-text-mini" data-i18n="companion.firstRunSkipBtn">暂不配置，先打开侧栏</button>
       </div>
@@ -3721,11 +3692,11 @@
   <dialog id="opds-dialog" class="opds-dialog" aria-labelledby="opds-heading">
     <header class="opds-heading">
       <h2 id="opds-heading" data-i18n="opds.title">OPDS 书源</h2>
-      <form method="dialog"><button class="btn-secondary-action" data-i18n="opds.close">关闭</button></form>
+      <form method="dialog"><button class="footnote-popup-close" aria-label="关闭" data-i18n-aria-label="opds.close">×</button></form>
     </header>
     <form class="opds-form">
       <button type="button" class="btn-secondary-action opds-back" disabled data-i18n="opds.back">返回</button>
-      <input class="opds-address" type="url" required autocomplete="off" placeholder="https://…" aria-label="书源地址" data-i18n-aria-label="opds.address"/>
+      <input class="opds-address leaf-modal-input" type="url" required autofocus autocomplete="off" placeholder="https://…" aria-label="书源地址" data-i18n-aria-label="opds.address"/>
       <button class="btn-primary-action" type="submit" data-i18n="opds.open">打开</button>
     </form>
     <p class="opds-status" role="status" aria-live="polite"></p>

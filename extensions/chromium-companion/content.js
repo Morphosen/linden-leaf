@@ -27,7 +27,7 @@
     }
     let _isComposing = false
     let _sidebarCollapsedOnce = false
-    const _processedRequestIds = new Set()
+    const _insertions = new Map()
 
     document.addEventListener('compositionstart', () => { _isComposing = true }, true)
     document.addEventListener('compositionend', () => { _isComposing = false }, true)
@@ -41,15 +41,10 @@
         return null
     }
 
-    function recordProcessedRequest(reqId) {
-        if (!reqId) return false
-        if (_processedRequestIds.has(reqId)) return true
-        _processedRequestIds.add(reqId)
-        if (_processedRequestIds.size > 64) {
-            const first = _processedRequestIds.values().next().value
-            if (first !== undefined) _processedRequestIds.delete(first)
-        }
-        return false
+    function matchesExpectedOrigin(expectedOrigin) {
+        if (expectedOrigin === location.origin) return true
+        const aliases = ['https://chatgpt.com', 'https://chat.openai.com']
+        return aliases.includes(expectedOrigin) && aliases.includes(location.origin)
     }
 
     function isElementVisible(el) {
@@ -133,7 +128,8 @@
     }
 
     function setTextareaValueReactSafe(el, nextValue) {
-        const proto = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')
+        const elementProto = el.tagName === 'INPUT' ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype
+        const proto = Object.getOwnPropertyDescriptor(elementProto, 'value')
         if (proto && typeof proto.set === 'function') {
             proto.set.call(el, nextValue)
         } else {
@@ -154,7 +150,7 @@
     }
 
     function waitForFrameworkReconcile() {
-        return new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 35)))
+        return new Promise(resolve => setTimeout(resolve, 50))
     }
 
     async function insertDraftPreservingText(el, promptText, expectedVerifySnippet) {
@@ -169,9 +165,10 @@
         const textToAppend = `${separator}${cleanPrompt}\n\n`
         const verifyProbe = String(expectedVerifySnippet || cleanPrompt).trim().slice(0, 24)
 
+        const draftPrefix = beforeText.trimEnd()
         const didLand = () => {
             const after = readEditorText(el)
-            return verifyProbe ? after.includes(verifyProbe) : (after.length > beforeText.length)
+            return after !== beforeText && after.startsWith(draftPrefix) && after.slice(draftPrefix.length).includes(verifyProbe)
         }
 
         el.focus({ preventScroll: false })
@@ -198,7 +195,7 @@
             }
 
             // 2. Fallback: synthetic ClipboardEvent('paste') for Quill/Gemini & strict Slate/ProseMirror builds
-            if (!didLand()) {
+            if (!didLand() && readEditorText(el) === beforeText && !_isComposing) {
                 moveCaretToEnd(el)
                 try {
                     const dt = new DataTransfer()
@@ -214,7 +211,7 @@
             }
 
             // 3. Final DOM fallback if editor ignored both execCommand and synthetic paste
-            if (!didLand()) {
+            if (!didLand() && readEditorText(el) === beforeText && !_isComposing) {
                 moveCaretToEnd(el)
                 const lines = textToAppend.split('\n')
                 for (let i = 0; i < lines.length; i++) {
@@ -285,14 +282,17 @@
                     sendResponse({ ok: false, reason: 'ime_composing' })
                     return
                 }
-                if (msg.requestId && recordProcessedRequest(msg.requestId)) {
-                    sendResponse({ ok: true, duplicateIgnored: true, method: 'dedup' })
+                if (msg.deadline && Date.now() >= msg.deadline) {
+                    sendResponse({ ok: false, reason: 'page_loading_timeout' })
                     return
                 }
-
                 const hostProviderId = resolveProviderIdFromHost()
-                if (msg.expectedProviderId && msg.expectedProviderId !== 'custom' && hostProviderId !== msg.expectedProviderId) {
-                    sendResponse({ ok: false, reason: 'provider_mismatch', actualHost: location.hostname })
+                if (!matchesExpectedOrigin(msg.expectedOrigin) || (msg.providerId !== 'custom' && hostProviderId !== msg.providerId)) {
+                    sendResponse({ ok: false, reason: 'untrusted_or_changed_origin' })
+                    return
+                }
+                if (msg.requestId && _insertions.has(msg.requestId)) {
+                    sendResponse(await _insertions.get(msg.requestId))
                     return
                 }
 
@@ -312,29 +312,19 @@
                     return
                 }
 
-                const effProviderId = msg.providerId || hostProviderId || 'custom'
-                if (msg.compactMode !== undefined) {
-                    applyCompactClasses(
-                        effProviderId,
-                        Boolean(msg.compactMode),
-                        Boolean(msg.collapseSidebar),
-                        providerSpec
-                    )
-                }
-
-                const res = await insertDraftPreservingText(
-                    picked.element,
-                    msg.promptText,
-                    msg.verifySnippet
-                )
-                sendResponse({
+                const insert = insertDraftPreservingText(picked.element, msg.promptText, msg.verifySnippet).then(res => ({
                     ...res,
                     method: picked.method,
-                    providerId: effProviderId,
+                    providerId: msg.providerId,
                     url: location.href,
                     title: document.title
-                })
-            })()
+                })).catch(() => ({ ok: false, reason: 'insert_unverified' }))
+                if (msg.requestId) {
+                    _insertions.set(msg.requestId, insert)
+                    if (_insertions.size > 64) _insertions.delete(_insertions.keys().next().value)
+                }
+                sendResponse(await insert)
+            })().catch(() => sendResponse({ ok: false, reason: 'insert_unverified' }))
             return true
         }
 

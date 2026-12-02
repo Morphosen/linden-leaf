@@ -115,6 +115,182 @@ const browserPage = String.raw`<!doctype html><body><script type="module">
         await loaded
         return iframe
     }
+    const paint = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+    async function checkRangeHandles() {
+        const { View } = await import('/reader/foliate-js-main/view.js')
+        const { EPUB } = await import('/reader/foliate-js-main/epub.js')
+        const { Overlayer } = await import('/reader/foliate-js-main/overlayer.js')
+        const { EpubRangeEditor, validateEditedHighlightRange } = await import('/reader/js/epub-range-editor.js')
+        const passage = 'Alpha beta gamma delta epsilon zeta. The next sentence follows.'
+        const files = {
+            'META-INF/container.xml': '<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0"><rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>',
+            'book.opf': '<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="id">fixture</dc:identifier><dc:title>Fixture</dc:title><dc:language>en</dc:language></metadata><manifest><item id="page" href="chapter.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="page"/></spine></package>',
+            'chapter.xhtml': '<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Fixture</title></head><body><p>' + passage + '</p></body></html>'
+        }
+        const epub = new EPUB({
+            loadText: async path => files[path],
+            loadBlob: async (path, type) => new Blob([files[path]], { type }),
+            getSize: path => files[path]?.length ?? 0
+        })
+        await epub.init()
+        const txt = new File([passage], 'range-fixture.txt', { type: 'text/plain' })
+        for (const [format, book] of [['EPUB', epub], ['TXT', txt]]) {
+            await progress('dragging ' + format + ' highlights in Foliate')
+            const view = new View()
+            view.style.cssText = 'display:block;width:460px;height:320px;'
+            document.body.prepend(view)
+            await view.open(book, { disableStreaming: true })
+            await view.init({})
+            await paint()
+            const section = view.renderer.getContents().find(item => item.doc?.body.textContent.includes(passage))
+            check(section?.overlayer, format + ' section did not mount its annotation layer')
+            const { doc, index, overlayer } = section
+            const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT)
+            let node
+            while ((node = walker.nextNode()) && !node.textContent.includes(passage)) {}
+            check(node, 'Missing fixture text')
+            const start = node.data.indexOf(passage)
+            const range = doc.createRange()
+            range.setStart(node, start + 6)
+            range.setEnd(node, start + 16)
+            const cfi = view.getCFI(index, range)
+            check(validateEditedHighlightRange(view, index, cfi, range), format + ' range did not round-trip through Foliate CFI')
+            const id = format + '-highlight'
+            view.addEventListener('draw-annotation', ({ detail }) => {
+                if (!detail.annotation.fail) detail.draw(Overlayer.underline, { color: '#da7756' })
+            })
+            check(await view.addAnnotation({ id, value: cfi }, false, { requireDraw: true }), 'Original highlight was not painted')
+            const mark = overlayer.element.lastElementChild
+            check(!await view.addAnnotation({ id, value: cfi, fail: true }, false, { requireDraw: true }), 'A failed redraw reported success')
+            check(mark.isConnected, 'A failed replacement erased the existing highlight')
+
+            let attempts = 0
+            let saveErrors = 0
+            let saved
+            const editor = new EpubRangeEditor({ onCommit: async edit => {
+                attempts++
+                saved = edit
+                return attempts > 1 && Boolean(await view.addAnnotation({ id, value: edit.newCfi }, false, { requireDraw: true }))
+            }, onSaveError: () => { saveErrors++ } })
+            editor.attach({ highlight: { id, cfi, text: range.toString() }, range, sectionIndex: index, foliateView: view })
+            const captured = editor._startHandle
+            const stationary = editor._endHandle
+            check(captured?.isConnected && stationary?.isConnected, 'Range handles did not mount')
+            const pointer = (type, x) => new PointerEvent(type, { bubbles: true, cancelable: true,
+                pointerId: 5, pointerType: 'mouse', clientX: x, clientY: 80, button: 0 })
+            const translated = doc.createElement('span')
+            translated.className = 'linden-bilingual-target'
+            translated.textContent = 'translation overlay'
+            doc.body.append(translated)
+            doc.caretPositionFromPoint = x => {
+                check(captured.style.pointerEvents === 'none' && stationary.style.pointerEvents === 'none', 'Handles intercepted caret hit-testing')
+                return x === 99 ? { offsetNode: translated.firstChild, offset: 4 }
+                    : { offsetNode: node, offset: start + x }
+            }
+            let docClicks = 0
+            doc.addEventListener('click', () => { docClicks++ })
+            captured.dispatchEvent(pointer('pointerdown', 6))
+            captured.dispatchEvent(pointer('pointermove', 23))
+            check(captured.dataset.handleRole === 'end' && stationary.dataset.handleRole === 'start', 'Crossing reversed pointer ownership')
+            captured.dispatchEvent(pointer('pointermove', 99))
+            check(editor._dragState.previewRange.endOffset === start + 23, 'The translation layer corrupted the preview')
+            captured.dispatchEvent(pointer('pointermove', 3))
+            check(captured.dataset.handleRole === 'start', 'Crossing back lost the captured handle')
+            captured.dispatchEvent(pointer('pointerup', 3))
+            node.parentElement.dispatchEvent(new PointerEvent('click', { bubbles: true, cancelable: true,
+                pointerId: 5, detail: 1, clientX: 3, clientY: 80 }))
+            await paint()
+            check(editor.isActive && docClicks === 0, 'A synthetic release click closed or retriggered the highlight')
+            check(saveErrors === 1 && attempts === 1, format + ' failed commit did not report exactly one save error')
+            check(editor.activeHighlight.cfi === cfi && overlayer.element.querySelector('g[fill="#da7756"] rect'),
+                format + ' failed saving discarded the original annotation')
+            captured.dispatchEvent(pointer('pointerdown', 6))
+            captured.dispatchEvent(pointer('pointerup', 23))
+            await paint()
+            check(attempts === 2 && saved?.newCfi !== cfi && editor.activeHighlight.cfi === saved?.newCfi &&
+                overlayer.element.querySelector('g[fill="#da7756"] rect'), format + ' valid edit was not committed and painted')
+            editor.hide()
+            view.close()
+            view.remove()
+        }
+    }
+    async function checkCompanionLayout(online) {
+        const doc = online.contentDocument
+        const win = online.contentWindow
+        online.style.cssText = 'width:610px;height:455px;'
+        await paint()
+        doc.documentElement.classList.remove('is-mobile-viewport')
+        const reader = doc.getElementById('reader-view')
+        reader.classList.add('active', 'is-pdf-mode')
+        reader.style.display = 'block'
+        const companion = doc.getElementById('companion-floating-bar')
+        companion.style.display = 'flex'
+        companion.classList.add('is-open')
+        doc.getElementById('companion-bar-provider-label').textContent = 'Google AI Studio'
+        doc.getElementById('companion-bar-status').textContent = 'Connected'
+        const toolbar = doc.getElementById('pdf-zoom-control-bar')
+        toolbar.style.display = 'flex'
+        const panel = doc.getElementById('pdf-more-tools-panel')
+        panel.hidden = false
+        const bounds = element => element.getBoundingClientRect()
+        const separated = (a, b) => a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom
+        const paper = () => win.getComputedStyle(doc.documentElement).getPropertyValue('--paper-raised').trim()
+        const probe = doc.createElement('div')
+        doc.body.append(probe)
+        for (const theme of ['light', 'dark']) {
+            doc.documentElement.dataset.theme = theme
+            probe.style.backgroundColor = paper()
+            const bar = bounds(companion)
+            check(bar.width > 0 && bar.right <= win.innerWidth, 'Companion controls overflow the narrow reader')
+            check(bounds(toolbar).width > 0 && bounds(panel).height > 0 && separated(bar, bounds(toolbar)) && separated(bar, bounds(panel)),
+                'Companion controls or PDF tools are out of place: ' + JSON.stringify([bar, bounds(toolbar), bounds(panel)]))
+            const wizard = doc.getElementById('modal-companion-ext-wizard')
+            wizard.style.display = 'flex'
+            wizard.classList.add('show')
+            const card = wizard.firstElementChild
+            check(doc.getElementById('btn-wizard-done').disabled, 'The wizard bypasses extension connection')
+            check(bounds(card).width <= win.innerWidth && bounds(card).height <= win.innerHeight && card.scrollWidth <= card.clientWidth + 1,
+                'The extension wizard overflows the narrow reader')
+            check(win.getComputedStyle(card).backgroundColor === win.getComputedStyle(probe).backgroundColor, 'The wizard did not use the paper theme')
+            check(win.getComputedStyle(doc.getElementById('companion-wizard-heading')).fontFamily.includes('Lora'), 'The wizard did not use the serif heading style')
+            wizard.style.display = 'none'
+            const opds = doc.getElementById('opds-dialog')
+            opds.showModal()
+            const catalog = bounds(opds)
+            check(Math.abs(catalog.left - (win.innerWidth - catalog.right)) < 2, 'The OPDS dialog is not centered')
+            check(win.getComputedStyle(opds).backgroundColor === win.getComputedStyle(probe).backgroundColor &&
+                win.getComputedStyle(doc.getElementById('opds-heading')).fontFamily.includes('Lora'), 'OPDS did not use the reading theme')
+            opds.close()
+        }
+        online.style.cssText = ''
+        companion.style.display = 'none'
+        doc.documentElement.removeAttribute('data-theme')
+        probe.remove()
+    }
+    async function checkDraftInsertion() {
+        await progress('inserting a quote into an isolated browser draft')
+        let receive
+        chrome.runtime = { onMessage: { addListener(callback) { receive = callback } } }
+        await import('/companion-content.js')
+        const editor = document.createElement('textarea')
+        editor.id = 'fixture-composer'
+        editor.value = 'Existing draft containing the same quotation'
+        document.body.prepend(editor)
+        const message = { type: 'LL_INSERT_REF', requestId: 'fixture', expectedOrigin: location.origin, providerId: 'custom',
+            providerSpec: { editorSelectors: ['#fixture-composer'] }, promptText: 'New quotation with its source',
+            verifySnippet: 'quotation', deadline: Date.now() + 3000 }
+        const send = command => new Promise(resolve => receive(command, {}, resolve))
+        check((await send({ ...message, expectedOrigin: 'https://other.example.test' })).ok === false, 'Cross-origin insertion proceeded')
+        editor.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }))
+        check((await send(message)).reason === 'ime_composing', 'Insertion interrupted IME composition')
+        editor.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }))
+        const before = editor.value
+        check((await send(message)).ok, 'The composer did not accept the quote')
+        const inserted = editor.value
+        check(inserted.startsWith(before) && inserted.includes('New quotation with its source'), 'The original draft or the new quote was lost')
+        check((await send(message)).ok && editor.value === inserted, 'Retry duplicated the quote')
+        editor.remove()
+    }
     try {
         await progress('opening the online bookshelf')
         const online = await frame('/reader/')
@@ -154,6 +330,10 @@ const browserPage = String.raw`<!doctype html><body><script type="module">
         await done
         check(imported.name === '_Safe_ ebook.epub' && imported.size === 4, 'Book did not reach standard import entry')
         dialog.close()
+        await checkRangeHandles()
+        await checkDraftInsertion()
+        await progress('checking narrow reader and theme layouts')
+        await checkCompanionLayout(online)
         await fetch('/go-offline', { method: 'POST' })
         await progress('reloading without the asset server')
         const offline = await frame('/reader/?offline=1')
@@ -173,7 +353,7 @@ const browserPage = String.raw`<!doctype html><body><script type="module">
     }
 </script>`
 
-test('Edge renders Atom OPDS, routes download to import, and reloads the built PWA without its server', {
+test('Edge renders OPDS, safely edits EPUB/TXT ranges, inserts companion drafts, and reloads the PWA offline', {
     skip: process.env.LINDEN_RUN_PHASE2_BROWSER !== '1'
 }, async () => {
     const browser = process.env.LINDEN_CHROMIUM_PATH || [
@@ -203,6 +383,9 @@ test('Edge renders Atom OPDS, routes download to import, and reloads the built P
         } else if (path === '/go-offline' && request.method === 'POST') {
             offline = true
             response.end('OK')
+        } else if (path === '/companion-content.js') {
+            response.setHeader('Content-Type', mime['.js'])
+            response.end(await readFile(new URL('../extensions/chromium-companion/content.js', import.meta.url)))
         } else if (path.startsWith('/reader/')) {
             if (offline) { response.destroy(); return }
             assetRequests++
