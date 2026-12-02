@@ -381,20 +381,30 @@ async function handleDesktopCommand(msg) {
         }
         let tab = await findCompanionTab(msg, expectedOrigin)
         const created = !tab
-        if (created) {
-            const windows = await chrome.windows.getAll({ windowTypes: ['normal'] })
-            const win = windows.find(window => window.focused) || windows[0]
-            tab = win ? await chrome.tabs.create({ windowId: win.id, url, active: true })
-                : (await chrome.windows.create({ type: 'normal', url, focused: true })).tabs?.[0]
+        let win = tab ? await chrome.windows.get(tab.windowId, { populate: true }).catch(() => null) : null
+        const createdWindow = win?.type !== 'popup' || win.tabs?.length !== 1
+        if (createdWindow) {
+            const destination = tab ? { tabId: tab.id, incognito: Boolean(tab.incognito) } : { url }
+            win = await chrome.windows.create({ ...destination, type: 'popup',
+                focused: msg.focusWindow !== false, width: 720, height: 700 }).catch(() => null)
+            tab = win?.tabs?.[0] || (tab && await findTab(tab.id))
         }
-        if (!tab) {
-            postToDesktop({ type: 'bind_result', requestId: msg.requestId, ok: false, reason: 'tab_create_failed' })
+        if (win?.type !== 'popup' || !Number.isInteger(tab?.id) || tab.windowId !== win.id) {
+            postToDesktop({ type: 'bind_result', requestId: msg.requestId, ok: false, reason: 'popup_unavailable' })
             return
         }
         if (activeSession.tabId != null && activeSession.tabId !== tab.id) {
             await restoreTabLayout(activeSession.tabId)
         }
+        if (msg.dock && win.state !== 'normal') {
+            await chrome.windows.update(win.id, { state: 'normal' }).catch(() => null)
+        }
         const focused = msg.focusWindow === false ? false : await focusTab(tab)
+        win = await chrome.windows.get(tab.windowId).catch(() => win)
+        const bounds = [win.left, win.top, win.width, win.height].every(Number.isSafeInteger)
+            ? { left: win.left, top: win.top, right: win.left + win.width, bottom: win.top + win.height }
+            : null
+        const openedUrl = originsEquivalent(candidateOrigin(tab), expectedOrigin) ? tab.pendingUrl || tab.url : url
         activeSession = { ...activeSession, bookId: msg.bookId ?? null, providerId: msg.providerId || 'chatgpt',
             expectedOrigin, tabId: tab.id, windowId: tab.windowId, compactMode: Boolean(msg.compactMode),
             collapseSidebar: Boolean(msg.collapseSidebar), zoomPercent: Number(msg.zoomPercent) || 100,
@@ -403,8 +413,8 @@ async function handleDesktopCommand(msg) {
         await saveState()
         syncContextMenu()
         postToDesktop({ type: 'bind_result', requestId: msg.requestId, ok: true, tabId: tab.id, windowId: tab.windowId,
-            url: tab.pendingUrl || tab.url || url, title: tab.title || '', focused, created })
-        if (!created && tab.status === 'complete') {
+            dedicated: true, bounds, createdWindow, url: openedUrl, title: tab.title || '', focused, created })
+        if (tab.status === 'complete') {
             await applyTabCompactStyle(tab.id, activeSession.compactMode, activeSession.providerId, activeSession.collapseSidebar)
             await applyTabZoom(tab.id, activeSession.zoomPercent, activeSession.compactMode)
         }

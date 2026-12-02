@@ -85,6 +85,20 @@ impl RectPx {
     }
 }
 
+#[cfg(any(windows, test))]
+fn browser_bounds_rank(frame: &RectPx, browser: &RectPx, dpi_scale: f64) -> u8 {
+    let near = |left: i32, right: i32| left.abs_diff(right) <= 6;
+    [1.0, dpi_scale.max(1.0)].into_iter().map(|scale| {
+        let pixels = |value: i32| (f64::from(value) / scale).round() as i32;
+        if !near(pixels(frame.width()), browser.width()) || !near(pixels(frame.height()), browser.height()) {
+            return 0;
+        }
+        let positioned = near(frame.left, browser.left) && near(frame.top, browser.top)
+            || near(pixels(frame.left), browser.left) && near(pixels(frame.top), browser.top);
+        if positioned { 2 } else { 1 }
+    }).max().unwrap_or(0)
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct SideBySidePlan {
@@ -553,7 +567,7 @@ mod win32 {
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::WindowsAndMessaging::{
         AllowSetForegroundWindow, DispatchMessageW, EnumWindows, GetClassNameW, GetMessageW, GetWindowRect,
-        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostQuitMessage,
+        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostQuitMessage,
         PostThreadMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, TranslateMessage, MSG,
         SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, WM_QUIT,
     };
@@ -931,13 +945,7 @@ mod win32 {
         }
         let mut title_buf = vec![0u16; 256];
         let title_len = GetWindowTextW(hwnd, &mut title_buf);
-        if title_len <= 0 {
-            return BOOL(1);
-        }
-        let title = String::from_utf16_lossy(&title_buf[..title_len as usize]).trim().to_string();
-        if title.is_empty() {
-            return BOOL(1);
-        }
+        let title = String::from_utf16_lossy(&title_buf[..title_len.max(0) as usize]).trim().to_string();
         let mut class_buf = vec![0u16; 128];
         let class_len = GetClassNameW(hwnd, &mut class_buf);
         let class_name = if class_len > 0 {
@@ -952,6 +960,9 @@ mod win32 {
         let proc_low = process_name.to_ascii_lowercase();
         let is_browser = class_name == "Chrome_WidgetWin_1"
             || matches!(proc_low.as_str(), "msedge.exe" | "chrome.exe" | "brave.exe" | "firefox.exe");
+        if title.is_empty() && !is_browser {
+            return BOOL(1);
+        }
 
         state.1.push(CandidateWindowInfo {
             hwnd: hwnd.0 as isize,
@@ -1029,6 +1040,37 @@ mod win32 {
         None
     }
 
+    pub fn browser_window_for_bounds(bounds: &RectPx, before: Option<&[isize]>, tab_title: &str) -> Option<isize> {
+        let mut best_rank = 0;
+        let mut best_window = None;
+        for window in list_candidate_windows() {
+            if window.class_name != "Chrome_WidgetWin_1"
+                || !matches!(window.process_name.to_ascii_lowercase().as_str(), "msedge.exe" | "chrome.exe" | "brave.exe" | "chromium.exe")
+                || before.is_some_and(|windows| windows.contains(&window.hwnd)) {
+                continue;
+            }
+            let hwnd = HWND(window.hwnd as *mut c_void);
+            let mut rect = RECT::default();
+            let scale = unsafe { f64::from(GetDpiForWindow(hwnd)) / 96.0 };
+            let mut rank = get_visual_rect(hwnd).map_or(0, |frame| browser_bounds_rank(&frame, bounds, scale));
+            if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() {
+                let outer = RectPx { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom };
+                rank = rank.max(browser_bounds_rank(&outer, bounds, scale));
+            }
+            let titled = !tab_title.is_empty() && (window.title == tab_title ||
+                window.title.strip_prefix(tab_title).is_some_and(|suffix| suffix.starts_with(" - ")));
+            if rank == 0 || rank == 1 && before.is_none() && !titled { continue; }
+            let rank = rank * 2 + u8::from(titled);
+            if rank > best_rank {
+                best_rank = rank;
+                best_window = Some(window.hwnd);
+            } else if rank == best_rank {
+                best_window = None;
+            }
+        }
+        best_window
+    }
+
     fn set_visual_rect(hwnd: HWND, target: &RectPx) -> Result<(), String> {
         unsafe {
             if !IsWindow(hwnd).as_bool() {
@@ -1095,8 +1137,13 @@ mod win32 {
         let (work, scale) = monitor_work_area_and_scale(reader_hwnd)
             .ok_or_else(|| "Unable to query monitor work area".to_string())?;
         let plan = compute_side_by_side_layout(work, scale, ratio, placement, compact_reader);
-        set_visual_rect(reader_hwnd, &plan.reader_visual)?;
+        for hwnd in [reader_hwnd, companion_hwnd] {
+            if unsafe { IsZoomed(hwnd).as_bool() } {
+                unsafe { let _ = ShowWindow(hwnd, SW_RESTORE); }
+            }
+        }
         set_visual_rect(companion_hwnd, &plan.companion_visual)?;
+        set_visual_rect(reader_hwnd, &plan.reader_visual)?;
         Ok((plan.tight_screen, plan.logical_work_width))
     }
 
@@ -1249,46 +1296,6 @@ mod win32 {
             process_name: found.as_ref().map(|w| w.process_name.clone()),
             error: None,
         })
-    }
-
-    pub fn dock_new_browser_window_blocking(
-        reader_hwnd_val: isize,
-        before_hwnds: Vec<isize>,
-        placement: String,
-        ratio: f64,
-        compact_reader: bool,
-    ) -> LaunchCompanionResult {
-        let before_set: std::collections::HashSet<isize> = before_hwnds.into_iter().collect();
-        let mut found: Option<CandidateWindowInfo> = None;
-        for _ in 0..16 {
-            let after = list_candidate_windows();
-            if let Some(new_win) = after.into_iter().find(|w| w.is_browser && !before_set.contains(&w.hwnd)) {
-                found = Some(new_win);
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        let mut docked = false;
-        let mut tight = false;
-        if let Some(ref win) = found {
-            if reader_hwnd_val != 0 {
-                if let Ok((t, _)) = dock_windows_side_by_side(reader_hwnd_val, win.hwnd, &placement, ratio, compact_reader) {
-                    docked = true;
-                    tight = t;
-                }
-            }
-        }
-        LaunchCompanionResult {
-            ok: found.is_some(),
-            hwnd: found.as_ref().map(|w| w.hwnd),
-            launched: false,
-            window_found: found.is_some(),
-            docked,
-            tight_screen: tight,
-            fallback_default_browser: false,
-            process_name: found.as_ref().map(|w| w.process_name.clone()),
-            error: None,
-        }
     }
 
     unsafe extern "system" fn companion_movesizeend_cb(
@@ -1545,25 +1552,6 @@ mod win32 {
             error: None,
         })
     }
-    pub fn dock_new_browser_window_blocking(
-        _reader_hwnd_val: isize,
-        _before_hwnds: Vec<isize>,
-        _placement: String,
-        _ratio: f64,
-        _compact_reader: bool,
-    ) -> LaunchCompanionResult {
-        LaunchCompanionResult {
-            ok: false,
-            hwnd: None,
-            launched: false,
-            window_found: false,
-            docked: false,
-            tight_screen: false,
-            fallback_default_browser: false,
-            process_name: None,
-            error: Some("Window docking is only supported on Windows desktop".to_string()),
-        }
-    }
     pub fn update_snap_watcher(
         _app: Option<&tauri::AppHandle>,
         _reader_hwnd: isize,
@@ -1701,18 +1689,23 @@ pub fn companion_list_candidate_windows() -> Vec<CandidateWindowInfo> {
 }
 
 #[tauri::command]
-pub fn companion_active_browser_window(tab_title: String) -> Option<isize> {
+pub async fn companion_browser_window_for_bounds(bounds: RectPx, before_hwnds: Option<Vec<isize>>, tab_title: String) -> Option<isize> {
     #[cfg(windows)]
     {
-        if tab_title.trim().is_empty() { return None; }
-        let active = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as isize };
-        return win32::list_candidate_windows().into_iter()
-            .find(|window| window.hwnd == active && window.is_browser &&
-                (window.title == tab_title || window.title.strip_prefix(&tab_title).is_some_and(|tail| tail.starts_with(" - "))))
-            .map(|window| window.hwnd);
+        if !bounds.right.checked_sub(bounds.left).is_some_and(|width| (1..=32768).contains(&width)) ||
+            !bounds.bottom.checked_sub(bounds.top).is_some_and(|height| (1..=32768).contains(&height)) { return None; }
+        return tokio::task::spawn_blocking(move || {
+            for _ in 0..10 {
+                if let Some(hwnd) = win32::browser_window_for_bounds(&bounds, before_hwnds.as_deref(), tab_title.trim()) {
+                    return Some(hwnd);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
+            None
+        }).await.ok().flatten();
     }
     #[cfg(not(windows))]
-    { let _ = tab_title; None }
+    { let _ = (bounds, before_hwnds, tab_title); None }
 }
 
 fn relax_reader_min_size(window: &Window) {
@@ -1768,50 +1761,6 @@ pub async fn companion_launch_app_window(
     if snap && res.docked {
         if let Some(comp_hwnd) = res.hwnd {
             win32::update_snap_watcher(Some(&app), reader_hwnd, comp_hwnd, &placement, ratio, compact, true);
-        }
-    }
-    Ok(res)
-}
-
-#[tauri::command]
-pub async fn companion_dock_new_browser_window(
-    window: Window,
-    app: tauri::AppHandle,
-    state: tauri::State<'_, CompanionState>,
-    before_hwnds: Vec<isize>,
-    placement: Option<String>,
-    split_ratio: Option<f64>,
-    compact_reader: Option<bool>,
-    snap_enabled: Option<bool>,
-) -> Result<LaunchCompanionResult, String> {
-    let place = placement.unwrap_or_else(|| "right".to_string());
-    let ratio = split_ratio.unwrap_or(0.58);
-    let compact = compact_reader.unwrap_or(false);
-    let snap = snap_enabled.unwrap_or(true);
-
-    relax_reader_min_size(&window);
-
-    #[cfg(windows)]
-    let reader_hwnd = window.hwnd().map(|h| h.0 as isize).unwrap_or(0);
-    #[cfg(not(windows))]
-    let reader_hwnd: isize = 0;
-
-    let place_bg = place.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        win32::dock_new_browser_window_blocking(reader_hwnd, before_hwnds, place_bg, ratio, compact)
-    })
-    .await
-    .map_err(|e| format!("Companion popup dock task failed: {e}"))?;
-
-    if let Ok(mut g) = state.inner.lock() {
-        if let Some(hwnd) = res.hwnd {
-            g.tracked_companion_hwnd = Some(hwnd);
-        }
-        g.snap_enabled = snap && res.docked;
-    }
-    if snap && res.docked {
-        if let Some(comp_hwnd) = res.hwnd {
-            win32::update_snap_watcher(Some(&app), reader_hwnd, comp_hwnd, &place, ratio, compact, true);
         }
     }
     Ok(res)
@@ -2173,6 +2122,17 @@ mod tests {
 
         assert!(decode_framed_header([0, 0, 0, 0]).is_err());
         assert!(encode_framed_message(&vec![b'a'; MAX_IPC_MESSAGE_BYTES + 1]).is_err());
+    }
+
+    #[test]
+    fn test_companion_bounds_match_before_the_browser_has_a_title() {
+        let browser = RectPx { left: 100, top: 80, right: 820, bottom: 780 };
+        let physical = RectPx { left: 150, top: 120, right: 1230, bottom: 1170 };
+        assert_eq!(browser_bounds_rank(&physical, &browser, 1.5), 2);
+        let other_origin = RectPx { left: 800, top: 120, right: 1880, bottom: 1170 };
+        assert_eq!(browser_bounds_rank(&other_origin, &browser, 1.5), 1);
+        let browser_home = RectPx { left: 0, top: 0, right: 1920, bottom: 1080 };
+        assert_eq!(browser_bounds_rank(&browser_home, &browser, 1.5), 0);
     }
 
     #[test]

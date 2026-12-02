@@ -230,9 +230,15 @@ const setStylesImportant = (el, styles) => {
 }
 
 class View {
+    #expandFrame = null
     #observer = new ResizeObserver(() => {
         const doc = this.#activeDocument
-        if (this.#isCurrent(doc)) this.expand()
+        const generation = this.#generation
+        if (this.#expandFrame !== null || !this.#isCurrent(doc, generation)) return
+        this.#expandFrame = requestAnimationFrame(() => {
+            this.#expandFrame = null
+            if (this.#isCurrent(doc, generation)) this.expand()
+        })
     })
     #element = document.createElement('div')
     #iframe = document.createElement('iframe')
@@ -245,7 +251,6 @@ class View {
     #layout = {}
     #generation = 0
     #activeDocument = null
-    #observedNode = null
     #scrollWindow = null
     #scrollHandler = null
     #pendingLoadCancel = null
@@ -300,7 +305,8 @@ class View {
     }
     #detachDocument() {
         this.#observer.disconnect()
-        this.#observedNode = null
+        if (this.#expandFrame !== null) cancelAnimationFrame(this.#expandFrame)
+        this.#expandFrame = null
         if (this.#scrollWindow && this.#scrollHandler) {
             this.#scrollWindow.removeEventListener('scroll', this.#scrollHandler)
         }
@@ -420,7 +426,6 @@ class View {
                     if (!this.#isCurrent(doc, generation))
                         throw new DOMException('Section load superseded', 'AbortError')
                     this.#observer.observe(root)
-                    this.#observedNode = root
 
                     const win = doc.defaultView
                     if (win) {
@@ -665,7 +670,14 @@ export class Paginator extends HTMLElement {
         'max-inline-size', 'max-block-size', 'max-column-count',
     ]
     #root = this.attachShadow({ mode: 'open' })
-    #observer = new ResizeObserver(() => this.render())
+    #renderFrame = null
+    #observer = new ResizeObserver(() => {
+        if (this.#renderFrame !== null || this.#destroyed) return
+        this.#renderFrame = requestAnimationFrame(() => {
+            this.#renderFrame = null
+            if (!this.#destroyed) this.render()
+        })
+    })
     #top
     #background
     #container
@@ -2116,6 +2128,8 @@ export class Paginator extends HTMLElement {
         }
         this.#clearPointerSelecting()
         this.#observer?.disconnect?.() ?? this.#observer?.unobserve?.(this.#container)
+        if (this.#renderFrame !== null) cancelAnimationFrame(this.#renderFrame)
+        this.#renderFrame = null
         this.#view?.destroy?.()
         this.#view = null
         this.sections?.[this.#index]?.unload?.()

@@ -278,6 +278,25 @@ function runtimeEngine(replica, store, now) {
         projectionWriter: replica.db.applyV3ProjectionsInTx })
 }
 
+test('Reader progress persists with a reading-session token and advances only the observed position', async () => {
+    const { db, repo } = await runtimeReplica()
+    await db.saveBook({ id: 'reading-book', title: 'Reading fixture', format: 'epub' })
+    const session = await db.beginReadingProgressToken('reading-book')
+    const position = { cfi: 'epubcfi(/6/2!/4/2:20)', fraction: 0.2, updatedAt: 100 }
+    assert.ok(session?.token)
+    assert.equal(await db.updateBookProgress('reading-book', position, { progressToken: session }), true)
+    assert.equal(session.token.observedDotsByField.position.length, 1)
+    const next = { ...position, cfi: 'epubcfi(/6/2!/4/2:45)', fraction: 0.45, updatedAt: 110 }
+    assert.equal(await db.updateBookProgress('reading-book', next, { progressToken: session.token }), true)
+    assert.equal(await db.updateBookProgress('reading-book', position, { progressToken: session }), false)
+    await assert.rejects(db.updateBookProgress('reading-book', { ...next, updatedAt: 120 }, {
+        progressToken: { ...session, token: { ...session.token, epoch: session.token.epoch + 1 } }
+    }), /Observation token entity, library, or epoch mismatch/)
+    assert.deepEqual((await db.getBook('reading-book')).progress, next)
+    const entity = (await repo.getAllEntitiesMap()).get(session.token.entityKey)
+    assert.deepEqual(fieldValues(entity, 'position').map(entry => entry.value), [next])
+})
+
 test('SyncV3Engine reuses the frozen ID after a lost ACK and hydrates a long note across replicas', async () => {
     const now = () => 100000000
     const cloud = new TestObjectStore(now)

@@ -5243,13 +5243,18 @@ await runAsyncTest('U19: Reading references, dictionary context, extension-only 
         assert.strictEqual(getAiConfig().authMode, 'siwc')
 
         const extensionId = 'a'.repeat(32)
-        const status = { nativeConnected: true, nativeExtensionId: extensionId, nativeExtensionVersion: '1.0.1', edgeManifestRegistered: true }
+        const status = { nativeConnected: true, nativeExtensionId: extensionId, nativeExtensionVersion: '1.0.2', edgeManifestRegistered: true }
         const calls = []
+        const bounds = { left: 200, top: 100, right: 920, bottom: 800 }
         globalThis.__TAURI__ = { core: { async invoke(command, args) {
             calls.push({ command, args })
             if (command === 'companion_start_bridge') return status
+            if (command === 'companion_snapshot_browser_hwnds') return [12]
+            if (command === 'companion_browser_window_for_bounds') return 81
+            if (command === 'companion_dock_side_by_side') return { ok: true }
             if (args?.command?.type === 'open_or_bind_tab') {
-                return { ok: true, tabId: 42, url: 'https://gemini.google.com/app', title: 'Gemini', focused: false }
+                return { ok: true, dedicated: true, createdWindow: true, bounds, tabId: 42,
+                    url: 'https://gemini.google.com/app', title: '', focused: false }
             }
             if (args?.command?.type === 'insert_reference') return { ok: true, method: 'adapter', focused: true }
             throw new Error(`Unexpected IPC: ${command}`)
@@ -5276,9 +5281,9 @@ await runAsyncTest('U19: Reading references, dictionary context, extension-only 
         status.nativeHostNeedsRegistration = true
         assert.equal((await mgr.sendReference(selection)).reason, 'registration_outdated')
         status.nativeHostNeedsRegistration = false
-        status.nativeExtensionVersion = '1.0.0'
-        assert.equal((await mgr.sendReference(selection)).reason, 'extension_update_required')
         status.nativeExtensionVersion = '1.0.1'
+        assert.equal((await mgr.sendReference(selection)).reason, 'extension_update_required')
+        status.nativeExtensionVersion = '1.0.2'
         status.nativeConnected = false
         assert.equal((await mgr.sendReference(selection)).reason, 'bridge_offline')
         const retry = setup.onReady
@@ -5295,6 +5300,11 @@ await runAsyncTest('U19: Reading references, dictionary context, extension-only 
         assert.equal(insert.tabId, 42)
         assert.match(insert.promptText, /ephemeral/)
         assert.match(insert.promptText, /Dawn Essays/)
+        assert.equal((await mgr.dockNow()).docked, true)
+        assert.deepEqual(calls.find(({ command }) => command === 'companion_browser_window_for_bounds').args, {
+            bounds, tabTitle: '', beforeHwnds: [12]
+        })
+        assert.equal(calls.find(({ command }) => command === 'companion_dock_side_by_side').args.companionHwnd, 81)
 
         // Origin anchor remains addressable after switching current book
         mgr.app.currentBookId = 'other_book'

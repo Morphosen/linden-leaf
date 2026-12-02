@@ -1128,13 +1128,12 @@ export const updateBookProgress = async (id, progressData, options = {}) => {
             const storeNames = withSyncStores(db, ['books'])
             const tx = db.transaction(storeNames, 'readwrite')
             const store = tx.objectStore('books')
-            const progressToken = options?.progressToken || null
-            let mutatedProgress = null
+            const progressToken = options?.progressToken?.token ?? options?.progressToken ?? null
+            let mutatedProgress, mutationError
             const getReq = store.get(id)
             getReq.onsuccess = () => {
                 const book = getReq.result
                 if (!book) return resolve(null)
-                // Stale progress from an earlier snapshot or session must not overwrite newer progress
                 if (book.progress?.updatedAt && progressData?.updatedAt && book.progress.updatedAt > progressData.updatedAt) {
                     return resolve(false)
                 }
@@ -1151,7 +1150,7 @@ export const updateBookProgress = async (id, progressData, options = {}) => {
                     token: progressToken,
                     seenByField: progressToken?.observedDotsByField ?? null,
                     onMutated: info => { mutatedProgress = info }
-                }])
+                }])?.catch(error => { mutationError = error })
             }
             tx.oncomplete = () => {
                 if (progressToken && mutatedProgress) {
@@ -1171,10 +1170,8 @@ export const updateBookProgress = async (id, progressData, options = {}) => {
                 resolve(true)
             }
             tx.onerror = () => reject(tx.error || new Error('Failed to update progress'))
-            tx.onabort = () => reject(tx.error || new Error('Transaction aborted updating progress'))
+            tx.onabort = () => reject(mutationError || tx.error || new Error('Transaction aborted updating progress'))
         })
-    }).catch(err => {
-        throw err
     })
 
     _progressQueues.set(id, nextQueue.catch(() => {}))

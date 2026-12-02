@@ -1286,6 +1286,7 @@ export class SyncRepository {
                 if (error.name !== 'InvalidStateError') throw error
             }
         })
+        return queued
     }
 
     // Key helpers exposed on repository for db.js Façade

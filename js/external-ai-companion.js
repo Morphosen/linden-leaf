@@ -86,7 +86,7 @@ export function companionConnectionReason(status, config = getCompanionConfig())
     if (status?.nativeHostNeedsRegistration) return 'registration_outdated'
     if (status?.nativeConnected && status.nativeExtensionId === config.extensionId) {
         const version = String(status.nativeExtensionVersion || '').split('.').map(Number)
-        if (version[0] > 1 || version[0] === 1 && (version[1] > 0 || version[2] >= 1)) return ''
+        if (version[0] > 1 || version[0] === 1 && (version[1] > 0 || version[2] >= 2)) return ''
         return 'extension_update_required'
     }
     if (status && !status.chromeManifestRegistered && !status.edgeManifestRegistered) return 'setup_required'
@@ -110,6 +110,7 @@ const deliveryLabel = reason => ({
     provider_mismatch: 'companion.toastOriginMismatch',
     ime_composing: 'companion.toastImeComposing',
     insert_unverified: 'companion.toastInsertUnverified',
+    popup_unavailable: 'companion.toastPopupUnavailable',
     custom_permission_required: 'companion.toastCustomPermission',
     generic_not_authorized: 'companion.toastCustomPermission',
     timeout: 'companion.toastPageNotReady'
@@ -463,20 +464,24 @@ export class ExternalAiCompanionManager {
         }).catch(error => console.debug('[Companion] Session sync:', error))
     }
 
-    async _bindForBook(cfg, target, bookId, previous) {
+    async _bindForBook(cfg, target, bookId, previous, dock = cfg.autoDock) {
         const otherBookTabIds = Object.values(readSessionsMap())
             .filter(item => item?.bookId !== bookId && item?.providerId === cfg.providerId && Number.isInteger(item.tabId))
             .map(item => item.tabId)
+        const beforeHwnds = dock
+            ? await this._invokeTauri('companion_snapshot_browser_hwnds').catch(() => null)
+            : null
         const bound = await this._invokeTauri('companion_send_command', {
             command: { type: 'open_or_bind_tab', bookId, providerId: target.providerId,
                 url: target.url, expectedOrigin: target.baseOrigin, preferredTabId: previous?.tabId,
                 reopenConversation: Boolean(previous?.conversationUrl && target.url !== target.defaultUrl),
-                otherBookTabIds, focusWindow: true, compactMode: cfg.compactMode,
+                otherBookTabIds, focusWindow: true, dock, compactMode: cfg.compactMode,
                 collapseSidebar: cfg.collapseSidebar, zoomPercent: cfg.zoomPercent,
                 allowContextMenu: cfg.allowContextMenu, allowGenericFallback: cfg.allowGenericCustomInsert },
-            timeoutMs: 3000
+            timeoutMs: 4500
         }).catch(() => null)
         if (!bound?.ok) return bound || { ok: false, reason: 'bridge_error' }
+        if (!bound.dedicated) return { ok: false, reason: 'popup_unavailable' }
         if (previous?.windowId !== bound.windowId) this.companionHwnd = null
         if (bookId) saveBookCompanionSession(bookId, {
             providerId: target.providerId, conversationUrl: bound.url || target.url,
@@ -486,18 +491,28 @@ export class ExternalAiCompanionManager {
         this.isActive = true
         this._bindPillEvents()
         this._refreshPillUI()
-        return bound
+        return { ...bound, beforeHwnds }
     }
 
-    async _dockBoundTab(bound, cfg, bookId) {
-        if (!cfg.autoDock || this.app?.currentBookId !== bookId) return
-        const hwnd = bound.focused && bound.title
-            ? await this._invokeTauri('companion_active_browser_window', { tabTitle: bound.title }).catch(() => null)
+    async _dockBoundTab(bound, bookId, { force = false, notify = false } = {}) {
+        const stillReading = () => (this.app?.currentBookId ?? null) === bookId && this.isActive
+        if (!stillReading()) return false
+        const hwnd = bound.bounds
+            ? await this._invokeTauri('companion_browser_window_for_bounds', {
+                bounds: bound.bounds, tabTitle: bound.title || '',
+                beforeHwnds: bound.createdWindow && Array.isArray(bound.beforeHwnds) ? bound.beforeHwnds : null
+            }).catch(() => null)
             : null
-        if (!hwnd || hwnd === this.companionHwnd || this.app?.currentBookId !== bookId) return
+        if (!stillReading()) return false
+        if (!hwnd) {
+            this.app?.dialogs?.showToast?.(t('companion.toastWindowLost'), 'warning')
+            return false
+        }
+        if (!force && hwnd === this.companionHwnd) return true
         this.companionHwnd = hwnd
-        saveBookCompanionSession(bookId, { hwnd })
-        await this._dockWindow(false)
+        const docked = await this._dockWindow(notify)
+        if (docked?.ok && bookId) saveBookCompanionSession(bookId, { hwnd })
+        return Boolean(docked?.ok)
     }
 
     _reportDeliveryFailure(reason, retry) {
@@ -511,8 +526,8 @@ export class ExternalAiCompanionManager {
         return { ok: false, reason }
     }
 
-    async openCompanionForBook({ autoLaunch = true } = {}) {
-        const retry = () => this.openCompanionForBook({ autoLaunch })
+    async openCompanionForBook({ autoLaunch = true, dock = getCompanionConfig().autoDock, notifyDock = false } = {}) {
+        const retry = () => this.openCompanionForBook({ autoLaunch, dock, notifyDock })
         const reason = await this._requireConnection(retry)
         if (reason) return { ok: false, reason }
         if (!autoLaunch) return { ok: true, waitingLaunch: true }
@@ -524,10 +539,10 @@ export class ExternalAiCompanionManager {
             this.app?.dialogs?.showToast?.(target.error, 'warning')
             return { ok: false, reason: 'invalid_url' }
         }
-        const bound = await this._bindForBook(cfg, target, bookId, previous)
+        const bound = await this._bindForBook(cfg, target, bookId, previous, dock)
         if (!bound.ok) return this._reportDeliveryFailure(bound.reason, retry)
-        await this._dockBoundTab(bound, cfg, bookId)
-        return bound
+        const docked = dock && await this._dockBoundTab(bound, bookId, { force: true, notify: notifyDock })
+        return { ...bound, docked }
     }
 
     async sendReference(selectionInfo, { isWordContext = false, userQuestion = '' } = {}) {
@@ -552,6 +567,7 @@ export class ExternalAiCompanionManager {
         if (!current()) return { ok: false, reason: 'session_changed' }
         if (!bound.ok) return this._reportDeliveryFailure(bound.reason, retry)
         if (bound.created) this.app?.dialogs?.showToast?.(t('companion.toastWaitingEditor'), 'info')
+        const docking = cfg.autoDock ? this._dockBoundTab(bound, bookId) : null
         const inserted = await this._invokeTauri('companion_send_command', {
             command: {
                 type: 'insert_reference', bookId, providerId: target.providerId, tabId: bound.tabId,
@@ -562,6 +578,7 @@ export class ExternalAiCompanionManager {
             },
             timeoutMs: 10000
         }).catch(() => ({ ok: false, reason: 'bridge_error' }))
+        await docking
         if (!inserted?.ok) return this._reportDeliveryFailure(inserted?.reason, retry)
         this.recordReference(ref)
         if (bookId && inserted.url) saveBookCompanionSession(bookId, {
@@ -570,20 +587,14 @@ export class ExternalAiCompanionManager {
         if (current()) {
             this.app?.dialogs?.showToast?.(t(inserted.focused ? 'companion.toastSentToAi' : 'companion.toastSentManualFocus',
                 { provider: target.providerName }), 'success')
-            await this._dockBoundTab(inserted, cfg, bookId)
         }
         return { ok: true, method: inserted.method || 'adapter', referenceId: ref.referenceId }
     }
 
     async dockNow() {
-        const reason = await this._requireConnection(() => this.dockNow())
-        if (reason) return { ok: false, reason }
-        if (!this.companionHwnd) {
-            const bound = await this.openCompanionForBook({ autoLaunch: true })
-            if (bound?.ok && !this.companionHwnd) return this.openWindowPickerModal()
-            return bound
-        }
-        return this._dockWindow()
+        const bound = await this.openCompanionForBook({ dock: true, notifyDock: true })
+        if (bound.ok && !bound.docked) await this.openWindowPickerModal()
+        return bound
     }
 
     async _dockWindow(notify = true) {
@@ -597,6 +608,7 @@ export class ExternalAiCompanionManager {
                 compactReader: isCompactReader,
                 snapEnabled: cfg.snapEnabled
             })
+            if (!res?.ok) throw new Error(res?.error || 'Window docking did not complete')
             if (res?.tightScreen) {
                 this.app?.dialogs?.showToast?.(t('companion.toastTightScreen'), 'info')
             } else if (notify) {
@@ -672,7 +684,7 @@ export class ExternalAiCompanionManager {
                 }
                 modal.classList.remove('show')
                 setTimeout(() => { if (!modal.classList.contains('show')) modal.style.display = 'none' }, 180)
-                await this.dockNow()
+                await this._dockWindow()
             })
         })
     }

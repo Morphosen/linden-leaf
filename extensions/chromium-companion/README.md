@@ -1,6 +1,6 @@
 # Linden Leaf AI Companion (Chromium Manifest V3 Extension)
 
-Browser AI companion requires the **Linden Leaf AI Companion** extension in Chrome or Edge on Windows. It reuses an open AI tab when possible and adds quotes from text selections and saved highlights to the draft for you to review and send.
+Browser AI companion requires the **Linden Leaf AI Companion** extension in Chrome or Edge on Windows. It moves the matching AI tab to a dedicated companion window or opens the chosen provider there. Quotes from text selections and saved highlights are added to the draft for you to review and send.
 
 ## Why an External Browser Companion?
 
@@ -20,7 +20,7 @@ Built-in rules in [`adapters/rules.json`](adapters/rules.json) support:
 ## Setup (Windows Desktop)
 
 1. In Linden Leaf, open **Settings → Voice & Assistant → Browser AI → Connect extension**. Select **Open Extension Folder**.
-2. In the Chrome or Edge profile you use, open the browser’s Extensions page. Turn on **Developer mode**, select **Load unpacked**, and choose the folder from step 1. If an older copy is loaded from the same directory, reload it to version 1.0.1 or later.
+2. In the Chrome or Edge profile you use, open the browser’s Extensions page. Turn on **Developer mode**, select **Load unpacked**, and choose the folder from step 1. If an older copy is loaded from the same directory, reload it to version 1.0.2 or later.
 3. Copy the extension ID shown on its card. Paste it in Linden Leaf and select **Register this installation**.
 4. In the browser toolbar, open the Linden Leaf extension and select **Reconnect**. Back in Linden Leaf, select **Check connection** and continue when the extension is connected.
 

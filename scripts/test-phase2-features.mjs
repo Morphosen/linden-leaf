@@ -142,6 +142,17 @@ const browserPage = String.raw`<!doctype html><body><script type="module">
             await view.open(book, { disableStreaming: true })
             await view.init({})
             await paint()
+            const resizeErrors = []
+            const onResizeError = event => {
+                if (event.message?.includes('ResizeObserver loop')) resizeErrors.push(event.message)
+            }
+            window.addEventListener('error', onResizeError)
+            for (const width of [700, 530, 430, 610, 460]) {
+                view.style.width = width + 'px'
+                await paint()
+            }
+            window.removeEventListener('error', onResizeError)
+            check(resizeErrors.length === 0, format + ' emitted a ResizeObserver loop while changing width')
             const section = view.renderer.getContents().find(item => item.doc?.body.textContent.includes(passage))
             check(section?.overlayer, format + ' section did not mount its annotation layer')
             const { doc, index, overlayer } = section
@@ -291,6 +302,42 @@ const browserPage = String.raw`<!doctype html><body><script type="module">
         check((await send(message)).ok && editor.value === inserted, 'Retry duplicated the quote')
         editor.remove()
     }
+    async function checkReadingProgress(online) {
+        const { getBook } = await import('/reader/js/db.js')
+        const web = online.contentWindow
+        await progress('saving the reader position through the real progress transaction')
+        online.style.cssText = 'width:800px;height:550px;'
+        const text = Array.from({ length: 90 }, (_, index) =>
+            'Paragraph ' + (index + 1) + '. This fixture checks whether the reader restores the position after closing the book.'
+        ).join('\n\n')
+        const txt = new web.File([text], 'progress-fixture.txt', { type: 'text/plain' })
+        const fixture = (await web.app.importFilesAndWait([txt])).find(job => job.status === 'succeeded')
+        check(fixture?.bookId, 'Progress fixture import failed')
+        const errors = []
+        const originalError = web.console.error
+        web.console.error = (...args) => { errors.push(args.map(arg => arg?.message || String(arg)).join(' ')) }
+        try {
+            await web.app.openBook(fixture.bookId, null, { forceInPlace: true })
+        } finally {
+            web.console.error = originalError
+        }
+        const reader = web.app.foliateView
+        check(reader?.book.sections.length, 'Progress fixture did not open in the reader: ' + errors.join(' | '))
+        await reader.goToFraction(0.7)
+        let saved
+        for (let attempts = 0; attempts < 32; attempts++) {
+            saved = (await getBook(fixture.bookId))?.progress
+            if (saved?.cfi && saved.fraction >= 0.35) break
+            await new Promise(resolve => setTimeout(resolve, 125))
+        }
+        check(saved?.cfi && saved.fraction >= 0.35, 'Reading progress did not reach IndexedDB: ' + JSON.stringify(saved))
+        await web.app.closeReader()
+        await web.app.openBook(fixture.bookId, null, { forceInPlace: true })
+        await paint()
+        const restored = web.app.foliateView?.lastLocation?.fraction
+        check(Math.abs(restored - saved.fraction) < 0.12, 'Reopening the book did not restore its saved position')
+        await web.app.closeReader()
+    }
     try {
         await progress('opening the online bookshelf')
         const online = await frame('/reader/')
@@ -332,6 +379,7 @@ const browserPage = String.raw`<!doctype html><body><script type="module">
         dialog.close()
         await checkRangeHandles()
         await checkDraftInsertion()
+        await checkReadingProgress(online)
         await progress('checking narrow reader and theme layouts')
         await checkCompanionLayout(online)
         await fetch('/go-offline', { method: 'POST' })
