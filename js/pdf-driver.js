@@ -478,20 +478,21 @@ export class PdfJsDriver {
 
     async extractEmbeddedAnnotations() {
         if (!this.pdfDoc || this._destroyed) return []
-        const supported = new Set(['Highlight', 'Underline', 'StrikeOut', 'Squiggly', 'Text', 'FreeText'])
         const subtypeMap = {
             Highlight: 'highlight',
             Underline: 'underline',
             StrikeOut: 'strikeout',
             Squiggly: 'squiggly',
-            Text: 'text',
+            Text: 'note',
             FreeText: 'freetext',
+            Ink: 'ink',
         }
-        const toHex = c => {
-            if (!c || c.length < 3) return '#facc15'
+        const toHex = (c, fallback = '#facc15') => {
+            if (!c || c.length < 3) return fallback
             return '#' + [c[0], c[1], c[2]].map(v => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0')).join('')
         }
         const out = []
+        let remainingInkPoints = 200000
         for (let i = 0; i < this.numPages; i++) {
             if (this._destroyed) break
             let page = null
@@ -502,7 +503,7 @@ export class PdfJsDriver {
                 const h = vp.height || 1
                 const annots = await page.getAnnotations()
                 for (const a of annots || []) {
-                    if (!supported.has(a?.subtype)) continue
+                    if (!Object.hasOwn(subtypeMap, a?.subtype)) continue
                     const r = a.rect && a.rect.length >= 4 ? vp.convertToViewportRectangle(a.rect) : [0, 0, 0, 0]
                     const rect = [
                         Math.max(0, Math.min(1, Math.min(r[0], r[2]) / w)),
@@ -511,24 +512,44 @@ export class PdfJsDriver {
                         Math.max(0, Math.min(1, Math.max(r[1], r[3]) / h)),
                     ]
                     const quads = []
-                    if (Array.isArray(a.quadPoints) && a.quadPoints.length >= 8) {
+                    if (Array.isArray(a.quadPoints) || ArrayBuffer.isView(a.quadPoints)) {
                         for (let q = 0; q + 7 < a.quadPoints.length; q += 8) {
                             const quad = []
                             for (let pIdx = 0; pIdx < 4; pIdx++) {
                                 const pt = vp.convertToViewportPoint(a.quadPoints[q + pIdx * 2], a.quadPoints[q + pIdx * 2 + 1])
-                                quad.push(Math.max(0, Math.min(1, pt[0] / w)), Math.max(0, Math.min(1, pt[1] / h)))
+                                quad.push(pt[0], pt[1])
                             }
                             quads.push(quad)
+                        }
+                    }
+                    const inkStrokes = []
+                    if (a.subtype === 'Ink' && Array.isArray(a.inkLists)) {
+                        const pointCount = a.inkLists.reduce((total, list) => total + Math.floor((list?.length || 0) / 2), 0)
+                        if (pointCount > remainingInkPoints) out.inkTruncated = true
+                        else {
+                            remainingInkPoints -= pointCount
+                            for (const list of a.inkLists) {
+                                const stroke = []
+                                for (let point = 0; point + 1 < (list?.length || 0); point += 2) {
+                                    const [x, y] = vp.convertToViewportPoint(list[point], list[point + 1])
+                                    if (Number.isFinite(x) && Number.isFinite(y)) stroke.push([x / w, y / h])
+                                }
+                                if (stroke.length) inkStrokes.push(stroke)
+                            }
                         }
                     }
                     out.push({
                         page: i,
                         subtype: subtypeMap[a.subtype] || 'highlight',
-                        color: toHex(a.color),
+                        color: toHex(a.color, a.subtype === 'Ink' ? '#000000' : '#facc15'),
                         contents: String(a.contentsObj?.str ?? a.contents ?? '').trim(),
                         author: String(a.titleObj?.str ?? a.title ?? '').trim(),
                         rect,
                         quadPoints: quads,
+                        pageBounds: [0, 0, w, h],
+                        inkStrokes,
+                        inkWidth: 800 * (a.borderStyle?.width || 1) * (vp.userUnit || 1) / w,
+                        opacity: a.opacity ?? 1,
                     })
                 }
             } catch {} finally {
@@ -1146,7 +1167,17 @@ export class MuPdfTauriDriver {
 
     async extractEmbeddedAnnotations() {
         if (this._destroyed || !this.docId) return []
-        return await platformBridge.extractPdfAnnotations(this.docId)
+        const rows = await platformBridge.extractPdfAnnotations(this.docId)
+        const items = rows.map(row => ({
+            ...row,
+            subtype: row.type,
+            contents: row.text || '',
+            quadPoints: row.quads || [],
+        }))
+        items.truncated = rows.truncated
+        items.limit = rows.limit
+        items.inkTruncated = rows.inkTruncated
+        return items
     }
 
     async computeAutoCrop() {

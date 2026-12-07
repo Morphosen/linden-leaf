@@ -4,7 +4,8 @@
   var MOBILE_CSS = [
     './css/mobile-shell.css',
     './css/mobile-preferences.css',
-    './css/pdf-mobile-controls.css'
+    './css/pdf-mobile-controls.css',
+    './css/mobile-polish.css'
   ];
 
   function ensureMobileStylesheets() {
@@ -21,9 +22,14 @@
     }
   }
 
+  function isAndroidEnvironment() {
+    return (typeof navigator !== 'undefined' && /android/i.test(navigator.userAgent || '')) ||
+      window.__TAURI_PLATFORM__ === 'android' || Boolean(window.__TAURI_INTERNALS__?.plugins?.linden);
+  }
+
   function isMobileEnvironment() {
     return Boolean(
-      (typeof navigator !== 'undefined' && navigator.userAgent && navigator.userAgent.indexOf('Android') !== -1) ||
+      isAndroidEnvironment() ||
       (typeof window !== 'undefined' && window.innerWidth > 0 && window.innerWidth < 768)
     );
   }
@@ -32,12 +38,15 @@
     var themeMode = localStorage.getItem('linden_leaf_theme_mode') || 'system';
     var savedTheme = localStorage.getItem('linden_leaf_theme');
     var isDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
-    var activeTheme = (themeMode === 'manual' && savedTheme) ? savedTheme : (isDark ? 'black' : 'light');
+    var validSavedTheme = ['light', 'dark', 'black', 'sepia', 'green', 'eink'].includes(savedTheme);
+    var activeTheme = validSavedTheme && (themeMode === 'manual' || !isAndroidEnvironment()) ? savedTheme : (isDark ? 'black' : 'light');
     document.documentElement.setAttribute('data-theme', activeTheme);
     var bg = '#FAF9F5';
     if (activeTheme === 'black') bg = '#000000';
     else if (activeTheme === 'dark') bg = '#1f1f1d';
     else if (activeTheme === 'sepia') bg = '#f5eedc';
+    else if (activeTheme === 'green') bg = '#eef7ee';
+    else if (activeTheme === 'eink') bg = '#ffffff';
     document.documentElement.style.backgroundColor = bg;
     if (document.body) document.body.style.backgroundColor = bg;
     document.documentElement.setAttribute('data-shelf-view', 'grid');

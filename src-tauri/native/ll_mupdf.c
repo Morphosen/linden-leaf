@@ -1326,6 +1326,38 @@ static void ll_extract_quote_for_quads(fz_context *ctx, fz_stext_page *stext,
     }
 }
 
+static int ll_extract_annot_ink(fz_context *ctx, pdf_annot *annot, ll_pdf_annot *out,
+                                fz_rect page, float width, float height, int remaining) {
+    const int strokes = pdf_annot_ink_list_count(ctx, annot);
+    if (strokes <= 0) return 1;
+    if (strokes > remaining) return 0;
+    out->ink_counts = calloc((size_t)strokes, sizeof(int));
+    if (!out->ink_counts) fz_throw(ctx, FZ_ERROR_SYSTEM, "Allocation failed");
+
+    int points = 0;
+    for (int stroke = 0; stroke < strokes; ++stroke) {
+        int count = pdf_annot_ink_list_stroke_count(ctx, annot, stroke);
+        if (count < 0 || count > remaining - points) return 0;
+        out->ink_counts[stroke] = count;
+        points += count;
+    }
+    if (points == 0) return 1;
+    out->ink_points = malloc((size_t)points * 2 * sizeof(float));
+    if (!out->ink_points) fz_throw(ctx, FZ_ERROR_SYSTEM, "Allocation failed");
+    int index = 0;
+    for (int stroke = 0; stroke < strokes; ++stroke) {
+        for (int point = 0; point < out->ink_counts[stroke]; ++point) {
+            fz_point xy = pdf_annot_ink_list_stroke_vertex(ctx, annot, stroke, point);
+            out->ink_points[index++] = (xy.x - page.x0) / width;
+            out->ink_points[index++] = (xy.y - page.y0) / height;
+        }
+    }
+    out->ink_stroke_count = strokes;
+    out->ink_point_count = points;
+    out->ink_width = pdf_annot_border_width(ctx, annot);
+    return 1;
+}
+
 int ll_extract_pdf_annots(ll_doc *d, int max_annots, ll_pdf_annot_list *out) {
     if (!d || !out) return LL_ERROR;
     clear_error(d);
@@ -1342,6 +1374,7 @@ int ll_extract_pdf_annots(ll_doc *d, int max_annots, ll_pdf_annot_list *out) {
         return LL_ERROR;
     }
     int count = 0;
+    int remaining_ink_points = 200000;
     pdf_page *ppage = NULL;
     fz_var(ppage);
     fz_var(items);
@@ -1393,7 +1426,7 @@ int ll_extract_pdf_annots(ll_doc *d, int max_annots, ll_pdf_annot_list *out) {
                     cap = new_cap;
                 }
 
-                ll_pdf_annot *dst = &items[count];
+                ll_pdf_annot *dst = &items[count++];
                 memset(dst, 0, sizeof(*dst));
                 dst->page = p;
                 dst->type = mapped_type;
@@ -1425,6 +1458,15 @@ int ll_extract_pdf_annots(ll_doc *d, int max_annots, ll_pdf_annot_list *out) {
                 }
                 dst->opacity = ll_clamp01(pdf_annot_opacity(d->ctx, a));
                 if (dst->opacity <= 0.0f) dst->opacity = 1.0f;
+
+                if (raw_type == PDF_ANNOT_INK) {
+                    if (!ll_extract_annot_ink(d->ctx, a, dst, pbounds, bw, bh, remaining_ink_points)) {
+                        free(dst->ink_counts);
+                        dst->ink_counts = NULL;
+                        out->ink_truncated = 1;
+                    }
+                    remaining_ink_points -= dst->ink_point_count;
+                }
 
                 if (pdf_annot_has_quad_points(d->ctx, a)) {
                     int qn = pdf_annot_quad_point_count(d->ctx, a);
@@ -1465,7 +1507,6 @@ int ll_extract_pdf_annots(ll_doc *d, int max_annots, ll_pdf_annot_list *out) {
                 dst->author = pdf_annot_has_author(d->ctx, a)
                     ? ll_strdup_nonempty(pdf_annot_author(d->ctx, a))
                     : NULL;
-                count++;
             }
 
             pdf_drop_page(d->ctx, ppage);
@@ -1496,6 +1537,8 @@ void ll_free_pdf_annots(ll_pdf_annot_list *out) {
             free(out->items[i].text);
             free(out->items[i].author);
             free(out->items[i].quote_text);
+            free(out->items[i].ink_counts);
+            free(out->items[i].ink_points);
         }
         free(out->items);
     }

@@ -1424,7 +1424,6 @@ export class AdvancedSettingsManager {
                 this.config = config
                 this.applyReaderParameters()
                 this.applyRuntimeConfig()
-                this.save()
             })
             this.app?.showToast?.(t('adv.toast.backupRestored', {
                 books: result.restoredBooks,
@@ -1901,10 +1900,6 @@ export class AdvancedSettingsManager {
 
     get contextTokenBudget() {
         return this.aiContextTokenBudget
-    }
-
-    get inPlaceParagraphTranslation() {
-        return !!this.config.inPlaceParagraphTranslation
     }
 
     get modelTokenizer() {

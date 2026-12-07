@@ -112,9 +112,6 @@ pub async fn dialog_open_file(
                     .into_iter()
                     .map(|p| {
                         crate::commands::fs::register_authorized_read_path(&p);
-                        if p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
-                            let _ = crate::commands::mupdf::authorize_direct_pdf_path(&p);
-                        }
                         let filename = p
                             .file_name()
                             .and_then(|n| n.to_str())
@@ -167,7 +164,7 @@ pub async fn dialog_open_dict_file(#[allow(unused)] locale: Option<String>) -> R
             let (title, db_filter, all_filter) = dict_open_dialog_spec(locale.as_deref());
             rfd::FileDialog::new()
                 .set_title(title)
-                .add_filter(db_filter, &["db", "sqlite", "sqlite3"])
+                .add_filter(db_filter, &["db", "sqlite", "sqlite3", "csv"])
                 .add_filter(all_filter, &["*"])
                 .pick_file()
         })

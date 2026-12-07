@@ -33,6 +33,10 @@ const steps = [
   { name: 'Phase 2 Features', args: ['--test', 'scripts/test-phase2-features.mjs'] },
 ];
 
+if (process.env.LINDEN_RUN_SYNC_V3_BROWSER === '1') {
+  steps.push({ name: 'EP-SCK+ Sync v3 Browser', args: ['scripts/test-sync-v3-browser.mjs'] });
+}
+
 let tscPath = process.env.LINDEN_TSC_PATH;
 if (!tscPath) {
   try {

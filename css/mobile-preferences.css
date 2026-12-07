@@ -281,21 +281,15 @@ html.is-mobile-viewport #modal-webdav-sync .global-modal-title {
 html.is-mobile-viewport #modal-webdav-sync :is(button, input, p, label, summary, .sync-help) { font-family: var(--mobile-font-ui) !important; }
 html.is-mobile-viewport #modal-webdav-sync .sync-intro { margin: 0 0 18px; font-size: 13px; line-height: 1.7; color: var(--mobile-text-muted); }
 html.is-mobile-viewport #modal-webdav-sync .sync-preset-bar {
-  display: flex !important;
-  flex-wrap: nowrap !important;
-  overflow-x: auto !important;
-  scrollbar-width: none;
-  padding: 4px; border-radius: 11px; background: var(--mobile-card-border); gap: 4px !important;
+  padding: 5px; border-radius: 12px; background: var(--mobile-bg-wash);
 }
-html.is-mobile-viewport #modal-webdav-sync .sync-preset-bar::-webkit-scrollbar { display: none; }
 html.is-mobile-viewport #modal-webdav-sync .btn-sync-preset {
-  flex: 0 0 auto !important;
-  min-height: 36px; padding: 6px 12px !important; white-space: nowrap;
-  border: 0; border-radius: 8px; box-shadow: none;
-  font: 13px/1.4 var(--mobile-font-ui) !important; color: var(--mobile-text-muted); background: transparent;
+  min-height: 36px; white-space: nowrap;
+  border: 1px solid transparent; border-radius: 8px; box-shadow: none;
+  color: var(--mobile-text-muted); background: transparent;
 }
 html.is-mobile-viewport #modal-webdav-sync .btn-sync-preset.active {
-  background: var(--mobile-card-bg); color: var(--mobile-text-main); font-weight: 500 !important; box-shadow: 0 1px 3px #0001;
+  background: var(--mobile-card-bg); color: var(--mobile-text-main); border-color: var(--mobile-card-border); font-weight: 600; box-shadow: 0 1px 2px rgba(20, 20, 19, 0.06);
 }
 html.is-mobile-viewport #modal-webdav-sync .sync-label { margin-bottom: 7px !important; font-size: 13px !important; font-weight: 400 !important; color: var(--mobile-text-muted); }
 html.is-mobile-viewport #modal-webdav-sync .sync-field-group + .sync-field-group { margin-top: 17px !important; }
@@ -855,9 +849,9 @@ html.is-mobile-viewport .stats-peak-pill {
 
 /* 5. Mobile Shelf Card Meta & Non-overlapping More Button */
 html.is-mobile-viewport .books-grid-layout:not(.is-list-mode) .leaf-book-card {
-  display: grid !important;
-  grid-template-columns: minmax(0, 1fr) 20px;
-  column-gap: 2px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  column-gap: 0;
   align-content: start;
 }
 html.is-mobile-viewport .books-grid-layout:not(.is-list-mode) .leaf-cover-box {

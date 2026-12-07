@@ -6,6 +6,32 @@ use commands::*;
 use tauri::Manager;
 
 #[tauri::command]
+fn get_installer_locale() -> Option<&'static str> {
+    #[cfg(windows)]
+    {
+        use tauri::utils::{config::BundleType, platform::bundle_type};
+        use windows::core::w;
+        use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+
+        if !matches!(bundle_type(), Some(BundleType::Nsis)) { return None; }
+        let mut value = [0u16; 8];
+        let mut bytes = std::mem::size_of_val(&value) as u32;
+        let status = unsafe {
+            RegGetValueW(HKEY_CURRENT_USER, w!("Software\\lindenleaf\\Linden Leaf"), w!("Installer Language"),
+                RRF_RT_REG_SZ, None, Some(value.as_mut_ptr().cast()), Some(&mut bytes))
+        };
+        if status.0 == 0 {
+            return match String::from_utf16_lossy(&value).trim_end_matches('\0') {
+                "2052" => Some("zh-CN"),
+                "1033" => Some("en"),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+#[tauri::command]
 fn app_write_debug_log(message: String) {
     // Keep diagnostics portable. Persisted debug logs, when needed, should use
     // Tauri's app-data directory rather than a developer-specific absolute path.
@@ -97,7 +123,6 @@ pub fn run() {
             let p = std::path::Path::new(file_path);
             crate::commands::fs::register_authorized_read_path(p);
             if file_path.to_ascii_lowercase().ends_with(".pdf") {
-                let _ = authorize_direct_pdf_path(p);
                 prewarm_pdf_launch(app, file_path.clone());
             }
         }
@@ -202,7 +227,6 @@ pub fn run() {
                     let p = std::path::Path::new(&file_path);
                     crate::commands::fs::register_authorized_read_path(p);
                     if file_path.to_ascii_lowercase().ends_with(".pdf") {
-                        let _ = authorize_direct_pdf_path(p);
                         prewarm_pdf_launch(app.handle(), file_path.clone());
                     }
                     pending.push((Some("main".to_string()), file_path.clone()));
@@ -303,9 +327,6 @@ pub fn run() {
                             crate::commands::fs::register_authorized_read_dir(p);
                         } else {
                             crate::commands::fs::register_authorized_read_path(p);
-                            if p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
-                                let _ = authorize_direct_pdf_path(p);
-                            }
                         }
                     }
                 }
@@ -326,6 +347,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             app_write_debug_log,
+            get_installer_locale,
             search_index_replace_book,
             search_index_query,
             search_index_remove_book,
@@ -511,6 +533,7 @@ pub fn run() {
             android_get_playback_state,
             android_acknowledge_tts_listening,
             android_export_book_file,
+            android_stage_book_export,
             android_export_text_file,
             tts_request_audio,
             tts_cancel_audio,

@@ -222,21 +222,63 @@ export class NoteComposer {
         if (!textarea || session.noteCandidates.length < 2) return
         const details = document.createElement('details')
         details.className = 'note-composer-alternatives'
-        details.open = true
-        const label = document.createElement('summary')
-        label.textContent = t('syncV3.noteAlternatives')
-        details.append(label)
+        details.open = !this._isMobileEnv()
+
+        const summary = document.createElement('summary')
+        const titleSpan = document.createElement('span')
+        titleSpan.textContent = t('syncV3.noteAlternativesCount', { count: session.noteCandidates.length })
+        const restoreBtn = document.createElement('button')
+        restoreBtn.type = 'button'
+        restoreBtn.className = 'note-composer-alt-restore'
+        restoreBtn.textContent = t('syncV3.restoreDraft')
+        restoreBtn.hidden = true
+        let savedDraft = null
+        restoreBtn.addEventListener('click', (event) => {
+            event.preventDefault()
+            event.stopPropagation()
+            if (savedDraft === null) return
+            textarea.value = savedDraft
+            session.note = savedDraft
+            savedDraft = null
+            restoreBtn.hidden = true
+            this._autoResizeTextarea(textarea)
+            textarea.focus()
+        })
+        summary.append(titleSpan, restoreBtn)
+        details.append(summary)
+
+        const list = document.createElement('div')
+        list.className = 'note-composer-alt-list'
         for (const [index, value] of session.noteCandidates.entries()) {
+            const item = document.createElement('div')
+            item.className = 'note-composer-alt-item'
+            const head = document.createElement('div')
+            head.className = 'note-composer-alt-head'
+            const label = document.createElement('span')
+            label.className = 'note-composer-alt-label'
+            label.textContent = t('syncV3.candidateLabel', { count: index + 1 })
             const button = document.createElement('button')
             button.type = 'button'
-            button.className = 'btn-secondary-action'
+            button.className = 'btn-secondary-action note-composer-alt-use'
             button.textContent = t('syncV3.useCandidate', { count: index + 1 })
-            button.addEventListener('click', () => { textarea.value = value })
-            const content = document.createElement('pre')
-            content.style.cssText = 'max-height:6rem;overflow:auto;white-space:pre-wrap'
+            button.addEventListener('click', () => {
+                if (savedDraft === null && textarea.value !== value) {
+                    savedDraft = textarea.value
+                    restoreBtn.hidden = false
+                }
+                textarea.value = value
+                session.note = value
+                this._autoResizeTextarea(textarea)
+                textarea.focus()
+            })
+            head.append(label, button)
+            const content = document.createElement('div')
+            content.className = 'note-composer-alt-text'
             content.textContent = value
-            details.append(button, content)
+            item.append(head, content)
+            list.append(item)
         }
+        details.append(list)
         textarea.before(details)
     }
 

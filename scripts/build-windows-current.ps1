@@ -3,13 +3,18 @@
 
 param(
     [switch]$Deploy = $false,
-    [string]$Version = '1.0.0',
+    [string]$Version,
     [switch]$NoBundle = $false,
     [switch]$BundleOnly = $false
 )
 
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
+$versionFromConfig = (Get-Content -LiteralPath (Join-Path $projectRoot 'src-tauri\tauri.conf.json') -Raw | ConvertFrom-Json).version
+if ([string]::IsNullOrWhiteSpace($Version)) { $Version = $versionFromConfig }
+if ([string]::IsNullOrWhiteSpace($versionFromConfig) -or $versionFromConfig -cne $Version) {
+    throw "Version mismatch: src-tauri/tauri.conf.json has '$versionFromConfig' != '$Version'"
+}
 Set-Location -LiteralPath $projectRoot
 
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
@@ -110,8 +115,11 @@ Copy-Item -LiteralPath $binary -Destination (Join-Path $delivery 'linden-leaf.ex
 $extSrc = Join-Path $projectRoot 'extensions\chromium-companion'
 if (Test-Path -LiteralPath $extSrc) {
     $extDest = Join-Path $delivery 'extensions\chromium-companion'
+    if (Test-Path -LiteralPath $extDest) {
+        Remove-Item -LiteralPath $extDest -Recurse -Force
+    }
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $extDest) | Out-Null
-    Copy-Item -Path $extSrc -Destination (Split-Path -Parent $extDest) -Recurse -Force
+    Copy-Item -LiteralPath $extSrc -Destination (Split-Path -Parent $extDest) -Recurse -Force
 }
 
 if ($Deploy) {

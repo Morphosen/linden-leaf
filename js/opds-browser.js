@@ -31,13 +31,16 @@ export function opdsHttpsUrl(raw, base) {
 }
 
 function acquisition(link, base) {
-    if (!rels(link).some(rel => [REL.ACQ, `${REL.ACQ}/open-access`, `${REL.ACQ}/sample`, 'preview'].includes(rel))) return null
+    const linkRels = rels(link)
+    const isFull = linkRels.some(rel => rel === REL.ACQ || rel === `${REL.ACQ}/open-access`)
+    const isSample = !isFull && linkRels.some(rel => rel === `${REL.ACQ}/sample` || rel === 'preview')
+    if (!isFull && !isSample) return null
     const url = opdsHttpsUrl(link.href, base)
     if (!url) return null
     const mime = (typeof link.type === 'string' ? link.type : '').split(';')[0].trim().toLowerCase()
     const ext = new URL(url).pathname.match(/\.([a-z0-9]+)$/i)?.[1].toLowerCase()
     const extension = formats.get(mime) || ((!mime || mime === 'application/octet-stream') && supported.has(ext) ? ext : null)
-    return extension ? { url, extension, mime: mime || 'application/octet-stream' } : null
+    return extension ? { url, extension, mime: mime || 'application/octet-stream', sample: isSample } : null
 }
 
 export function parseOpdsFeed(content, responseUrl, Parser = globalThis.DOMParser) {
@@ -80,7 +83,10 @@ export function parseOpdsFeed(content, responseUrl, Parser = globalThis.DOMParse
             const meta = item.metadata
             const author = [meta.author || []].flat().map(person => label(person?.name || person)).filter(Boolean).join(', ')
             const images = list(item.images).map(image => opdsHttpsUrl(image?.href, base)).filter(Boolean)
-            const downloads = list(item.links).map(link => acquisition(link, base)).filter(Boolean)
+            const downloads = list(item.links)
+                .map(link => acquisition(link, base))
+                .filter(Boolean)
+                .sort((a, b) => Number(a.sample) - Number(b.sample))
             publications.push({ title: label(meta.title), author, cover: sanitizeSafeImageUrl(images[0]), downloads })
         }
     }
@@ -98,13 +104,19 @@ export class OpdsBrowser {
         this.dialog = dialog
         this.bridge = bridge
         this.form = dialog.querySelector('.opds-form')
+        this.addressField = dialog.querySelector('.opds-address-field')
         this.address = dialog.querySelector('.opds-address')
+        this.addressError = dialog.querySelector('#opds-address-error')
+        this.addressErrorText = this.addressError?.querySelector('.opds-address-error-text')
         this.back = dialog.querySelector('.opds-back')
         this.status = dialog.querySelector('.opds-status')
         this.results = dialog.querySelector('.opds-results')
         this.history = []
         this.coverUrls = new Set()
         this.generation = 0
+        this.sessionId = 0
+        this.importSeq = 0
+        this.address?.addEventListener('input', () => this.clearAddressError())
         this.form.addEventListener('submit', event => {
             event.preventDefault()
             void this.load(this.address.value)
@@ -113,7 +125,10 @@ export class OpdsBrowser {
             if (this.history.length) void this.load(this.history.at(-1), true)
         })
         dialog.addEventListener('close', () => {
+            this.sessionId++
             this.generation++
+            this.importSeq++
+            this.clearAddressError()
             this.releaseCovers()
             this.results.replaceChildren()
             this.current = null
@@ -122,7 +137,25 @@ export class OpdsBrowser {
         })
     }
 
+    setAddressError(message) {
+        this.addressField?.classList.add('is-error')
+        this.address?.setAttribute('aria-invalid', 'true')
+        if (this.addressErrorText) this.addressErrorText.textContent = message
+        else if (this.addressError) this.addressError.textContent = message
+        if (this.addressError) this.addressError.hidden = false
+        if (this.status && !this.current) this.status.textContent = ''
+        this.address?.focus()
+    }
+
+    clearAddressError() {
+        this.addressField?.classList.remove('is-error')
+        this.address?.removeAttribute('aria-invalid')
+        if (this.addressError) this.addressError.hidden = true
+        if (this.addressErrorText) this.addressErrorText.textContent = ''
+    }
+
     open() {
+        this.clearAddressError()
         this.form.hidden = !this.bridge.isTauri
         this.status.textContent = t(this.bridge.isTauri ? 'opds.addressHelp' : 'opds.nativeRequired')
         if (!this.dialog.open) this.dialog.showModal()
@@ -135,9 +168,14 @@ export class OpdsBrowser {
 
     async load(value, backwards = false) {
         if (!this.bridge.isTauri) return
-        const url = opdsHttpsUrl(value)
-        if (!url) { this.status.textContent = t('opds.badAddress'); return }
         const generation = ++this.generation
+        const url = opdsHttpsUrl(value)
+        if (!url) {
+            this.status.textContent = ''
+            this.setAddressError(t('opds.badAddress'))
+            return
+        }
+        this.clearAddressError()
         this.status.textContent = t('opds.loading')
         try {
             const response = await this.bridge.opdsFetchFeed(url)
@@ -165,14 +203,17 @@ export class OpdsBrowser {
                 ${book.cover ? `<img data-opds-cover="${i}" alt="" hidden>` : ''}
                 <div><strong>${escapeHTML(book.title || t('book.untitled'))}</strong>
                 ${book.author ? `<p>${escapeHTML(book.author)}</p>` : ''}
-                <div class="opds-downloads">${book.downloads.map((format, f) => `<button type="button" class="btn-secondary-action" data-opds-book="${i}" data-opds-format="${f}">${escapeHTML(t('opds.importFormat', { format: format.extension.toUpperCase() }))}</button>`).join('')}</div></div>
+                ${book.downloads.length
+                    ? `<div class="opds-downloads">${book.downloads.map((format, f) => `<button type="button" class="btn-secondary-action${format.sample ? ' opds-sample-btn' : ''}" data-opds-book="${i}" data-opds-format="${f}">${escapeHTML(t(format.sample ? 'opds.importSample' : 'opds.importFormat', { format: format.extension.toUpperCase() }))}</button>`).join('')}</div>`
+                    : `<p class="opds-unavailable">${escapeHTML(t('opds.unavailable'))}</p>`}</div>
             </li>`).join('')}</ul>`
+        this.results.scrollTop = 0
         for (const button of this.results.querySelectorAll('[data-opds-link]')) {
             button.onclick = () => void this.load(catalog.navigation[Number(button.dataset.opdsLink)].url)
         }
         for (const button of this.results.querySelectorAll('[data-opds-book]')) {
             const book = catalog.publications[Number(button.dataset.opdsBook)]
-            button.onclick = () => void this.download(book, book.downloads[Number(button.dataset.opdsFormat)], button, generation)
+            button.onclick = () => void this.download(book, book.downloads[Number(button.dataset.opdsFormat)], button)
         }
         const covers = [...this.results.querySelectorAll('[data-opds-cover]')].slice(0, 12)
         void this.loadCovers(covers, catalog, generation)
@@ -195,21 +236,26 @@ export class OpdsBrowser {
         }
     }
 
-    async download(book, format, button, generation) {
+    async download(book, format, button) {
         if (button.disabled) return
+        const sessionId = this.sessionId
+        const importSeq = ++this.importSeq
         button.disabled = true
         this.status.textContent = t('opds.importing')
         try {
             const bytes = await this.bridge.opdsDownloadBook(format.url, format.extension)
             if (!bytes?.byteLength) throw new Error('Empty OPDS book')
-            const file = new File([bytes], opdsFilename(book.title, format.extension), { type: format.mime })
+            const baseTitle = format.sample ? `${book.title || t('book.untitled')} (${t('opds.sampleSuffix')})` : book.title
+            const file = new File([bytes], opdsFilename(baseTitle, format.extension), { type: format.mime })
             const jobs = await this.app.importFilesAndWait([file])
-            if (generation === this.generation) {
+            if (sessionId === this.sessionId && importSeq === this.importSeq) {
                 this.status.textContent = t(jobs.some(job => job.status === 'succeeded') ? 'opds.imported' : 'opds.importFailed')
             }
         } catch (error) {
             console.warn('[OPDS] Book import failed:', error)
-            if (generation === this.generation) this.status.textContent = t('opds.importFailed')
+            if (sessionId === this.sessionId && importSeq === this.importSeq) {
+                this.status.textContent = t('opds.importFailed')
+            }
         } finally {
             button.disabled = false
         }

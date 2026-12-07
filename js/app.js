@@ -46,8 +46,7 @@ import {
     setLocale,
     onLocaleChange,
     t,
-    detectPreferredLocale,
-    shouldShowPreOnboardingLocaleGate,
+    initializeFirstLocale,
 } from './i18n.js'
 
 /** Normalizes legacy `'curl'` and viewport-constrained page turn modes cleanly. */
@@ -154,7 +153,8 @@ class UniversalReaderApp {
 
         const isSystemDark = typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches
         let initialTheme = 'light'
-        if (themeMode === 'manual' && savedManualTheme) {
+        const validSavedTheme = ['light', 'dark', 'black', 'sepia', 'green', 'eink'].includes(savedManualTheme)
+        if (themeMode === 'manual' && validSavedTheme) {
             initialTheme = savedManualTheme
         } else {
             themeMode = 'system'
@@ -163,7 +163,7 @@ class UniversalReaderApp {
         // Desktop keeps an explicit reading palette; Android retains system appearance.
         if (!platformBridge.isAndroid) {
             themeMode = 'manual'
-            initialTheme = savedManualTheme && savedManualTheme !== 'system' ? savedManualTheme : initialTheme
+            if (validSavedTheme) initialTheme = savedManualTheme
             try { localStorage.setItem('linden_leaf_theme_mode', 'manual') } catch (_) {}
         }
         this.themeMode = themeMode
@@ -239,8 +239,8 @@ class UniversalReaderApp {
         })
 
         this.bindEvents()
-        this._unsubscribeLocaleChange = onLocaleChange((locale) => {
-            this.handleLocaleChanged(locale)
+        this._unsubscribeLocaleChange = onLocaleChange((locale, meta) => {
+            this.handleLocaleChanged(locale, meta)
         })
         initLocale({ applyDom: true, subscribe: true })
         if (!this.isSatelliteReaderWindow) {
@@ -676,7 +676,6 @@ class UniversalReaderApp {
             .sort((a, b) => a.z - b.z || a.order - b.order).at(-1).element
         const close = top.id === 'global-modal-backdrop' ? this.dialogs.dom.globalModalCancel
             : top.id === 'welcome-modal-backdrop' ? document.getElementById('btn-welcome-skip')
-            : top.id === 'locale-onboarding-backdrop' ? (top.querySelector('.locale-choice-card.recommended') || document.getElementById('btn-locale-choice-zh'))
             : top.querySelector('[id="btn-cancel-chapter-trans-modal"], .footnote-popup-close, .modal-close')
         close?.click()
         return true
@@ -873,9 +872,6 @@ class UniversalReaderApp {
             readerView: document.getElementById('reader-view'),
             readerContentArea: document.getElementById('reader-content-area'),
             bookContainer: document.getElementById('reader-content-area'),
-            heroKpiTodayTime: document.getElementById('hero-kpi-today-time'),
-            heroKpiStreak: document.getElementById('hero-kpi-streak'),
-            heroKpiFinished: document.getElementById('hero-kpi-finished'),
             readerTopBar: document.getElementById('reader-top-bar'),
             readerBottomBar: document.getElementById('reader-bottom-bar'),
             readerPageNumber: document.getElementById('reader-page-number'),
@@ -886,7 +882,6 @@ class UniversalReaderApp {
             btnNavHistoryBack: document.getElementById('btn-nav-history-back'),
             btnNavHistoryForward: document.getElementById('btn-nav-history-forward'),
             btnTogglePinWindow: document.getElementById('btn-toggle-pin-window'),
-            btnShelfSettings: document.getElementById('btn-shelf-settings'),
             btnNavLeft: document.getElementById('btn-nav-left'),
             btnNavRight: document.getElementById('btn-nav-right'),
             btnToggleTts: document.getElementById('btn-toggle-tts'),
@@ -905,7 +900,6 @@ class UniversalReaderApp {
             btnTtsClose: document.getElementById('btn-tts-close'),
             progressSlider: document.getElementById('reader-progress-slider'),
             progressText: document.getElementById('reader-progress-text'),
-            localeOnboardingBackdrop: document.getElementById('locale-onboarding-backdrop'),
             welcomeModalBackdrop: document.getElementById('welcome-modal-backdrop'),
             welcomeUsernameInput: document.getElementById('welcome-username-input'),
             btnWelcomeConfirm: document.getElementById('btn-welcome-confirm'),
@@ -1002,24 +996,6 @@ class UniversalReaderApp {
         }
     }
 
-    openPreOnboardingLocaleGate() {
-        const backdrop = this.dom.localeOnboardingBackdrop
-        if (!backdrop) {
-            this.openWelcomeModal()
-            return
-        }
-        const preferred = detectPreferredLocale()
-        backdrop.querySelectorAll('[data-locale-choice]').forEach(card => {
-            card.classList.toggle('recommended', card.dataset.localeChoice === preferred)
-        })
-        backdrop.style.display = 'flex'
-        backdrop.classList.add('show')
-        setTimeout(() => {
-            const preferredBtn = backdrop.querySelector(`[data-locale-choice="${preferred}"]`)
-            preferredBtn?.focus?.()
-        }, 80)
-    }
-
     _updateWindowTitle(locale = getLocale()) {
         const baseTitle = t('app.windowTitle', {}, locale)
         const bookTitle = String(this.currentBookData?.title || this._currentSnapshot?.title || '').trim()
@@ -1035,26 +1011,41 @@ class UniversalReaderApp {
         platformBridge.setWindowTitle(formatted).catch(() => {})
     }
 
-    handleLocaleChanged(newLocale) {
+    handleLocaleChanged(newLocale, meta = null) {
         this._updateWindowTitle(newLocale)
         try { this.updateUserProfileDisplay?.() } catch (_) {}
-        try { this._populateStoragePaths?.() } catch (_) {}
-        try { this.refreshTtsVoiceOptions?.() } catch (_) {}
         try { this._refreshReaderLocaleLabels?.() } catch (_) {}
-        try { this.bookshelf?.refreshLocale?.() } catch (_) {}
-        try { this.stats?.refreshLocale?.() } catch (_) {}
-        try { this.annotations?.refreshLocale?.() } catch (_) {}
         try { this.appearance?.refreshLocale?.() } catch (_) {}
-        try { this.sync?.refreshLocale?.() } catch (_) {}
-        try { this.updates?.refreshLocale?.() } catch (_) {}
-        try { this.imports?.refreshLocale?.() } catch (_) {}
-        try { this.search?.refreshLocale?.() } catch (_) {}
-        try { this.pdfTools?.refreshLocale?.() } catch (_) {}
-        try { this.aiSidebar?.refreshLocale?.() } catch (_) {}
-        try { this.chapterTranslationManager?.refreshLocale?.() } catch (_) {}
         try { this.onboardingTour?.refreshLocale?.() } catch (_) {}
-        try { window.advancedSettings?.renderUIState?.() } catch (_) {}
-        try { window.mobileShell?.refreshLocale?.() } catch (_) {}
+
+        const runBackgroundLocaleRefresh = () => {
+            try { this._populateStoragePaths?.() } catch (_) {}
+            try { this.refreshTtsVoiceOptions?.() } catch (_) {}
+            try { this.bookshelf?.refreshLocale?.() } catch (_) {}
+            try { this.stats?.refreshLocale?.() } catch (_) {}
+            try { this.annotations?.refreshLocale?.() } catch (_) {}
+            try { this.sync?.refreshLocale?.() } catch (_) {}
+            try { this.updates?.refreshLocale?.() } catch (_) {}
+            try { this.imports?.refreshLocale?.() } catch (_) {}
+            try { this.search?.refreshLocale?.() } catch (_) {}
+            try { this.pdfTools?.refreshLocale?.() } catch (_) {}
+            try { this.aiSidebar?.refreshLocale?.() } catch (_) {}
+            try { this.chapterTranslationManager?.refreshLocale?.() } catch (_) {}
+            try { window.advancedSettings?.renderUIState?.() } catch (_) {}
+            try { window.mobileShell?.refreshLocale?.() } catch (_) {}
+        }
+
+        if (this.appearance?.desktopSettingsPage?.isOpen && typeof requestAnimationFrame === 'function') {
+            const gen = this._deferredLocaleGen = (this._deferredLocaleGen || 0) + 1
+            clearTimeout(this._deferredLocaleTimer)
+            requestAnimationFrame(() => {
+                this._deferredLocaleTimer = setTimeout(() => {
+                    if (gen === this._deferredLocaleGen) runBackgroundLocaleRefresh()
+                }, 0)
+            })
+            return
+        }
+        runBackgroundLocaleRefresh()
     }
 
     _setReaderPageLabel(state) {
@@ -1155,10 +1146,6 @@ class UniversalReaderApp {
             this.cards.dom.quoteUserNameInput.value = currentName
         }
         if (!isInit) {
-            if (!this.isSatelliteReaderWindow && shouldShowPreOnboardingLocaleGate() && this.dom.localeOnboardingBackdrop) {
-                this.openPreOnboardingLocaleGate()
-                return
-            }
             if (!this.isSatelliteReaderWindow && this.dom.welcomeModalBackdrop) {
                 this.openWelcomeModal()
             }
@@ -1407,7 +1394,6 @@ class UniversalReaderApp {
                     // 1. Close any active modal dialogs
                     const modals = [
                         this.dialogs.dom.globalModalBackdrop,
-                        this.dom.localeOnboardingBackdrop,
                         this.dom.welcomeModalBackdrop,
                         this.bookshelf.dom.modalCreateList,
                         this.bookshelf.dom.modalManageBookLists,
@@ -1500,7 +1486,7 @@ class UniversalReaderApp {
                     console.error('Failed to open file from OS event:', err)
                     this.dialogs.showToast(t('app.cannotOpenFile', { error: err.message || t('app.reselectBook') }), 'warning')
                 } finally {
-                    preparedEpub?.book.destroy()
+                    preparedEpub?.book?.destroy?.()
                 }
             }).catch(err => {
                 console.error('[App] Error in file open queue:', err)
@@ -1512,7 +1498,6 @@ class UniversalReaderApp {
         } else {
             platformBridge.rendererReady().catch(() => {})
         };
-        this.rootEvents.on(this.dom.btnShelfSettings, 'click', () => this.annotations.openDrawer('settings'));
         this.sync.setupSyncEventListeners();
         this.updates.setupUpdateEventListeners();
         this.updates.initUpdateService();
@@ -1552,37 +1537,11 @@ class UniversalReaderApp {
     }
 
     _bindProfileAndDataEvents() {
-        const closeLocaleOnboardingModal = () => {
-            const backdrop = this.dom.localeOnboardingBackdrop
-            if (!backdrop) return
-            backdrop.classList.remove('show')
-            clearTimeout(this._localeGateCloseTimer)
-            this._localeGateCloseTimer = setTimeout(() => {
-                if (this.dom.localeOnboardingBackdrop) {
-                    this.dom.localeOnboardingBackdrop.style.display = 'none'
-                }
-            }, 180)
-        }
         this.rootEvents.on(document, 'click', e => {
-            const choiceBtn = e.target?.closest?.('[data-locale-choice]')
-            if (choiceBtn && this.dom.localeOnboardingBackdrop?.classList.contains('show')) {
-                const chosen = choiceBtn.dataset.localeChoice
-                if (chosen) {
-                    setLocale(chosen, { persist: true, broadcast: true, applyDom: true })
-                }
-                closeLocaleOnboardingModal()
-                setTimeout(() => {
-                    if (localStorage.getItem('linden_user_initialized') !== 'true') {
-                        this.openWelcomeModal()
-                    }
-                }, 170)
-                return
-            }
-
             const optionBtn = e.target?.closest?.('[data-locale-option]')
             if (optionBtn) {
                 const next = optionBtn.dataset.localeOption
-                if (next) {
+                if (next && next !== getLocale()) {
                     setLocale(next, { persist: true, broadcast: true, applyDom: true })
                 }
                 return
@@ -1660,10 +1619,12 @@ class UniversalReaderApp {
             this.updateUserProfileDisplay()
         };
         this.rootEvents.on(this.dom.btnWelcomeSkip, 'click', handleWelcomeSkip);
-        this.rootEvents.on(document.getElementById('btn-replay-onboarding-guide'), 'click', () => {
+        this.rootEvents.on(document.getElementById('btn-replay-onboarding-guide'), 'click', async () => {
+            this.appearance.closeDesktopSettingsPage()
             this.annotations.closeDrawer()
             window.mobileShell?.settingsPage?.close?.()
             window.mobileShell?.closeAllSheets?.()
+            if (this.currentBookId) await this.closeReader()
             clearTimeout(this._onboardingLaunchTimer)
             this._onboardingLaunchTimer = setTimeout(() => {
                 this._onboardingLaunchTimer = null
@@ -2618,6 +2579,10 @@ class UniversalReaderApp {
 
     handleGlobalKeydown(e) {
         if (e.defaultPrevented) return
+        if (this.appearance?.desktopSettingsPage?.isOpen && e.key !== 'Escape') {
+            if (e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) e.preventDefault()
+            return
+        }
         const editing = e.target?.isContentEditable || e.target?.closest?.('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="slider"], [role="combobox"], [role="tab"], [role="menuitem"]')
         if (editing && e.key !== 'Escape') return
 
@@ -2654,6 +2619,8 @@ class UniversalReaderApp {
         if (action && !pagingKey && e.key !== 'Escape' && !copyNativePdf) return
         if (pagingKey && (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey)) return
 
+        if (document.querySelector?.('dialog[open]')) return
+
         const openDialogs = [...document.querySelectorAll('.global-modal-backdrop')]
             .filter(el => el.classList.contains('show') && getComputedStyle(el).display !== 'none')
         if (openDialogs.length) {
@@ -2661,7 +2628,6 @@ class UniversalReaderApp {
                 const top = openDialogs.map((el, index) => ({ el, index, z: Number(getComputedStyle(el).zIndex) || 0 }))
                     .sort((a, b) => a.z - b.z || a.index - b.index).at(-1).el
                 const close = top.id === 'global-modal-backdrop' ? this.dialogs.dom.globalModalCancel
-                    : top.id === 'locale-onboarding-backdrop' ? (top.querySelector('.locale-choice-card.recommended') || document.getElementById('btn-locale-choice-zh'))
                     : top.id === 'welcome-modal-backdrop' ? this.dom.btnWelcomeSkip || document.getElementById('btn-welcome-skip')
                     : top.querySelector('.footnote-popup-close, [id="btn-cancel-chapter-trans-modal"]')
                 e.preventDefault()
@@ -2742,8 +2708,8 @@ class UniversalReaderApp {
         }
 
         if (this.dom.bookshelfView.style.display === 'none') {
-            // If any drawer (settings/toc/notes/search) is currently open, do not trigger reader page flips
-            if (this.annotations.activeDrawer) {
+            // If any drawer (settings/toc/notes/search) or Desktop Settings workspace is open, do not trigger reader page flips
+            if (this.annotations.activeDrawer || this.appearance?.desktopSettingsPage?.isOpen || document.getElementById('desktop-settings-workspace')?.hidden === false) {
                 return
             }
 
@@ -3192,12 +3158,6 @@ class UniversalReaderApp {
         this._onboardingLaunchTimer = null
         clearTimeout(this._welcomeCloseTimer)
         this._welcomeCloseTimer = null
-        clearTimeout(this._localeGateCloseTimer)
-        this._localeGateCloseTimer = null
-        if (this.dom.localeOnboardingBackdrop) {
-            this.dom.localeOnboardingBackdrop.classList.remove('show')
-            this.dom.localeOnboardingBackdrop.style.display = 'none'
-        }
         if (this.dom.welcomeModalBackdrop) {
             this.dom.welcomeModalBackdrop.classList.remove('show')
             this.dom.welcomeModalBackdrop.style.display = 'none'
@@ -5491,16 +5451,14 @@ if (typeof window !== 'undefined') {
     window.tracker = tracker
     window.quoteCard = quoteCard
 
-    // Initialize Application on DOM Ready or immediately if DOMContentLoaded already fired
     if (typeof document !== 'undefined') {
-        if (document.readyState === 'loading') {
-            window.addEventListener('DOMContentLoaded', () => {
-                window.app = new UniversalReaderApp()
-                window.readerApp = window.app
-            })
-        } else {
+        const start = async () => {
+            await initializeFirstLocale(() => platformBridge.getInstallerLocale())
             window.app = new UniversalReaderApp()
             window.readerApp = window.app
         }
+        if (document.readyState === 'loading') window.addEventListener('DOMContentLoaded', start, { once: true })
+        else void start()
+
     }
 }

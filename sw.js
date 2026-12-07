@@ -8,15 +8,19 @@ const indexUrl = new URL('index.html', root).href
 const bundled = new Set(files)
 const sourcePreview = revision.startsWith('source-')
 
+const versionQueryPattern = /^\?v=[a-z0-9_.-]+$/i
+const onDemandStaticPattern = /^vendor\/tesseract\/(?:tesseract-core-(?:simd-)?lstm\.wasm\.js|tessdata\/(?:chi_sim|eng)\.traineddata\.gz)$/i
+
 function relativePath(url) {
-    if (url.origin !== root.origin || url.search || !url.pathname.startsWith(root.pathname)) return null
+    if (url.origin !== root.origin || !url.pathname.startsWith(root.pathname)) return null
+    if (url.search && !versionQueryPattern.test(url.search)) return null
     return url.pathname.slice(root.pathname.length)
 }
 
 function staticPath(url) {
     const relative = relativePath(url)
-    return relative != null && (bundled.has(relative) || sourcePreview &&
-        /^(?:js|css|assets|foliate-js-main|vendor\/mammoth|services)\/[a-z0-9_./-]+\.(?:js|mjs|css|png|svg|woff2|wasm|bcmap|pfb|ttf)$/i.test(relative))
+    return relative != null && (bundled.has(relative) || onDemandStaticPattern.test(relative) || (sourcePreview &&
+        /^(?:js|css|assets|foliate-js-main|vendor\/(?:mammoth|onnxruntime|tesseract)|services)\/[a-z0-9_./-]+\.(?:js|mjs|css|png|svg|woff2|wasm|bcmap|pfb|ttf|gz)$/i.test(relative)))
 }
 
 self.addEventListener('install', event => {
@@ -43,13 +47,13 @@ self.addEventListener('activate', event => {
     })())
 })
 
-async function readStatic(request) {
+async function readStatic(request, cacheKey = request) {
     const cache = await caches.open(cacheName)
-    const saved = await cache.match(request)
+    const saved = await cache.match(cacheKey)
     if (saved && !sourcePreview) return saved
     try {
         const response = await fetch(request, { cache: 'no-cache' })
-        if (response.ok && response.type === 'basic' && !response.redirected) await cache.put(request, response.clone())
+        if (response.ok && response.type === 'basic' && !response.redirected) await cache.put(cacheKey, response.clone())
         return response.ok ? response : saved || response
     } catch (error) {
         if (saved) return saved
@@ -64,7 +68,10 @@ self.addEventListener('fetch', event => {
     if (request.mode === 'navigate' && url.origin === root.origin &&
         (url.pathname === root.pathname || url.pathname === new URL(indexUrl).pathname)) {
         event.respondWith(readStatic(indexUrl))
-    } else if (staticPath(url)) event.respondWith(readStatic(request))
+    } else if (staticPath(url)) {
+        const canonicalUrl = url.search ? new URL(relativePath(url), root).href : request
+        event.respondWith(readStatic(request, canonicalUrl))
+    }
 })
 
 // Source previews also retain the first page's already loaded module graph.
@@ -74,5 +81,9 @@ self.addEventListener('message', event => {
     const client = new URL(event.source.url)
     if (client.origin !== root.origin || !client.pathname.startsWith(root.pathname)) return
     const urls = event.data.urls.filter(value => typeof value === 'string' && URL.canParse(value) && staticPath(new URL(value)))
-    event.waitUntil(Promise.allSettled(urls.slice(0, 400).map(url => readStatic(url))))
+    event.waitUntil(Promise.allSettled(urls.slice(0, 400).map(rawUrl => {
+        const parsed = new URL(rawUrl)
+        const canonicalUrl = parsed.search ? new URL(relativePath(parsed), root).href : rawUrl
+        return readStatic(rawUrl, canonicalUrl)
+    })))
 })

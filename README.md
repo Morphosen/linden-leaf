@@ -55,15 +55,16 @@ Built-in **English** and **Simplified Chinese (`简体中文`)** interfaces can 
 - **Publisher Fidelity & Fine Controls**: Preserves publisher EPUB typography by default while unlocking fonts, custom font imports, margins, dual-column spreads, vertical CJK typesetting, named presets, and reversible **Simplified ↔ Traditional Chinese** conversion.
 - **Streaming Large TXT Engine**: Rust-backed incremental chapter streaming handles massive `.txt` novels smoothly alongside encoding detection, poetry formatting, content purification rules, and isolated regex TOC rules.
 
-### Local-First Sync & Obsidian Workflow
-- **Four Sync Backends + Divergence Guard**: Bidirectional incremental sync via **WebDAV**, **Local Folder**, **OneDrive**, or **Google Drive**, with an explicit conflict/divergence banner so remote progress never silently overwrites local reading.
+### Local-First Sync, OPDS & Obsidian Workflow
+- **Causality-Safe Multi-Device Sync (Sync v3)**: Bidirectional incremental sync via **WebDAV**, **Local Folder**, **OneDrive**, or **Google Drive** using immutable pack epochs, PDF freehand ink closure, draft-validated credential switching, and an explicit conflict/divergence banner so remote progress never silently overwrites local reading.
+- **Native OPDS Catalogs & Offline PWA**: Browse public HTTPS Atom/JSON OPDS feeds with direct download queueing, plus installable offline Service Worker shell support for web origins.
 - **Obsidian-Friendly Markdown Sidecar**: Updates Linden Leaf's managed note blocks per book idempotently while keeping your own Obsidian/Logseq prose, tags, and backlinks untouched, alongside `LindenLeaf_Reading_Notes_and_Stats.md`.
 - **Text-Fingerprint Relinking & Kindle Import**: Rebind moved or renamed local books via text fingerprints without losing notes, import deduplicated **Kindle `My Clippings.txt`** highlights, and export/restore full JSON backups anytime.
 
-### Ergonomics, Dictionaries & Listening
-- **Focus & Privacy Aids**: Horizontal reading ruler, paragraph focus dimming, instant Privacy Veil (`Alt+Shift+H`), customizable reader top toolbar with onboarding guide, tactile paper/OLED themes, and **Android 3D WebGL Page Curl**.
+### Ergonomics, Insights & Listening
+- **Workspace & Mobile Polish**: Unified full-width desktop Settings and Reading Insights (Highlights & Notes ledger, editorial Reading Stats, AI Reading History, responsive Library table), customizable reader toolbar, quick onboarding tour, instant Privacy Veil (`Alt+Shift+H`), typography-customizable Note Share Card studio, and refreshed **Android** Home & 3D WebGL Page Curl.
 - **ECDICT + Custom MDict / StarDict**: Download the offline **ECDICT** dictionary on demand or import local **`.mdx`** and **StarDict** dictionaries.
-- **Background TTS & Honest Stats**: System or custom HTTP TTS with Android foreground media controls (lock-screen playback, audio focus, headphone-unplug pause), plus full-library CJK search and overlap-aware reading/listening heatmaps.
+- **Background TTS & Native CJK Search**: System or custom HTTP TTS with Android foreground media controls (lock-screen playback, audio focus, headphone-unplug pause), SQLite FTS5 desktop full-library search, and overlap-aware reading/listening heatmaps.
 
 ### AI Reading Companion (BYOA & BYOK)
 - **Bring Your Own AI (Windows Browser Companion)**: Connect your already logged-in Chrome or Edge session (**ChatGPT**, **Gemini**, **Google AI Studio**, **DeepSeek**, or custom HTTPS sites) via the bundled Chromium extension ([setup guide](extensions/chromium-companion/README.md)) and side-by-side window docking. Keeps one continuous conversation per book without extra API billing or WebView login issues, and lets you pull replies back into your book notes.
@@ -101,7 +102,7 @@ Pre-built Windows (`x64` NSIS installer) and Android (`arm64-v8a` Release APK) p
 # Start desktop dev window
 pnpm tauri dev
 
-# Run all 17 frontend verification suites (syntax, structure, i18n, safety, contracts, OCR, regressions)
+# Run all 24 frontend verification suites (syntax, structure, i18n, safety, contracts, Sync v3, OCR, regressions)
 npm run verify
 
 # Run Rust unit tests
@@ -109,10 +110,10 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib --locked --offline
 
 # Package Windows x64 installer or Android arm64 APK
 powershell -ExecutionPolicy Bypass -File .\scripts\build-windows-current.ps1
-powershell -ExecutionPolicy Bypass -File .\scripts\build-android.ps1 -Mode Release -Version 1.0.0
+powershell -ExecutionPolicy Bypass -File .\scripts\build-android.ps1 -Mode Release
 ```
 
-> Community Android builds without a local release keystore automatically fall back to debug signing (`src-tauri/gen/android/keystore.properties.example`).
+> Both scripts read the app version from `src-tauri/tauri.conf.json`. Android Release requires a release keystore configured as shown in `src-tauri/gen/android/keystore.properties.example`. Use `-Mode Debug` for local testing without a release keystore.
 
 ---
 

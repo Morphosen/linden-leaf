@@ -281,11 +281,12 @@ pub fn compute_side_by_side_layout(
     } else {
         // Narrow/high-DPI fallback: share proportionally without crushing companion below 320 logical px
         let floor_comp = ((320.0 * scale).round() as i32).min(work_w / 2);
-        let floor_reader = work_w - floor_comp;
-        reader_w = reader_w.clamp((work_w as f64 * 0.52).round() as i32, floor_reader.max(work_w / 2));
+        let max_reader = work_w - floor_comp;
+        let min_reader = ((work_w as f64 * 0.52).round() as i32).min(max_reader);
+        reader_w = reader_w.clamp(min_reader, max_reader);
     }
 
-    let comp_w = (work_w - reader_w).max(240);
+    let comp_w = work_w - reader_w;
     let place = if placement == "left" { "left" } else { "right" };
 
     let (reader_visual, companion_visual) = if place == "left" {
@@ -2039,14 +2040,15 @@ pub async fn companion_send_command(
 #[tauri::command]
 pub fn companion_open_extension_folder(app: tauri::AppHandle) -> Result<String, String> {
     let dir = resolve_extension_dir(Some(&app));
-    let dir_str = dir.to_string_lossy().to_string();
+    let raw_str = dir.to_string_lossy().to_string();
+    let dir_str = raw_str.strip_prefix(r"\\?\").unwrap_or(&raw_str).to_string();
     if !dir.exists() {
         return Err(format!("Companion extension folder not found at {}", dir_str));
     }
     #[cfg(target_os = "windows")]
     {
         std::process::Command::new("explorer.exe")
-            .arg(&dir)
+            .arg(&dir_str)
             .spawn()
             .map_err(|e| format!("Failed to open Explorer: {e}"))?;
     }
@@ -2157,6 +2159,23 @@ mod tests {
         // Enabling compact reader lowers reader floor to 520 logical px so 960px screen fits without tight warning
         let compact_plan = compute_side_by_side_layout(work_tight, 1.0, 0.58, "right", true);
         assert!(!compact_plan.tight_screen);
+
+        // At high DPI, each window may have less than 480 logical pixels.
+        let tiny = RectPx { left: -840, top: 16, right: 0, bottom: 960 };
+        for placement in ["left", "right"] {
+            let pair = compute_side_by_side_layout(tiny.clone(), 2.0, 0.58, placement, true);
+            assert!(pair.tight_screen);
+            assert_eq!(pair.reader_visual.width(), 420);
+            assert_eq!(pair.companion_visual.width(), 420);
+            let (left, right) = if placement == "left" {
+                (pair.companion_visual, pair.reader_visual)
+            } else {
+                (pair.reader_visual, pair.companion_visual)
+            };
+            assert_eq!(left.left, tiny.left);
+            assert_eq!(left.right, right.left);
+            assert_eq!(right.right, tiny.right);
+        }
     }
 
     #[cfg(windows)]

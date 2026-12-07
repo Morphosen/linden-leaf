@@ -24,6 +24,18 @@ const escapeHTML = str => (str != null ? String(str) : '')
 const TEXT_SAMPLE_BYTES = 64 * 1024
 const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u
 const LATIN = /\p{Script=Latin}/u
+const COMMON_HAN = '的一是在不了有和人這这中大為为上個个國国我以要他時时來来用們们生到作地於于出就分對对成會会可主發发年動动同工也能下過过子說说產产種种面而方後后多定行學学與与法所民得經经之進进著等部語语門门風风書书長长見见東东開开話话時间間章第回聲声葉叶裡里隨随說说讀读樂乐頭头那不從从將将還还心其前看您好世你好界請请問问歡欢迎迎記记體体臺台灣湾簡简繁設设置置'
+
+const cjkDecodingScore = text => {
+    let score = 0
+    for (const ch of text) {
+        if (ch === '\uFFFD') score -= 16
+        else if ('，。、！？：「」'.includes(ch)) score += 4
+        else if (COMMON_HAN.includes(ch)) score += 5
+        else if (/\p{Script=Han}/u.test(ch)) score += 1
+    }
+    return score
+}
 
 const CONTENT_LABELS = {
     zh: { contents: '扉页 / 目录', front: '扉页 / 题记', end: '终章', continued: n => '（续 ' + n + '）' },
@@ -39,6 +51,17 @@ const detectAndDecode = (buffer, partial = false) => {
         : bytes[0] === 0xFF && bytes[1] === 0xFE ? 'utf-16le'
         : bytes[0] === 0xEF && bytes[1] === 0xBB && bytes[2] === 0xBF ? 'utf-8' : null
     if (bomEncoding) return new TextDecoder(bomEncoding).decode(bytes, { stream: partial })
+    const pairs = Math.floor(Math.min(bytes.length, TEXT_SAMPLE_BYTES) / 2)
+    if (pairs >= 8) {
+        let even = 0, odd = 0
+        for (let i = 0; i < pairs * 2; i += 2) {
+            if (bytes[i] === 0) even++
+            if (bytes[i + 1] === 0) odd++
+        }
+        const unmarkedUtf16 = odd > pairs / 4 && even * 4 < odd ? 'utf-16le'
+            : even > pairs / 4 && odd * 4 < even ? 'utf-16be' : null
+        if (unmarkedUtf16) return new TextDecoder(unmarkedUtf16).decode(bytes, { stream: partial })
+    }
     try {
         return new TextDecoder('utf-8', { fatal: true }).decode(bytes, { stream: partial })
     } catch {
@@ -46,12 +69,12 @@ const detectAndDecode = (buffer, partial = false) => {
         // Latin letter. Require evidence of Chinese prose before choosing it.
         const start = bytes.findIndex(byte => byte >= 0x80)
         const end = Math.min(bytes.length, start + TEXT_SAMPLE_BYTES)
-        const chinese = new TextDecoder('gb18030').decode(bytes.subarray(start, end), { stream: partial || end < bytes.length })
-        const han = (chinese.match(/\p{Script=Han}/gu) || []).length
-        const latin = (chinese.match(/\p{Script=Latin}/gu) || []).length
-        const useChinese = /\p{Script=Han}[\p{Script=Han}，。！？、]/u.test(chinese)
-            || (han > 0 && han * 4 >= latin && !chinese.includes('\uFFFD'))
-        return new TextDecoder(useChinese ? 'gb18030' : 'windows-1252').decode(bytes, { stream: partial })
+        const probe = bytes.subarray(start, end)
+        const decodeProbe = encoding => new TextDecoder(encoding).decode(probe, { stream: partial || end < bytes.length })
+        const gb = cjkDecodingScore(decodeProbe('gb18030'))
+        const big5 = cjkDecodingScore(decodeProbe('big5'))
+        const encoding = big5 > gb && big5 >= 8 ? 'big5' : gb >= 8 ? 'gb18030' : 'windows-1252'
+        return new TextDecoder(encoding).decode(bytes, { stream: partial })
     }
 }
 
@@ -463,10 +486,7 @@ export const makeStreamingTXT = async (file, options = {}) => {
     if (!bridge || !file?.nativePath || typeof bridge.txtOpenStream !== 'function') {
         throw new Error('Streaming TXT backend unavailable')
     }
-    const patternStrings = Array.isArray(customTxtPatterns)
-        ? customTxtPatterns.map(p => (typeof p === 'string' ? p : (p?.pattern || ''))).filter(Boolean)
-        : null
-    const meta = await bridge.txtOpenStream(file.nativePath, patternStrings)
+    const meta = await bridge.txtOpenStream(file.nativePath)
     const streamId = meta?.streamId || meta?.stream_id
     const chapters = Array.isArray(meta?.chapters) ? meta.chapters : []
     if (!streamId || chapters.length === 0) {
@@ -474,7 +494,14 @@ export const makeStreamingTXT = async (file, options = {}) => {
         throw new Error('Empty TXT stream metadata')
     }
 
-    const headRaw = await bridge.txtReadChapter(streamId, 0).catch(() => '')
+    const readChapter = index => bridge.txtReadChapter(streamId, index, meta.encoding || 'utf-8')
+    let headRaw
+    try {
+        headRaw = await readChapter(0)
+    } catch (error) {
+        await bridge.txtCloseStream(streamId)
+        throw error
+    }
     const parsedMeta = txtMetadata(filename, headRaw || '')
     const language = meta.language || parsedMeta.language || 'zh-CN'
     const title = parsedMeta.title || resolveBookTitle(filename)
@@ -504,7 +531,7 @@ export const makeStreamingTXT = async (file, options = {}) => {
             htmlCache.set(index, existing)
             return existing
         }
-        let chapterText = index === 0 && headRaw ? headRaw : await bridge.txtReadChapter(streamId, index)
+        let chapterText = index === 0 ? headRaw : await readChapter(index)
         if (purifyCfg?.enabled) {
             chapterText = purifyTxtContent(chapterText, purifyCfg)
         }
@@ -531,7 +558,7 @@ export const makeStreamingTXT = async (file, options = {}) => {
     const sections = chapters.map((ch, index) => ({
         id: index,
         title: ch.title || `${title} (${index + 1})`,
-        size: Math.max(256, Number(ch.byteLen ?? ch.byte_len ?? 2048)),
+        size: Math.max(256, Number(ch.byteLen ?? ch.byte_len ?? (ch.endByte - ch.startByte || 2048))),
         load: async () => {
             if (urlCache.has(index)) {
                 const existingUrl = urlCache.get(index)
@@ -583,7 +610,8 @@ export const makeStreamingTXT = async (file, options = {}) => {
 }
 
 export const makeTXT = async (file, { filename = file.name, legacyLayout = false, purifyConfig = txtPurifyConfig, disableStreaming = false } = {}) => {
-    if (!legacyLayout && !disableStreaming && file?.nativePath && (file?.size || 0) > 4 * 1024 * 1024
+    // Custom rules use the shared JavaScript regex worker, including flags and title capture groups.
+    if (!legacyLayout && !disableStreaming && !customTxtPatterns?.length && file?.nativePath && (file?.size || 0) > 4 * 1024 * 1024
         && typeof window !== 'undefined' && window.platformBridge?.isTauri
         && typeof window.platformBridge.txtOpenStream === 'function') {
         try {

@@ -1,6 +1,7 @@
 /* Mobile settings reuse the application's live controls and persistence handlers. */
 import { advancedSettings } from './advanced-settings.js'
-import { t } from './i18n.js'
+import { t, isEnglish } from './i18n.js'
+import { renderAboutColophon } from './about-colophon.js'
 
 const GROUPS = {
     appearance: { get title() { return t('mobileSettings.group.appearance.title') }, get note() { return t('mobileSettings.group.appearance.note') }, ids: ['book-override-section', 'theme-settings-section', 'pdf-paper-settings-section', 'android-pdf-engine-section', 'font-settings-section', 'reading-presets-section', 'typography-settings-section', 'adv-group-typography'] },
@@ -122,18 +123,36 @@ export class MobileSettings {
                 this.host.appendChild(node)
             }
             this.refinePresentation(key)
+            if (key === 'about') {
+                renderAboutColophon(this.host, { app: window.app, isMobile: true })
+            }
             advancedSettings.renderUIState()
         }
         this.host.scrollTop = 0
     }
 
     refinePresentation(key) {
-        if (key !== 'tts') return
         const changeText = (node, text) => {
             if (!node) return
             this.presentation.push({ node, text: node.textContent })
             node.textContent = text
         }
+        if (key === 'ai') {
+            const desc = this.host.querySelector('#ai-settings-section [data-i18n="settings.aiDesc"]')
+            const tip = this.host.querySelector('#ai-api-disabled-hint')
+            if (desc) {
+                changeText(desc, isEnglish()
+                    ? 'Configure an OpenAI-compatible API for reading Q&A, passage explanations, and bilingual chapter translation.'
+                    : '配置自备 OpenAI 兼容 API，用于阅读问答、段落精讲与章节双语翻译。')
+            }
+            if (tip) {
+                changeText(tip, isEnglish()
+                    ? 'Enable the switch above and enter your Endpoint / API Key to use AI Q&A and bilingual translation directly while reading.'
+                    : '开启右上角开关并填入 Endpoint / Key，即可在阅读时直接使用问答与整章双语翻译。')
+            }
+            return
+        }
+        if (key !== 'tts') return
         changeText(this.host.querySelector('.advanced-group-title'), t('mobileSettings.ttsTitle'))
         changeText(this.host.querySelector('#setting-tts-provider')?.closest('.control-row')?.querySelector('.control-label'), t('mobileSettings.ttsSource'))
         const providerNames = {

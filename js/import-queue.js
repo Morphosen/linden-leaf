@@ -174,7 +174,7 @@ export class ImportQueue {
         if (!job) return
         if (job.status === 'queued') {
             job.status = 'cancelled'
-            job.phase = 'done'
+            job.phase = 'cancelled'
             job.progressText = t('importQueue.progress.cancelled')
             this._releaseTerminalJobResources(job)
             this._notifyJobChange(job)
@@ -474,13 +474,7 @@ export class ImportQueue {
             job.bytesProcessed = fileObj.size
             job.durationMs.read = Math.round(performance.now() - t0_read)
 
-            if (signal.aborted) {
-                job.status = 'cancelled'
-                if (nativeSnapshotPath && platformBridge.reclaimSnapshot) {
-                    platformBridge.reclaimSnapshot(nativeSnapshotPath).catch(() => {})
-                }
-                return
-            }
+            if (isAborted()) throw new DOMException('Import cancelled', 'AbortError')
 
             // Phase 2: Metadata extraction (fast lightweight parser without full reader instantiation)
             job.phase = 'parsing'
@@ -657,14 +651,17 @@ const formatContributor = contributor => {
 
             savedBookId = null
             let reuseExisting = Boolean(sameContent && !sameContent.isCloudOnly)
-            if (reuseExisting && raw.receiveParsedEpub) {
+            const promoteToShelf = Boolean(match?.isRecentOnly && !raw.isRecentOnly)
+            if (reuseExisting && (raw.receiveParsedEpub || promoteToShelf)) {
                 const snapshot = await db.getBookFileSnapshot(sameContent.id)
                 reuseExisting = Boolean(snapshot?.blob && (!snapshot.nativeSnapshotOnly ||
                     await platformBridge.validateNativeSnapshot(snapshot.nativeSnapshotPath, snapshot.nativeSnapshotSize)))
             }
+            if (isAborted()) throw new DOMException('Import cancelled', 'AbortError')
 
             if (reuseExisting) {
                 savedBookId = sameContent.id
+                if (promoteToShelf) await db.saveBook({ id: savedBookId, isRecentOnly: false })
                 if (nativeSnapshotPath && nativeSnapshotPath !== sameContent.nativeSnapshotPath) {
                     await platformBridge.reclaimSnapshot(nativeSnapshotPath)
                     nativeSnapshotPath = null
@@ -682,6 +679,7 @@ const formatContributor = contributor => {
                     filename: fileName,
                     isCloudOnly: false,
                     hasLocalFile: true,
+                    ...(promoteToShelf ? { isRecentOnly: false } : {}),
                     updatedAt: Date.now()
                 })
                 if (!match.coverBlob && initialCoverBlob) {

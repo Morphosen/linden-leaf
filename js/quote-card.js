@@ -4,7 +4,25 @@
  */
 
 import { DEFAULT_READER_NAME } from './ui-format.js'
-import { t } from './i18n.js'
+import { t, isEnglish } from './i18n.js'
+
+export const FONT_STYLES = [
+    {
+        id: 'serif',
+        get name() { return isEnglish() ? 'Editorial Serif' : '思源宋体' },
+        family: "'Lora', 'Noto Serif SC', 'Source Han Serif SC', '思源宋体', 'Songti SC', Georgia, serif"
+    },
+    {
+        id: 'kai',
+        get name() { return isEnglish() ? 'WenKai' : '霞鹜文楷' },
+        family: "'LXGW WenKai', 'Kaiti SC', 'STKaiti', 'KaiTi', 'Noto Serif SC', serif"
+    },
+    {
+        id: 'sans',
+        get name() { return isEnglish() ? 'Clean Sans' : '现代无衬线' },
+        family: "'Plus Jakarta Sans', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif"
+    }
+]
 
 export const THEMES = [
     {
@@ -162,27 +180,47 @@ const storedReaderName = () => {
 
 export class QuoteCardGenerator {
     constructor() {
-        this.currentThemeId = 'dark'
+        this.currentThemeId = 'beige'
+        this.currentFontId = (typeof localStorage !== 'undefined' && localStorage.getItem('linden_quote_card_font')) || 'serif'
         this.titleLayout = 'vertical' // 'vertical' | 'horizontal'
         this.userName = storedReaderName()
         this.bookTitle = ''
         this.author = ''
         this.quoteText = ''
+        this.noteText = ''
+        this.includeNote = true
         this.chapterTitle = ''
         this.locationInfo = ''
         this.pageIndex = ''
     }
 
-    setData({ bookTitle, author, quoteText, chapterTitle, locationInfo, pageIndex, userName }) {
+    setData({ bookTitle, author, quoteText, noteText, chapterTitle, locationInfo, pageIndex, userName }) {
         this.bookTitle = (bookTitle || '').trim()
         this.author = (author || '').trim()
         this.quoteText = quoteText || ''
+        this.noteText = (noteText || '').trim()
+        this.includeNote = Boolean(this.noteText)
         this.chapterTitle = chapterTitle || ''
         const pageStr = pageIndex ? String(pageIndex).trim() : ''
         this.locationInfo = locationInfo || (pageStr ? ((pageStr.startsWith('第') || /^p(?:age)?\.?\s*\d/i.test(pageStr)) ? pageStr : t('common.pageNumber', { page: pageStr })) : '')
         this.pageIndex = this.locationInfo
         const savedUserName = storedReaderName()
         this.userName = userName || savedUserName
+    }
+
+    setFont(fontId) {
+        if (FONT_STYLES.some(f => f.id === fontId)) {
+            this.currentFontId = fontId
+            try { localStorage.setItem('linden_quote_card_font', fontId) } catch (_) {}
+        }
+    }
+
+    getFont() {
+        return FONT_STYLES.find(f => f.id === this.currentFontId) || FONT_STYLES[0]
+    }
+
+    setIncludeNote(enabled) {
+        this.includeNote = Boolean(enabled)
     }
 
     formatSourceMeta() {
@@ -373,8 +411,8 @@ export class QuoteCardGenerator {
         const measureCanvas = document.createElement('canvas')
         const mctx = measureCanvas.getContext('2d')
 
-        // Font settings - Classical literary serif
-        const serifFont = "'Noto Serif SC', 'Source Han Serif SC', '思源宋体', 'Songti SC', 'STSong', 'SimSun', serif"
+        // Font settings - User-selectable editorial typography
+        const serifFont = this.getFont().family
 
         // 1. Measure Header Height & Analyze Layout
         let headerHeight = 0
@@ -423,6 +461,18 @@ export class QuoteCardGenerator {
         const quoteLineHeight = 48
         const quoteTextHeight = quoteLines.length * quoteLineHeight
 
+        // 2.5 Measure Personal Note (Optional thought callout below quote)
+        const activeNote = this.includeNote ? (this.noteText || '').trim() : ''
+        let noteLines = []
+        let noteBlockHeight = 0
+        const noteIndent = 16
+        const noteLineHeight = 30
+        if (activeNote) {
+            mctx.font = `17px ${serifFont}`
+            noteLines = this.wrapText(mctx, activeNote, contentWidth - noteIndent)
+            noteBlockHeight = 22 + noteLines.length * noteLineHeight
+        }
+
         // 3. Measure Source Meta (Chapter / Location)
         const sourceMeta = this.formatSourceMeta()
         let sourceMetaLines = []
@@ -436,6 +486,7 @@ export class QuoteCardGenerator {
         // 4. Calculate Balanced Padding & Total Height (Bottom padding matches visual side margins)
         const topPadding = 54
         const headerToQuoteGap = headerHeight > 0 ? 40 : 0
+        const quoteToNoteGap = noteBlockHeight > 0 ? 24 : 0
         const quoteToMetaGap = sourceMetaHeight > 0 ? 26 : 0
         const metaToDividerGap = 28
         const dividerHeight = 1
@@ -446,6 +497,7 @@ export class QuoteCardGenerator {
         const bottomPadding = 50
 
         const calculatedHeight = topPadding + headerHeight + headerToQuoteGap + quoteTextHeight
+            + quoteToNoteGap + noteBlockHeight
             + quoteToMetaGap + sourceMetaHeight + metaToDividerGap + dividerHeight
             + dividerToFooterGap + footerLine1Height + footerLineGap + footerLine2Height + bottomPadding
 
@@ -556,7 +608,31 @@ export class QuoteCardGenerator {
             ctx.fillText(quoteLines[i], padding, currentY + i * quoteLineHeight + 20)
         }
 
-        currentY += quoteTextHeight + quoteToMetaGap
+        currentY += quoteTextHeight
+
+        // 3.5 Draw Personal Note Callout (Optional)
+        if (noteLines.length > 0) {
+            currentY += quoteToNoteGap
+            const barTop = currentY + 2
+            const barBottom = currentY + noteBlockHeight - 6
+            ctx.fillStyle = theme.id === 'dark' || theme.id === 'navy' ? 'rgba(229, 139, 109, 0.72)' : 'rgba(201, 104, 70, 0.72)'
+            ctx.fillRect(padding, barTop, 3, Math.max(16, barBottom - barTop))
+
+            ctx.font = `600 13px ${serifFont}`
+            ctx.fillStyle = theme.metaColor
+            ctx.textAlign = 'left'
+            ctx.textBaseline = 'alphabetic'
+            ctx.fillText(isEnglish() ? 'Note' : '想法', padding + noteIndent, currentY + 13)
+
+            ctx.font = `17px ${serifFont}`
+            ctx.fillStyle = theme.authorColor
+            for (let i = 0; i < noteLines.length; i++) {
+                ctx.fillText(noteLines[i], padding + noteIndent, currentY + 22 + i * noteLineHeight + 16)
+            }
+            currentY += noteBlockHeight
+        }
+
+        currentY += quoteToMetaGap
 
         // 4. Draw Source Meta (Chapter / Location)
         if (sourceMetaLines.length > 0) {

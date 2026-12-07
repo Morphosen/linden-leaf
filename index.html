@@ -83,8 +83,12 @@
   <link rel="stylesheet" href="./css/main.css"/>
   <link rel="stylesheet" href="./css/desktop-settings.css"/>
   <link rel="stylesheet" href="./css/desktop-ui.css"/>
+  <link rel="stylesheet" href="./css/desktop-stats.css"/>
+  <link rel="stylesheet" href="./css/desktop-settings-page.css"/>
+  <link rel="stylesheet" href="./css/desktop-popovers.css"/>
   <link rel="stylesheet" href="./css/reader-companion.css"/>
   <link rel="stylesheet" href="./css/opds-browser.css"/>
+  <link rel="stylesheet" href="./css/sync-v3.css"/>
   <link rel="icon" type="image/png" href="./assets/icon.png"/>
   <link rel="manifest" href="./manifest.webmanifest"/>
   <meta name="theme-color" content="#f4efe7"/>
@@ -230,11 +234,11 @@
               <button id="btn-open-cross-search" type="button" class="leaf-field-action header-cross-search-trigger" title="跨书全文检索" data-i18n-title="shelf.crossSearchTitle" data-i18n="shelf.crossSearchShort">全文</button>
             </div>
 
-            <button class="btn-header-action" type="button" id="btn-open-opds" title="OPDS 书源" data-i18n-title="opds.title" aria-label="OPDS 书源" data-i18n-aria-label="opds.title">
+            <button class="btn-header-action toolbar-icon-button" type="button" id="btn-open-opds" title="OPDS 书源" data-i18n-title="opds.title" aria-label="OPDS 书源" data-i18n-aria-label="opds.title">
               <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18 15 15 0 0 1 0-18Z"/></svg>
             </button>
             <!-- Import Book Button -->
-            <button class="btn-header-action" id="btn-import" title="添加图书" data-i18n-title="shelf.importTitle">
+            <button class="btn-header-action toolbar-icon-button" id="btn-import" title="添加图书" data-i18n-title="shelf.importTitle">
               <svg class="icon" viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
             </button>
             <input type="file" id="file-input" multiple accept=".epub,.txt,.pdf,.mobi,.azw3,.azw,.fb2,.cbz,.md,.docx" hidden style="display: none !important; position: absolute !important; width: 0 !important; height: 0 !important; opacity: 0 !important; pointer-events: none !important; clip: rect(0,0,0,0) !important;"/>
@@ -255,24 +259,24 @@
               </button>
             </div>
             <div class="shelf-controls-right">
-              <button class="btn-shelf-subbar-action" id="btn-list-add-books" title="添加图书到此书单" data-i18n-title="shelf.listAddBooksTitle" style="display: none;">
+              <button class="btn-shelf-subbar-action toolbar-icon-button" id="btn-list-add-books" title="添加图书到此书单" data-i18n-title="shelf.listAddBooksTitle" style="display: none;">
                 <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="12" y1="18" x2="12" y2="12"/><line x1="9" y1="15" x2="15" y2="15"/></svg>
               </button>
-              <button class="btn-shelf-subbar-action" id="btn-link-folder" title="链接本地文件夹为书库 (F07)" data-i18n-title="shelf.linkFolderTitle">
+              <button class="btn-shelf-subbar-action toolbar-icon-button" id="btn-link-folder" title="链接本地文件夹为书库 (F07)" data-i18n-title="shelf.linkFolderTitle">
                 <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path><line x1="12" y1="11" x2="12" y2="17"></line><line x1="9" y1="14" x2="15" y2="14"></line></svg>
               </button>
-              <button class="btn-shelf-subbar-action" id="btn-header-favorite" title="只看收藏的书 / 快速切换收藏" data-i18n-title="shelf.favFilterTitle">
+              <button class="btn-shelf-subbar-action toolbar-icon-button" id="btn-header-favorite" title="只看收藏的书 / 快速切换收藏" data-i18n-title="shelf.favFilterTitle">
                 <svg class="icon icon-sm" viewBox="0 0 24 24">
                   <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>
                 </svg>
               </button>
-              <button class="btn-shelf-subbar-action" id="btn-batch-mode" title="多选模式 (批量标签/移除)" data-i18n-title="shelf.batchModeTitle">
+              <button class="btn-shelf-subbar-action toolbar-icon-button" id="btn-batch-mode" title="多选模式 (批量标签/移除)" data-i18n-title="shelf.batchModeTitle">
                 <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                   <polyline points="9 11 12 14 22 4"/>
                   <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/>
                 </svg>
               </button>
-              <button class="btn-shelf-subbar-action" id="btn-sort-toggle" title="排序方式" data-i18n-title="shelf.sortTitle">
+              <button class="btn-shelf-subbar-action toolbar-icon-button toolbar-icon-button--wide" id="btn-sort-toggle" title="排序方式" data-i18n-title="shelf.sortTitle">
                 <svg class="icon icon-sm" viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/></svg>
                 <svg class="icon" style="width: 10px; height: 10px; margin-left: 2px;" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
               </button>
@@ -290,10 +294,10 @@
                 <div class="sort-menu-item active" data-order="desc"><span data-i18n="shelf.order.desc">降序</span><span class="order-check">✓</span></div>
               </div>
               <div class="view-mode-switcher">
-                <button class="btn-view-mode active" id="btn-view-grid" title="现代极简网格" data-i18n-title="shelf.viewGridTitle">
+                <button class="btn-view-mode toolbar-icon-button active" id="btn-view-grid" title="现代极简网格" data-i18n-title="shelf.viewGridTitle">
                   <svg class="icon icon-sm" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
                 </button>
-                <button class="btn-view-mode" id="btn-view-list" title="详细列表视图" data-i18n-title="shelf.viewListTitle">
+                <button class="btn-view-mode toolbar-icon-button" id="btn-view-list" title="详细列表视图" data-i18n-title="shelf.viewListTitle">
                   <svg class="icon icon-sm" viewBox="0 0 24 24"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
                 </button>
               </div>
@@ -440,13 +444,13 @@
             <table class="leaf-table-view">
               <thead>
                 <tr>
-                  <th class="leaf-table-header" style="width: 44px; text-align: center;">★</th>
-                  <th class="leaf-table-header" data-i18n="shelf.sort.title">标题</th>
-                  <th class="leaf-table-header" data-i18n="shelf.col.author">作者</th>
-                  <th class="leaf-table-header" data-i18n="shelf.col.formatSize">格式与大小</th>
-                  <th class="leaf-table-header" data-i18n="shelf.col.progress">阅读进度</th>
-                  <th class="leaf-table-header" data-i18n="shelf.sort.addedAt">添加日期</th>
-                  <th class="leaf-table-header" style="width: 120px; text-align: center;" data-i18n="shelf.col.actions">操作</th>
+                  <th class="leaf-table-header leaf-table-col-fav">★</th>
+                  <th class="leaf-table-header leaf-table-col-title" data-i18n="shelf.sort.title">标题</th>
+                  <th class="leaf-table-header leaf-table-col-author" data-i18n="shelf.col.author">作者</th>
+                  <th class="leaf-table-header leaf-table-col-format" data-i18n="shelf.col.formatSize">格式与大小</th>
+                  <th class="leaf-table-header leaf-table-col-progress" data-i18n="shelf.col.progress">阅读进度</th>
+                  <th class="leaf-table-header leaf-table-col-date" data-i18n="shelf.sort.addedAt">添加日期</th>
+                  <th class="leaf-table-header leaf-table-col-actions" data-i18n="shelf.col.actions">操作</th>
                 </tr>
               </thead>
               <tbody id="books-table-body"></tbody>
@@ -793,20 +797,20 @@
       <!-- Top Bar -->
       <header id="reader-top-bar" class="reader-top-bar">
         <div class="reader-top-left">
-          <button id="btn-back-to-shelf" class="btn-tool" title="返回书架" data-i18n-title="reader.backToShelf">
+          <button id="btn-back-to-shelf" class="btn-tool toolbar-icon-button" title="返回书架" data-i18n-title="reader.backToShelf">
             <svg class="icon" viewBox="0 0 24 24">
               <line x1="19" y1="12" x2="5" y2="12"/>
               <polyline points="12 19 5 12 12 5"/>
             </svg>
           </button>
           <button id="btn-add-to-shelf" class="btn-tool btn-add-to-shelf" style="display: none; padding: 2px 8px; font-size: 0.76rem; border-radius: 4px; background: var(--brand-terracotta, #da7756); color: #fff; border: none; cursor: pointer; margin-right: 4px;" title="将此临时阅读的文件加入我的书架 (F01)" data-i18n-title="reader.addToShelfTitle" data-i18n="reader.addToShelfBtn">加入书架</button>
-          <button id="btn-nav-history-back" class="btn-tool" disabled title="后退到上一位置 (Alt+Left)" data-i18n-title="reader.navBackTitle">
+          <button id="btn-nav-history-back" class="btn-tool toolbar-icon-button" disabled title="后退到上一位置 (Alt+Left)" data-i18n-title="reader.navBackTitle">
             <svg class="icon icon-sm" viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"></polyline></svg>
           </button>
-          <button id="btn-nav-history-forward" class="btn-tool" disabled title="前进到下一位置 (Alt+Right)" data-i18n-title="reader.navForwardTitle">
+          <button id="btn-nav-history-forward" class="btn-tool toolbar-icon-button" disabled title="前进到下一位置 (Alt+Right)" data-i18n-title="reader.navForwardTitle">
             <svg class="icon icon-sm" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"></polyline></svg>
           </button>
-          <button id="btn-toggle-toc" class="btn-tool" title="目录导航" data-i18n-title="reader.tocTitle">
+          <button id="btn-toggle-toc" class="btn-tool toolbar-icon-button" title="目录导航" data-i18n-title="reader.tocTitle">
             <svg class="icon" viewBox="0 0 24 24">
               <line x1="8" y1="6" x2="21" y2="6"/>
               <line x1="8" y1="12" x2="21" y2="12"/>
@@ -821,25 +825,25 @@
         <div id="reader-book-title" class="reader-title-center" data-i18n="common.loading">加载中...</div>
 
         <div class="reader-top-right">
-          <button id="btn-toggle-pin-window" class="btn-tool" title="窗口置顶 (F04)" data-i18n-title="reader.pinWindowTitle">
+          <button id="btn-toggle-pin-window" class="btn-tool toolbar-icon-button" title="窗口置顶 (F04)" data-i18n-title="reader.pinWindowTitle">
             <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <line x1="12" y1="17" x2="12" y2="22"></line>
               <path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a1 1 0 0 0 0-2H8a1 1 0 0 0 0 2h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"></path>
             </svg>
           </button>
-          <button id="btn-pin-ref-page" class="btn-tool" title="固定参考页 (F06)" data-i18n-title="reader.refPageTitle" style="display: none;">
+          <button id="btn-pin-ref-page" class="btn-tool toolbar-icon-button" title="固定参考页 (F06)" data-i18n-title="reader.refPageTitle" style="display: none;">
             <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 3H8a2 2 0 0 0-2 2v16l6-3 6 3V5a2 2 0 0 0-2-2z"/></svg>
           </button>
-          <button id="btn-ocr-page" class="btn-tool" title="OCR 识别当前页为可划选层 (F11/M08)" data-i18n-title="reader.ocrPageTitle" style="display: none;">
+          <button id="btn-ocr-page" class="btn-tool toolbar-icon-button" title="OCR 识别当前页为可划选层 (F11/M08)" data-i18n-title="reader.ocrPageTitle" style="display: none;">
             <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M4 7V4h3"/><path d="M20 7V4h-3"/><path d="M4 17v3h3"/><path d="M20 17v3h-3"/><line x1="9" y1="12" x2="15" y2="12"/><line x1="12" y1="9" x2="12" y2="15"/></svg>
           </button>
-          <button id="btn-toggle-search" class="btn-tool" title="全文检索" data-i18n-title="reader.fulltextSearchTitle">
+          <button id="btn-toggle-search" class="btn-tool toolbar-icon-button" title="全文检索" data-i18n-title="reader.fulltextSearchTitle">
             <svg class="icon" viewBox="0 0 24 24">
               <circle cx="11" cy="11" r="8"/>
               <line x1="21" y1="21" x2="16.65" y2="16.65"/>
             </svg>
           </button>
-          <button id="btn-toggle-notes" class="btn-tool" title="划线与笔记" data-i18n-title="nav.highlightsAndNotes">
+          <button id="btn-toggle-notes" class="btn-tool toolbar-icon-button" title="划线与笔记" data-i18n-title="nav.highlightsAndNotes">
             <svg class="icon" viewBox="0 0 24 24">
               <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
               <polyline points="14 2 14 8 20 8"/>
@@ -848,31 +852,31 @@
               <polyline points="10 9 9 9 8 9"/>
             </svg>
           </button>
-          <button id="btn-export-annotated-pdf" class="btn-tool" title="导出带批注 PDF (F12)" data-i18n-title="reader.exportPdfTitle" style="display: none;">
+          <button id="btn-export-annotated-pdf" class="btn-tool toolbar-icon-button" title="导出带批注 PDF (F12)" data-i18n-title="reader.exportPdfTitle" style="display: none;">
             <svg class="icon" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
           </button>
-          <button id="btn-toggle-ai-sidebar" class="btn-tool" title="AI 阅读助手 (快捷侧栏)" data-i18n-title="reader.aiSidebarTitle">
+          <button id="btn-toggle-ai-sidebar" class="btn-tool toolbar-icon-button" title="AI 阅读助手 (快捷侧栏)" data-i18n-title="reader.aiSidebarTitle">
             <svg class="icon" viewBox="0 0 24 24"><path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/></svg>
           </button>
-          <button id="btn-chapter-translate" class="btn-tool" aria-label="翻译当前章节" data-i18n-aria-label="chapterTrans.modalTitle" title="翻译当前章节" data-i18n-title="reader.chapterTransTitle">
+          <button id="btn-chapter-translate" class="btn-tool toolbar-icon-button" aria-label="翻译当前章节" data-i18n-aria-label="chapterTrans.modalTitle" title="翻译当前章节" data-i18n-title="reader.chapterTransTitle">
             <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 8 6 6M4 14l6-6 2-3M2 5h12M7 2h1M22 22l-5-10-5 10M14 18h6"/></svg>
           </button>
-          <button id="btn-toggle-tts" class="btn-tool" title="语音朗读 (TTS)" data-i18n-title="reader.ttsTitle" aria-label="语音朗读" data-i18n-aria-label="reader.ttsAria">
+          <button id="btn-toggle-tts" class="btn-tool toolbar-icon-button" title="语音朗读 (TTS)" data-i18n-title="reader.ttsTitle" aria-label="语音朗读" data-i18n-aria-label="reader.ttsAria">
             <svg class="icon" viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
           </button>
-          <button id="btn-toggle-settings" class="btn-tool" title="排版与主题设置" data-i18n-title="reader.settingsTitle">
+          <button id="btn-toggle-settings" class="btn-tool toolbar-icon-button" title="排版与主题设置" data-i18n-title="reader.settingsTitle">
             <svg class="icon" viewBox="0 0 24 24">
               <circle cx="12" cy="12" r="3"/>
               <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/>
             </svg>
           </button>
-          <button id="btn-toggle-fullscreen" class="btn-tool" title="全屏阅读 (快捷键 F)" data-i18n-title="reader.fullscreenTitle">
+          <button id="btn-toggle-fullscreen" class="btn-tool toolbar-icon-button" title="全屏阅读 (快捷键 F)" data-i18n-title="reader.fullscreenTitle">
             <svg class="icon" viewBox="0 0 24 24">
               <path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/>
             </svg>
           </button>
           <div id="reader-toolbar-overflow-wrap" class="reader-toolbar-overflow-wrap" hidden>
-            <button id="btn-reader-toolbar-overflow" class="btn-tool" type="button" aria-haspopup="menu" aria-expanded="false" title="更多菜单工具" data-i18n-title="toolbar.overflowTitle">
+            <button id="btn-reader-toolbar-overflow" class="btn-tool toolbar-icon-button" type="button" aria-haspopup="menu" aria-expanded="false" title="更多菜单工具" data-i18n-title="toolbar.overflowTitle">
               <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
                 <circle cx="5" cy="12" r="1.6" fill="currentColor" stroke="none"/>
                 <circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/>
@@ -1042,19 +1046,6 @@
         </div>
       </aside>
 
-      <!-- Subtle Companion Floating Control Bar (shown only while External Browser AI is active) -->
-      <div id="companion-floating-bar" class="companion-floating-bar desktop-only" role="group" aria-label="浏览器 AI 伴读" data-i18n-aria-label="companion.firstRunExtTitle" style="display: none;">
-        <span id="companion-bar-provider-label" class="companion-bar-provider"></span>
-        <span class="companion-bar-connection"><span id="companion-bar-conn-dot" class="companion-conn-dot" aria-hidden="true"></span><span id="companion-bar-status" role="status"></span></span>
-        <button type="button" id="btn-companion-connection" class="companion-bar-btn is-primary" data-i18n="companion.extOpenWizardBtn" hidden>连接扩展</button>
-        <button type="button" id="btn-companion-dock" class="companion-bar-btn" title="将外部 AI 窗口重新对齐到阅读器侧边" data-i18n-title="companion.barDockTitle" data-i18n="companion.barDockBtn">并排对齐</button>
-        <button type="button" id="btn-companion-snap" class="companion-bar-btn active" title="开启或解除窗口松手磁吸（解除不丢引用）" data-i18n-title="companion.barSnapTitle" data-i18n="companion.barSnapBtn">磁吸</button>
-        <button type="button" id="btn-companion-compact" class="companion-bar-btn active" title="切换伴读标签页可逆紧凑样式与缩放" data-i18n-title="companion.barCompactTitle" data-i18n="companion.barCompactBtn">紧凑</button>
-        <button type="button" id="btn-companion-pick-win" class="companion-bar-btn" title="手动选择桌面已打开的浏览器或 AI 窗口进行并排" data-i18n-title="companion.barPickWinTitle" data-i18n="companion.barPickWinBtn">绑定窗口</button>
-        <button type="button" id="btn-companion-save-back" class="companion-bar-btn is-primary" title="将复制的 AI 回答精确存回所选原文批注 (Alt+Shift+S)" data-i18n-title="companion.barSaveBackTitle" data-i18n="companion.barSaveBackBtn">保存剪贴板解释</button>
-        <button type="button" id="btn-companion-close-bar" class="btn-ai-close-action" title="收起伴读控制条" data-i18n-title="companion.barCloseTitle" aria-label="收起伴读控制条" data-i18n-aria-label="companion.barCloseTitle">✕</button>
-      </div>
-
       <!-- Floating PDF Zoom & Freehand Annotation Controller -->
       <div id="pdf-zoom-control-bar" class="pdf-zoom-control-bar" role="toolbar" aria-label="PDF 缩放与标注" data-i18n-aria-label="pdf.toolbarAria" style="display: none;">
         <button id="btn-pdf-zoom-out" class="btn-zoom-step" title="缩小 (快捷键 Ctrl + -)" data-i18n-title="pdf.zoomOutTitle">−</button>
@@ -1143,7 +1134,25 @@
           <input type="range" id="reader-progress-slider" min="0" max="100" value="0" step="0.1"/>
           <span id="reader-progress-text" class="progress-text">0%</span>
         </div>
+        <button type="button" id="btn-companion-controls" class="reader-companion-toggle" popovertarget="companion-controls-popover" aria-expanded="false" hidden
+          title="浏览器伴读控制" data-i18n-title="companion.controlsTitle">
+          <span class="companion-conn-dot" aria-hidden="true"></span><span id="companion-toolbar-provider"></span>
+        </button>
       </footer>
+      <div id="companion-controls-popover" class="companion-controls-popover dpop-card" popover="auto" role="group" aria-label="浏览器 AI 伴读" data-i18n-aria-label="companion.firstRunExtTitle">
+        <span id="companion-bar-provider-label" class="companion-bar-provider"></span>
+        <span class="companion-bar-connection"><span id="companion-bar-conn-dot" class="companion-conn-dot" aria-hidden="true"></span><span id="companion-bar-status" role="status"></span></span>
+        <button type="button" id="btn-companion-connection" class="companion-bar-btn is-primary" data-i18n="companion.extOpenWizardBtn" hidden>连接扩展</button>
+        <button type="button" id="btn-companion-dock" class="companion-bar-btn" title="将外部 AI 窗口重新对齐到阅读器侧边" data-i18n-title="companion.barDockTitle" data-i18n="companion.barDockBtn">并排对齐</button>
+        <button type="button" id="btn-companion-snap" class="companion-bar-btn active" title="开启或解除窗口松手磁吸（解除不丢引用）" data-i18n-title="companion.barSnapTitle" data-i18n="companion.barSnapBtn">磁吸</button>
+        <button type="button" id="btn-companion-compact" class="companion-bar-btn active" title="切换伴读标签页可逆紧凑样式与缩放" data-i18n-title="companion.barCompactTitle" data-i18n="companion.barCompactBtn">紧凑</button>
+        <button type="button" id="btn-companion-pick-win" class="companion-bar-btn" title="手动选择桌面已打开的浏览器或 AI 窗口进行并排" data-i18n-title="companion.barPickWinTitle" data-i18n="companion.barPickWinBtn">绑定窗口</button>
+        <button type="button" id="btn-companion-save-back" class="companion-bar-btn is-primary" title="将复制的 AI 回答精确存回所选原文批注 (Alt+Shift+S)" data-i18n-title="companion.barSaveBackTitle" data-i18n="companion.barSaveBackBtn">保存剪贴板解释</button>
+        <div class="companion-controls-footer">
+          <button type="button" class="companion-bar-btn" popovertarget="companion-controls-popover" popovertargetaction="hide" data-i18n="companion.collapseControls">收起</button>
+          <button type="button" id="btn-companion-end" class="companion-bar-btn ends-companion" data-i18n="companion.endSession">结束伴读</button>
+        </div>
+      </div>
     </div>
 
     <!-- ==========================================================
@@ -1527,7 +1536,7 @@
             </p>
             <div class="control-row settings-row-pair">
               <span class="control-label" data-i18n="settings.readerNameLabel">我的昵称</span>
-              <input type="text" id="setting-user-name" placeholder="Op. 1" style="text-align: right; border-radius: 6px; border: 1px solid var(--border-color); background: var(--bg-sidebar); color: var(--text-main);" />
+              <input type="text" id="setting-user-name" placeholder="Op. 1" aria-label="我的昵称" data-i18n-aria-label="settings.readerNameLabel" />
             </div>
           </div>
 
@@ -1676,7 +1685,7 @@
               </div>
               <p style="color: var(--text-muted); margin: 0; font-size: 0.73rem; line-height: 1.35;" data-i18n="companion.siwcQuotaNote">仅使用套餐包含额度，遇限流或耗尽时立即停止；不会继承网页聊天记忆或自动扣费。</p>
             </div>
-            <div id="ai-external-wrap" class="desktop-only" style="display: none; border-top: 1px dashed var(--border-color); padding-top: 0.55rem; margin-top: 0.4rem; flex-direction: column; gap: 8px;">
+            <div id="ai-external-wrap" class="desktop-only">
               <div class="companion-bridge-card">
                 <div class="companion-wizard-actions">
                   <strong data-i18n="companion.extBridgeTitle">使用浏览器伴读须连接扩展</strong>
@@ -1814,27 +1823,34 @@
           </div>
 
           <!-- About & Check for Updates Card -->
-          <div class="setting-section" id="about-settings-section" data-settings-domain="system">
-            <div class="setting-title" style="display: flex; justify-content: space-between; align-items: center;">
-              <span data-i18n="settings.aboutTitle">关于与版本更新</span>
-              <span id="app-version-badge-sidebar" class="settings-meta-chip is-mono">v1.0.0</span>
+          <div class="setting-section settings-about" id="about-settings-section" data-settings-domain="system">
+            <div class="settings-about-emblem">
+              <img class="settings-about-mark" src="./assets/logo-leaf.png" alt="Linden Leaf" />
             </div>
-            <p style="color: var(--text-muted); margin: 0.35rem 0 0.55rem 0; line-height: 1.4;" data-i18n="settings.aboutDesc">
-              Linden Leaf 现代化全格式开源电子书阅读器。
-            </p>
-            <div style="display: flex; gap: 8px; margin-top: 0.4rem;">
-              <button type="button" id="btn-check-updates" class="btn-primary-action" style="flex: 1; justify-content: center; padding: 0.55rem 0.8rem;">
-                <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M23 4v6h-6"/><path d="M1 20v-6h6"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
-                <span id="btn-check-updates-text" data-i18n="settings.checkUpdatesBtn">检查更新</span>
-              </button>
-              <button type="button" id="btn-open-github-repo" class="btn-secondary-action" style="padding: 0.55rem 0.8rem;" title="访问 GitHub 开源仓库" data-i18n-title="settings.repoLinkTitle">
-                <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22"/></svg>
-              </button>
+            <div class="settings-about-body">
+              <div class="settings-about-brand">
+                <h2 class="settings-about-name">Linden Leaf</h2>
+                <span id="app-version-badge-sidebar" class="settings-about-version">v1.0.0</span>
+              </div>
+              <p class="setting-desc" data-i18n="settings.aboutDesc">
+                安静、本地优先的全格式开源电子书阅读器。
+              </p>
+              <div class="settings-about-actions">
+                <button type="button" id="btn-check-updates" class="btn-primary-action">
+                  <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M23 4v6h-6"/><path d="M1 20v-6h6"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+                  <span id="btn-check-updates-text" data-i18n="settings.checkUpdatesBtn">检查更新</span>
+                </button>
+                <button type="button" id="btn-replay-onboarding-guide" class="btn-secondary-action">
+                  <svg class="icon icon-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>
+                  <span data-i18n="settings.replayTourBtn">重看新手引导</span>
+                </button>
+                <button type="button" id="btn-open-github-repo" class="btn-secondary-action settings-about-repo-btn" title="访问 GitHub 开源仓库" data-i18n-title="settings.repoLinkTitle">
+                  <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22"/></svg>
+                  <span data-i18n="settings.repoLinkLabel">GitHub 开源仓库</span>
+                  <span class="settings-about-repo-arrow" aria-hidden="true">↗</span>
+                </button>
+              </div>
             </div>
-            <button type="button" id="btn-replay-onboarding-guide" class="btn-secondary-action" style="width: 100%; justify-content: center; margin-top: 0.55rem; padding: 0.5rem 0.8rem;">
-              <svg class="icon icon-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>
-              <span data-i18n="settings.replayTourBtn">重看新手引导</span>
-            </button>
           </div>
 
           <!-- Advanced Settings Section -->
@@ -2493,7 +2509,7 @@
       </div>
     </div>
 
-    <!-- In-place Paragraph Translation Card (When enabled in Advanced Settings) -->
+    <!-- In-place paragraph translation -->
     <div id="reader-para-translation-card" class="reader-para-translation-card" style="display: none;">
       <div class="para-trans-header">
         <span class="para-trans-title" data-i18n="readerToolbar.inlineTransTitle">整段就地翻译</span>
@@ -2675,7 +2691,7 @@
   </div>
 
   <!-- Global App Input Modal Dialog (Prompt replacement, fullscreen-safe) -->
-  <div id="global-modal-backdrop" class="global-modal-backdrop" style="display: none; z-index: 100000;">
+  <div id="global-modal-backdrop" class="global-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="global-modal-title" style="display: none; z-index: 100000;">
     <div class="global-modal-card">
       <div class="global-modal-header">
         <span id="global-modal-title" class="global-modal-title" data-i18n="modal.genericTitle">标题</span>
@@ -2693,40 +2709,6 @@
   </div>
 
   <!-- Pre-Onboarding Two-Choice Language Selection Gate (First Launch Only) -->
-  <div id="locale-onboarding-backdrop" class="global-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="locale-onboarding-title" style="display: none; z-index: 100000;">
-    <div class="global-modal-card locale-gate-card">
-      <div class="welcome-emblem" aria-hidden="true">
-        <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-          <circle cx="12" cy="12" r="10"/>
-          <line x1="2" y1="12" x2="22" y2="12"/>
-          <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>
-        </svg>
-      </div>
-      <div class="locale-gate-eyebrow" data-i18n="localeGate.eyebrow">Language / 界面语言</div>
-      <h3 id="locale-onboarding-title" class="locale-gate-title" data-i18n="localeGate.title">选择界面语言 / Choose Your Language</h3>
-      <p class="locale-gate-subtitle" data-i18n="localeGate.subtitle">请先选择偏好的界面语言；进入书桌后也可随时在设置中一键切换。</p>
-      <div class="locale-gate-options">
-        <button type="button" id="btn-locale-choice-zh" class="locale-choice-card" data-locale-choice="zh-CN">
-          <div class="locale-choice-header">
-            <span class="locale-choice-code">中</span>
-            <span class="locale-choice-badge" data-i18n="localeGate.recommended">推荐 · Recommended</span>
-          </div>
-          <span class="locale-choice-title" data-i18n="localeGate.zhTitle">简体中文</span>
-          <span class="locale-choice-desc" data-i18n="localeGate.zhDesc">使用中文界面、中文书摘卡片与本地化排版选项</span>
-        </button>
-        <button type="button" id="btn-locale-choice-en" class="locale-choice-card" data-locale-choice="en">
-          <div class="locale-choice-header">
-            <span class="locale-choice-code">EN</span>
-            <span class="locale-choice-badge" data-i18n="localeGate.recommended">推荐 · Recommended</span>
-          </div>
-          <span class="locale-choice-title" data-i18n="localeGate.enTitle">English</span>
-          <span class="locale-choice-desc" data-i18n="localeGate.enDesc">Full English workspace, menus, shortcuts &amp; reading tools</span>
-        </button>
-      </div>
-    </div>
-  </div>
-
-  <!-- Welcome Onboarding Nickname Modal (First Time User Experience) -->
   <div id="welcome-modal-backdrop" class="global-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="welcome-modal-title" style="display: none; z-index: 99999;">
     <div class="global-modal-card welcome-card">
       <button type="button" id="btn-welcome-lang-toggle" class="welcome-lang-switch" data-locale-toggle title="Switch UI language to English" aria-label="Switch UI language to English">
@@ -3000,27 +2982,45 @@
 
         <details class="sync-v3-options">
           <summary data-i18n="syncV3.options">同步选项</summary>
-          <div class="sync-form-row">
-            <label><input type="checkbox" id="sync-v3-trans" checked> <span data-i18n="syncV3.trans">同步章节译文</span></label>
-            <label><input type="checkbox" id="sync-v3-ink" checked> <span data-i18n="syncV3.ink">同步 PDF 笔迹</span></label>
-            <label><input type="checkbox" id="sync-v3-cleanup" checked> <span data-i18n="syncV3.cleanup">自动清理已被覆盖的旧同步包</span></label>
-          </div>
-          <div class="sync-form-row">
-            <label for="sync-v3-actor" data-i18n="syncV3.actor">写入身份</label>
-            <select id="sync-v3-actor" aria-describedby="sync-v3-actor-help">
-              <option value="normal" data-i18n="syncV3.normal">普通模式 · 复用此安装的身份</option>
-              <option value="strict" data-i18n="syncV3.strict">严格模式 · 每次启动换新身份</option>
-            </select>
-            <p id="sync-v3-actor-help" data-i18n="syncV3.identityHelp">普通模式复用安装身份。需要从磁盘镜像恢复后继续写入时，请用严格模式。</p>
-          </div>
-          <div style="display:flex;flex-wrap:wrap;gap:.5rem">
-            <button type="button" class="btn-secondary-action" id="sync-v3-export" data-i18n="syncV3.export">导出同步备份</button>
-            <button type="button" class="btn-secondary-action" id="sync-v3-list" data-i18n="syncV3.localBackups">本地同步备份</button>
-            <label class="btn-secondary-action" for="sync-v3-restore" data-i18n="syncV3.restore">恢复备份文件</label>
-            <input type="file" id="sync-v3-restore" accept=".llbackup,application/octet-stream">
-            <button type="button" class="btn-secondary-action" id="sync-v3-diagnostics" data-i18n="syncV3.diagnostics">导出同步诊断</button>
-            <button type="button" class="btn-secondary-action" id="sync-v3-conflicts" data-i18n="syncV3.conflicts">查看同步冲突</button>
-            <button type="button" class="btn-secondary-action" id="sync-v3-rotate" data-i18n="syncV3.rotate">开启新的同步代际</button>
+          <div class="sync-v3-options-body">
+            <p class="sync-v3-immediate-note" data-i18n="syncV3.immediateNote">以下选项修改后立即生效；上方服务商配置需点击「保存并开启」。</p>
+            <div class="sync-v3-check-list">
+              <label class="sync-v3-check-item"><input type="checkbox" id="sync-v3-trans" checked> <span data-i18n="syncV3.trans">同步章节译文</span></label>
+              <label class="sync-v3-check-item"><input type="checkbox" id="sync-v3-ink" checked> <span data-i18n="syncV3.ink">同步 PDF 笔迹</span></label>
+              <label class="sync-v3-check-item"><input type="checkbox" id="sync-v3-cleanup" checked> <span data-i18n="syncV3.cleanup">自动清理已被覆盖的旧同步包</span></label>
+            </div>
+            <div class="sync-v3-field-group">
+              <label class="sync-label" for="sync-v3-actor" data-i18n="syncV3.actor">写入身份</label>
+              <select id="sync-v3-actor" class="sync-v3-select" aria-describedby="sync-v3-actor-help">
+                <option value="normal" data-i18n="syncV3.normal">普通模式 · 复用此安装的身份</option>
+                <option value="strict" data-i18n="syncV3.strict">严格模式 · 每次启动换新身份</option>
+              </select>
+              <p id="sync-v3-actor-help" class="sync-v3-field-help" data-i18n="syncV3.identityHelp">普通模式复用安装身份。需要从磁盘镜像恢复后继续写入时，请用严格模式。</p>
+            </div>
+            <div class="sync-v3-action-groups">
+              <div class="sync-v3-action-group">
+                <span class="sync-v3-group-label" data-i18n="syncV3.groupBackup">备份与恢复</span>
+                <div class="sync-v3-action-row">
+                  <button type="button" class="btn-secondary-action" id="sync-v3-export" data-i18n="syncV3.export">导出同步备份</button>
+                  <button type="button" class="btn-secondary-action" id="sync-v3-list" data-i18n="syncV3.localBackups" hidden>本地同步备份</button>
+                  <button type="button" class="btn-secondary-action" id="sync-v3-restore-btn" data-i18n="syncV3.restore">恢复备份文件</button>
+                  <input type="file" id="sync-v3-restore" class="sync-v3-file-input" accept=".llbackup,application/octet-stream" tabindex="-1">
+                </div>
+              </div>
+              <div class="sync-v3-action-group">
+                <span class="sync-v3-group-label" data-i18n="syncV3.groupMaintenance">诊断与冲突</span>
+                <div class="sync-v3-action-row">
+                  <button type="button" class="btn-secondary-action" id="sync-v3-conflicts" data-i18n="syncV3.conflicts">查看同步冲突</button>
+                  <button type="button" class="btn-secondary-action" id="sync-v3-diagnostics" data-i18n="syncV3.diagnostics">导出同步诊断</button>
+                </div>
+              </div>
+              <div class="sync-v3-action-group sync-v3-action-group--danger">
+                <span class="sync-v3-group-label" data-i18n="syncV3.groupEpoch">高风险操作</span>
+                <div class="sync-v3-action-row">
+                  <button type="button" class="btn-secondary-action sync-v3-danger-btn" id="sync-v3-rotate" data-i18n="syncV3.rotate">开启新的同步代际</button>
+                </div>
+              </div>
+            </div>
           </div>
         </details>
 
@@ -3694,11 +3694,17 @@
       <h2 id="opds-heading" data-i18n="opds.title">OPDS 书源</h2>
       <form method="dialog"><button class="footnote-popup-close" aria-label="关闭" data-i18n-aria-label="opds.close">×</button></form>
     </header>
-    <form class="opds-form">
+    <form class="opds-form" novalidate>
       <button type="button" class="btn-secondary-action opds-back" disabled data-i18n="opds.back">返回</button>
-      <input class="opds-address leaf-modal-input" type="url" required autofocus autocomplete="off" placeholder="https://…" aria-label="书源地址" data-i18n-aria-label="opds.address"/>
+      <div class="leaf-field leaf-field--md opds-address-field" id="opds-address-field">
+        <input class="opds-address leaf-field-input" type="url" autofocus autocomplete="off" placeholder="https://…" aria-label="书源地址" data-i18n-aria-label="opds.address" aria-describedby="opds-address-error"/>
+      </div>
       <button class="btn-primary-action" type="submit" data-i18n="opds.open">打开</button>
     </form>
+    <div id="opds-address-error" class="leaf-field-error" role="alert" hidden>
+      <svg class="icon icon-xs" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+      <span class="opds-address-error-text"></span>
+    </div>
     <p class="opds-status" role="status" aria-live="polite"></p>
     <div class="opds-results"></div>
   </dialog>

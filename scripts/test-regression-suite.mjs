@@ -3916,6 +3916,7 @@ await runAsyncTest('UI-04 (#2/#4/#5/#11): Stats recent covers, KPI grid CSS, zh-
     const root = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..')
     const mainCss = fs.readFileSync(path.join(root, 'css/main.css'), 'utf8')
     const desktopCss = fs.readFileSync(path.join(root, 'css/desktop-ui.css'), 'utf8')
+    const desktopStatsCss = fs.readFileSync(path.join(root, 'css/desktop-stats.css'), 'utf8')
     const fontsCss = fs.readFileSync(path.join(root, 'assets/fonts/fonts.css'), 'utf8')
 
     // #2: zh-CN puts Noto Serif SC before Lora; Noto Serif SC 500 uses 400 weight; no -0.01em on hero-book-title
@@ -3924,13 +3925,13 @@ await runAsyncTest('UI-04 (#2/#4/#5/#11): Stats recent covers, KPI grid CSS, zh-
     const heroTitleBlock = desktopCss.match(/\.hero-book-title\s*\{[^}]+\}/)?.[0] || ''
     assert.ok(heroTitleBlock && !heroTitleBlock.includes('-0.01em'), 'hero-book-title must not use -0.01em negative tracking')
 
-    // #5: quad KPIs full width & chart card single row aligned with header card
-    const quadBlock = desktopCss.match(/\.stats-quad-kpis-grid\s*\{[^}]+\}/)?.[0] || ''
+    // #5: quad KPIs full width & stats desktop stylesheet separates editorial layout without !important
+    const quadBlock = desktopStatsCss.match(/\.stats-quad-kpis-grid\s*\{[^}]+\}/)?.[0] || ''
     assert.match(quadBlock, /width:\s*100%/)
     assert.doesNotMatch(quadBlock, /grid-row:\s*2/)
-    const chartBlock = desktopCss.match(/\.stats-chart-card\s*\{[^}]+\}/)?.[0] || ''
-    assert.match(chartBlock, /grid-row:\s*1;/)
-    assert.doesNotMatch(chartBlock, /span 2/)
+    const desktopStatsCode = desktopStatsCss.replace(/\/\*[\s\S]*?\*\//g, '')
+    assert.match(desktopStatsCode, /--stats-serif:\s*"Lora",\s*"Noto Serif SC"/)
+    assert.doesNotMatch(desktopStatsCode, /!important\b/)
 
     // #4: session-micro-cover img rule & renderRecentSessions uses real cover + resolveBookTitle
     assert.match(mainCss, /\.session-micro-cover img\s*\{[^}]*object-fit:\s*contain/)

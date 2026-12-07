@@ -2,7 +2,6 @@
 
 export const DEFAULT_ADVANCED_SETTINGS = Object.freeze({
     aiContextTokenBudget: 1000,          // 0 to 10000 tokens (0 = no extra context, 10000 = hard ceiling)
-    inPlaceParagraphTranslation: false,  // Enable in-place paragraph translation card
     modelTokenizer: 'auto',              // 'auto' | 'cl100k_base' | 'gpt2' | 'cjk_heuristic'
     aiMaxTokens: 20000,                   // 256 to 20000 tokens
     aiCooldownSeconds: 10,               // 0 to 3600 seconds (0 truly active)

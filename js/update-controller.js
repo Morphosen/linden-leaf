@@ -14,7 +14,6 @@ export class UpdateController {
 
     initDOM() {
         this.dom = {
-            brandVersionDisplay: document.getElementById('brand-version-display'),
             btnCheckUpdates: document.getElementById('btn-check-updates'),
             btnCheckUpdatesText: document.getElementById('btn-check-updates-text'),
             btnOpenGithubRepo: document.getElementById('btn-open-github-repo'),
@@ -60,9 +59,6 @@ export class UpdateController {
 
     async initUpdateService() {
         await updater.init()
-        if (this.dom.brandVersionDisplay) {
-            this.dom.brandVersionDisplay.innerText = `v${updater.currentVersion}`
-        }
         if (this.dom.appVersionBadgeSidebar) {
             this.dom.appVersionBadgeSidebar.innerText = `v${updater.currentVersion}`
         }

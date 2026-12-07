@@ -29,9 +29,22 @@ val releaseKeyAlias = keystoreProperties.getProperty("keyAlias")?.takeIf { it.is
 val releaseKeyPassword = keystoreProperties.getProperty("keyPassword")?.takeIf { it.isNotBlank() }
     ?: System.getenv("LINDEN_ANDROID_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
 val hasReleaseSigning = releaseStoreFilePath != null
+    && rootProject.file(releaseStoreFilePath).isFile
     && releaseStorePassword != null
     && releaseKeyAlias != null
     && releaseKeyPassword != null
+
+if (!hasReleaseSigning) {
+    gradle.taskGraph.whenReady {
+        val packagingRelease = allTasks.any { task ->
+            task.project == project && task.name.endsWith("Release") &&
+                listOf("assemble", "bundle", "package").any { task.name.startsWith(it) }
+        }
+        if (packagingRelease) {
+            throw GradleException("Android Release signing is required. See keystore.properties.example.")
+        }
+    }
+}
 
 android {
     compileSdk = 36
@@ -67,11 +80,7 @@ android {
             isDebuggable = false
             isJniDebuggable = false
             isMinifyEnabled = false
-            signingConfig = if (hasReleaseSigning) {
-                signingConfigs.getByName("release")
-            } else {
-                signingConfigs.getByName("debug")
-            }
+            if (hasReleaseSigning) signingConfig = signingConfigs.getByName("release")
             proguardFiles(
                 *fileTree(".") { include("**/*.pro") }
                     .plus(getDefaultProguardFile("proguard-android-optimize.txt"))

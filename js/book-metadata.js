@@ -4,7 +4,7 @@ export const MAX_AUTO_SYNC_BYTES = 15 * 1024 * 1024
 
 export const SUPPORTED_IMPORT_FORMATS = Object.freeze(['epub', 'pdf', 'docx', 'txt', 'md', 'mobi', 'azw', 'azw3', 'fb2', 'cbz'])
 
-export const ALLOWED_BOOK_FORMATS = new Set([...SUPPORTED_IMPORT_FORMATS, 'djvu'])
+export const ALLOWED_BOOK_FORMATS = new Set(SUPPORTED_IMPORT_FORMATS)
 
 export const sanitizeSyncFormat = (raw) => {
     if (typeof raw !== 'string') return 'epub'

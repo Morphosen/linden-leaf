@@ -55,15 +55,16 @@
 - **尊重原书与深度微调**：EPUB 默认还原出版社原版排版，同时开放字体、本地字体导入、页边距、双栏、中文竖排、阅读预设与章节内可逆 **简繁转换**、中文引号规范。
 - **流式大 TXT 与净化引擎**：Rust 原生流式分章秒开数十 MB 长篇小说，内置自动编码识别、诗歌识别、广告/水印净化规则及独立 Worker 正则章节测试。
 
-### 本地优先同步与 Obsidian 工作流
-- **四云盘增量同步 + 进度分歧提醒**：支持 **WebDAV**、**本地目录**、**OneDrive** 与 **Google Drive** 双向增量同步；跨端进度差异显著时弹出 **分歧提醒横幅**，避免静默覆盖。
+### 本地优先同步、OPDS 书源与 Obsidian 工作流
+- **因果安全的多端同步（Sync v3）**：支持 **WebDAV**、**本地目录**、**OneDrive** 与 **Google Drive** 基于不可变增量包的双向同步、PDF 手绘墨迹同步及切换前草稿校验；跨端进度差异显著时弹出 **分歧提醒横幅**，避免静默覆盖。
+- **原生 OPDS 书源与离线 PWA**：支持浏览公开 HTTPS Atom / JSON OPDS 书库目录并一键加入下载队列；Web 端首次加载后支持 Service Worker 离线访问已导入本地图书。
 - **不破坏正文手写笔记的 Markdown Sidecar**：按书幂等更新受控批注块，严格保留你在 **Obsidian / Logseq** 中自己写的双链、标签与正文，并自动汇总 `LindenLeaf_Reading_Notes_and_Stats.md`。
 - **文本指纹重绑与书摘迁移**：原书改名或移动目录后可通过文本指纹重新关联并完整保留批注；支持去重导入 **Kindle `My Clippings.txt`** 与随时导出恢复完整 JSON 备份。
 
-### 阅读工学、词典与听书细节
-- **专注阅读与隐私保护**：可拖动水平阅读标尺、聚焦弱化非当前段、一键 **隐私遮罩（`Alt+Shift+H`）**、可显隐排序的自定义顶部栏与新手引导，以及 **Android 3D WebGL 拟真卷页**。
+### 阅读工学、洞察工作台与听书体验
+- **桌面工作台与移动体验**：桌面端提供统一暖纸风格的独立设置页、划线与笔记台账、阅读统计、AI 阅读记录与响应式书库列表；支持自定义顶栏、Privacy Veil 隐私遮罩（`Alt+Shift+H`）、多字体分享卡片工作室，以及重塑的 **Android** 首页与 **3D WebGL 拟真卷页**。
 - **多引擎离线词典**：支持按需获取 77 万词条 **ECDICT**，并可直接本地导入 **MDict (`.mdx`)** 与 **StarDict** 离线词库。
-- **后台听书与真实热力图**：支持系统及自定义 HTTP TTS，Android 端提供前台媒体控制（锁屏控制、音频焦点与拔耳机暂停）；内置精准 CJK 全库检索与自动合并并发重叠时段的年度阅读/听书热力图。
+- **后台听书与全库检索**：支持系统及自定义 HTTP TTS，Android 端提供前台媒体控制（锁屏控制、音频焦点与拔耳机暂停）；内置桌面 SQLite FTS5 全库检索与自动合并并发重叠时段的年度阅读/听书热力图。
 
 ### AI 伴读：自带 AI（BYOA）或自带 Key（BYOK）
 - **直接使用已登录的浏览器 AI（BYOA，Windows）**：通过随附的 Chromium 扩展（[配置说明](extensions/chromium-companion/README.md)）与窗口并排停靠，将书中划词与上下文送入你浏览器中已登录的 **ChatGPT**、**Gemini**、**Google AI Studio**、**DeepSeek** 或授权自定义站点。无需另付 API 费用，也避开了内嵌 WebView 的登录与风控限制；一本书保持一条连续伴读对话，需要时可将回答一键回流保存为笔记。
@@ -101,7 +102,7 @@
 # 启动桌面端开发预览
 pnpm tauri dev
 
-# 运行全套 17 项前端语法、结构、双语、安全、契约、OCR 与回归测试
+# 运行全套 24 项前端语法、结构、双语、安全、契约、Sync v3、OCR 与回归测试
 npm run verify
 
 # 运行 Rust 单元测试
@@ -109,10 +110,10 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib --locked --offline
 
 # 构建 Windows x64 安装包 或 Android arm64 Release APK
 powershell -ExecutionPolicy Bypass -File .\scripts\build-windows-current.ps1
-powershell -ExecutionPolicy Bypass -File .\scripts\build-android.ps1 -Mode Release -Version 1.0.0
+powershell -ExecutionPolicy Bypass -File .\scripts\build-android.ps1 -Mode Release
 ```
 
-> 开源社区本地编译 Android 时若未配置 `src-tauri/gen/android/keystore.properties`，构建脚本会自动回退至 Debug 签名。
+> 两个脚本均从 `src-tauri/tauri.conf.json` 读取应用版本。Android Release 构建需要按 `src-tauri/gen/android/keystore.properties.example` 配置发布签名。本地测试可使用 `-Mode Debug`。
 
 ---
 

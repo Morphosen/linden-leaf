@@ -14,6 +14,7 @@ import {
     matchesHighlightColorFilter
 } from './highlight-palette.js'
 import { EpubRangeEditor, validateEditedHighlightRange } from './epub-range-editor.js'
+import { acquireSyncLock } from './sync-v3/locks.js'
 
 const PEN_STYLE_STORAGE_KEY = 'linden_active_pen_style_v1'
 const PEN_COLOR_STORAGE_KEY = 'linden_active_pen_color_v1'
@@ -1305,19 +1306,15 @@ export class AnnotationsDrawerController {
 
     openDrawer(tab) {
         const isShelfMode = !this.app.currentBookId
-        if (isShelfMode) {
-            this.dom.sidebarDrawer?.classList.add('drawer-shelf-mode')
-            if (tab === 'toc' || tab === 'search') tab = 'settings'
-            if (tab !== 'notes') tab = 'settings'
-        } else {
-            this.dom.sidebarDrawer?.classList.remove('drawer-shelf-mode')
+        const desktopSettings = this.app.appearance?.canOpenDesktopSettingsPage?.()
+        if (isShelfMode && tab === 'settings' && desktopSettings) {
+            this.app.appearance.openDesktopSettingsPage('reading', { fromReader: false })
+            return
         }
+        this.dom.sidebarDrawer?.classList.toggle('drawer-shelf-mode', isShelfMode)
+        if (isShelfMode && tab !== 'notes') tab = 'settings'
         this.updateSettingsPanelAvailability()
         this.app.appearance.updateSettingsUI()
-        const panel = this.dom.tabPanels?.settings || document.getElementById('panel-settings')
-        if (panel && !panel.getAttribute('data-active-domain')) {
-            this.app.appearance.switchSettingsDomain('reading')
-        }
         const btnTestTxt = document.getElementById('btn-test-txt-rules')
         const btnApplyTxt = document.getElementById('btn-apply-txt-rules')
         if (btnTestTxt) btnTestTxt.disabled = isShelfMode
@@ -1411,7 +1408,10 @@ export class AnnotationsDrawerController {
             this.app.appearance.updateSettingsUI()
             this.app.advancedSettings?.updateDictResourceStatus?.()
             const panel = this.dom.tabPanels?.settings || document.getElementById('panel-settings')
-            if (panel && !panel.getAttribute('data-active-domain')) {
+            const quickSettings = Boolean(this.app.currentBookId && this.app.appearance?.canOpenDesktopSettingsPage?.())
+            panel?.classList.toggle('reader-layout-only', quickSettings)
+            if (quickSettings) this.app.appearance.ensureReaderDrawerSettingsFooter?.()
+            if (panel && (quickSettings || !panel.getAttribute('data-active-domain'))) {
                 this.app.appearance.switchSettingsDomain('reading')
             }
         }
@@ -1920,9 +1920,11 @@ export class AnnotationsDrawerController {
         }
 
         host.hidden = false
-        const truncatedNotice = items.truncated
-            ? `<div class="pdf-embedded-annot-truncated" style="font-size:12px;color:var(--text-muted);padding:4px 8px;">${escapeHTML(t('annotations.embeddedPdfTruncated', { limit: items.limit || 20000 }))}</div>`
-            : ''
+        const notices = []
+        if (items.truncated) notices.push(t('annotations.embeddedPdfTruncated', { limit: items.limit || 20000 }))
+        if (items.inkTruncated) notices.push(t('annotations.embeddedPdfInkTruncated'))
+        const truncatedNotice = notices.map(notice =>
+            `<div class="pdf-embedded-annot-truncated" style="font-size:12px;color:var(--text-muted);padding:4px 8px;">${escapeHTML(notice)}</div>`).join('')
         host.innerHTML = `
             <details class="pdf-embedded-annots-details">
                 <summary class="pdf-embedded-annots-summary">
@@ -1934,12 +1936,13 @@ export class AnnotationsDrawerController {
                     ${items.slice(0, 120).map((it, idx) => {
                         const pageLabel = `P.${(Number(it.page) || 0) + 1}`
                         const subtypeLabel = it.subtype || 'highlight'
-                        const bodyText = (it.contents || '').trim() || t('annotations.embeddedPdfNoText')
+                        const bodyText = (it.contents || it.quoteText || '').trim() || t('annotations.embeddedPdfNoText')
                         const authorText = (it.author || '').trim()
+                        const color = /^#[0-9a-f]{6}$/i.test(it.color) ? it.color : '#facc15'
                         return `
                             <div class="pdf-embedded-annot-item" data-embedded-idx="${idx}">
                                 <div class="pdf-embedded-annot-meta">
-                                    <span class="pdf-embedded-color-dot" style="background:${escapeHTML(it.color || '#facc15')}"></span>
+                                    <span class="pdf-embedded-color-dot" style="background:${color}"></span>
                                     <span>${escapeHTML(pageLabel)} · ${escapeHTML(subtypeLabel)}</span>
                                     ${authorText ? `<span class="pdf-embedded-author">${escapeHTML(authorText)}</span>` : ''}
                                 </div>
@@ -1965,61 +1968,115 @@ export class AnnotationsDrawerController {
             })
         })
 
-        host.querySelector('#btn-import-pdf-embedded')?.addEventListener('click', async e => {
+        const importButton = host.querySelector('#btn-import-pdf-embedded')
+        const snap = this.app._currentSnapshot || {}
+        importButton?.addEventListener('click', async e => {
             e.preventDefault()
             e.stopPropagation()
-            const existing = await db.getHighlightsByBook(bookId)
-            const existingIds = new Set(existing.map(x => String(x.id)))
-            const snap = this.app._currentSnapshot || {}
-            const now = Date.now()
-            const toImport = []
-            for (const it of items) {
-                const deterministicId = this._hashEmbeddedAnnotId(bookId, it)
-                if (existingIds.has(deterministicId)) continue
-                existingIds.add(deterministicId)
-                const rect = Array.isArray(it.rect) && it.rect.length >= 4 ? it.rect : [0.1, 0.1, 0.9, 0.14]
-                const subtypeStyle = it.subtype === 'underline' ? 'underline' : (it.subtype === 'squiggly' ? 'squiggly' : 'highlight')
-                const pageNum = Math.max(0, Number(it.page) || 0)
-                toImport.push({
-                    id: deterministicId,
-                    bookId,
-                    formatType: 'pdf',
-                    text: (it.contents || '').trim() || t('annotations.embeddedPdfImportedLabel', { page: pageNum + 1 }),
-                    note: it.author ? `[${it.author}]` : '',
-                    color: normalizeHighlightColor(it.color || '#facc15'),
-                    style: subtypeStyle,
-                    chapterTitle: t('annotations.embeddedPdfImportedLabel', { page: pageNum + 1 }),
-                    createdAt: now,
-                    updatedAt: now,
-                    blobRevision: snap.blobRevision,
-                    revisionOrigin: snap.revisionOrigin,
-                    documentHash: snap.documentHash,
-                    pdfTarget: {
-                        page: pageNum,
-                        rects: [rect],
-                        quads: Array.isArray(it.quadPoints) ? it.quadPoints : [],
-                        coordinateVersion: 'mupdf-page-v1'
-                    }
-                })
+            if (importButton.disabled || (activeSession && !activeSession.isCurrent())) return
+            importButton.disabled = true
+            try {
+                const { value: imported } = await acquireSyncLock(`pdf-embedded:${bookId}`, () =>
+                    this._importPdfEmbeddedAnnotations(bookId, snap, items), { ifAvailable: false })
+                if (this.app.currentBookId !== bookId || (activeSession && !activeSession.isCurrent())) return
+                if (!imported.count) {
+                    this.app.dialogs.showToast(t(items.inkTruncated ? 'annotations.embeddedPdfInkTruncated' : 'annotations.embeddedPdfAlreadyImported'), 'info')
+                    return
+                }
+                if (imported.notes) {
+                    this.app.pdfViewport?.setHighlights(await db.getHighlightsByBook(bookId), snap)
+                    this.updateSidebarNotesCount()
+                    await this.loadNotesList()
+                    this.scheduleMarkdownSidecarSync(bookId)
+                }
+                if (imported.pages.length) await this.app.drawing?.refreshPdfDrawingPages(bookId, imported.pages)
+                this.app.dialogs.showToast(t('annotations.embeddedPdfImportedCount', { count: imported.count }), 'success')
+            } catch (error) {
+                console.error('[PDF] Embedded annotation import failed:', error)
+                this.app.dialogs.showToast(t('annotations.embeddedPdfImportFailed'), 'warning')
+            } finally {
+                importButton.disabled = false
             }
-            if (toImport.length === 0) {
-                this.app.dialogs.showToast(t('annotations.embeddedPdfAlreadyImported'), 'info')
-                return
-            }
-            if (typeof db.saveHighlightsBatch === 'function') {
-                await db.saveHighlightsBatch(toImport)
-            } else {
-                for (const r of toImport) await db.saveHighlight(r)
-            }
-            if (this.app.pdfViewport) {
-                const updatedHls = await db.getHighlightsByBook(bookId)
-                this.app.pdfViewport.setHighlights(updatedHls, snap)
-            }
-            this.updateSidebarNotesCount()
-            await this.loadNotesList()
-            this.scheduleMarkdownSidecarSync(bookId)
-            this.app.dialogs.showToast(t('annotations.embeddedPdfImportedCount', { count: toImport.length }), 'success')
         })
+    }
+
+    async _importPdfEmbeddedAnnotations(bookId, snap, items) {
+        const existing = await db.getHighlightsByBook(bookId)
+        const existingIds = new Set(existing.map(record => String(record.id)))
+        const highlights = []
+        const inksByPage = new Map()
+        const now = Date.now()
+        for (const item of items) {
+            const page = Number(item.page)
+            if (!Number.isSafeInteger(page) || page < 0) continue
+            if (item.subtype === 'ink') {
+                if (!item.inkStrokes?.length) continue
+                const onPage = inksByPage.get(page) || []
+                onPage.push(item)
+                inksByPage.set(page, onPage)
+                continue
+            }
+            const id = this._hashEmbeddedAnnotId(bookId, item)
+            if (existingIds.has(id)) continue
+            existingIds.add(id)
+            const label = t('annotations.embeddedPdfImportedLabel', { page: page + 1 })
+            const subtypeStyle = { underline: 'underline', strikeout: 'strikethrough', squiggly: 'squiggly' }
+            highlights.push({
+                id, bookId, formatType: 'pdf',
+                text: item.quoteText?.trim() || label,
+                note: [item.contents?.trim(), item.author ? `[${item.author}]` : null].filter(Boolean).join('\n'),
+                color: normalizeHighlightColor(item.color || '#facc15'),
+                style: Object.hasOwn(subtypeStyle, item.subtype) ? subtypeStyle[item.subtype] : 'highlight',
+                chapterTitle: label, createdAt: now, updatedAt: now,
+                blobRevision: snap.blobRevision,
+                revisionOrigin: snap.revisionOrigin,
+                documentHash: snap.documentHash,
+                pdfTarget: {
+                    page,
+                    rects: item.rects?.length ? item.rects : (item.rect?.length === 4 ? [item.rect] : []),
+                    quads: item.quadPoints || [],
+                    pageBounds: item.pageBounds,
+                    coordinateVersion: 'mupdf-page-v1'
+                }
+            })
+        }
+        if (highlights.length) await db.saveHighlightsBatch(highlights)
+        const pages = []
+        let count = highlights.length
+        const signature = stroke => JSON.stringify([stroke.tool, stroke.color, stroke.width, stroke.points])
+        for (const [page, items] of inksByPage) {
+            const { record, observation } = await db.observePdfPageDrawing(bookId, page, snap)
+            const seen = new Set((record?.strokes || []).map(signature))
+            const strokes = []
+            let newAnnotations = 0
+            for (const item of items) {
+                const color = /^#[0-9a-f]{6}$/i.test(item.color) ? item.color.toLowerCase() : '#000000'
+                const opacity = Math.max(0, Math.min(1, Number(item.opacity ?? 1)))
+                const rgb = [1, 3, 5].map(offset => parseInt(color.slice(offset, offset + 2), 16))
+                const style = {
+                    tool: 'pen', smoothingMode: 'none',
+                    width: Math.round(Math.max(0.1, Number(item.inkWidth) || 1) * 100) / 100,
+                    color: opacity < 1 ? `rgba(${rgb.join(', ')}, ${Math.round(opacity * 1000) / 1000})` : color
+                }
+                const start = strokes.length
+                for (const rawPoints of item.inkStrokes) {
+                    const points = rawPoints.map(([x, y]) => [x, y].map(value => Math.round(value * 100000) / 100000))
+                    const stroke = { ...style, points }
+                    const key = signature(stroke)
+                    if (!seen.has(key)) {
+                        seen.add(key)
+                        strokes.push(stroke)
+                    }
+                }
+                if (strokes.length > start) newAnnotations++
+            }
+            if (strokes.length) {
+                await db.appendPdfDrawingStrokes(bookId, page, strokes, snap, observation)
+                count += newAnnotations
+                pages.push(page)
+            }
+        }
+        return { count, notes: highlights.length, pages }
     }
 
     scheduleMarkdownSidecarSync(bookId = this.app.currentBookId) {
@@ -2318,18 +2375,23 @@ export class AnnotationsDrawerController {
         filtered.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
         this._shelfFilteredNotes = filtered
 
+        const notesView = document.getElementById('shelf-notes-view'), isFirstTimeEmpty = allHighlights.length === 0
+        notesView?.classList.toggle('is-notes-empty', isFirstTimeEmpty)
         if (badge) {
+            badge.style.display = isFirstTimeEmpty ? 'none' : 'inline-flex'
             badge.innerText = t('annotations.badgeTotal', { count: filtered.length }) + (filtered.length !== allHighlights.length ? t('annotations.badgeFilteredSuffix', { total: allHighlights.length }) : '')
         }
-
         if (filtered.length === 0) {
-            listContainer.innerHTML = `
-                <div class="shelf-notes-empty-state">
-                    <svg class="icon icon-xl" viewBox="0 0 24 24" style="color: var(--text-muted); opacity: 0.5;"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
-                    <div class="empty-title">${escapeHTML(allHighlights.length === 0 ? t('annotations.notes.emptyTitle') : t('annotations.noMatchingNotes'))}</div>
-                    <div class="empty-desc">${escapeHTML(allHighlights.length === 0 ? t('annotations.emptyShelfNotesDesc') : t('annotations.filterNotesDesc'))}</div>
-                </div>
-            `
+            const clearBtn = !isFirstTimeEmpty ? `<button type="button" id="btn-shelf-notes-clear-filters" class="shelf-notes-empty-clear-btn">${escapeHTML(t('overview.clearFilters'))}</button>` : ''
+            listContainer.innerHTML = `<div class="shelf-notes-empty-state"><svg class="icon icon-xl" viewBox="0 0 24 24" style="color: var(--text-muted); opacity: 0.5;"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg><div class="empty-title">${escapeHTML(isFirstTimeEmpty ? t('annotations.notes.emptyTitle') : t('annotations.noMatchingNotes'))}</div><div class="empty-desc">${escapeHTML(isFirstTimeEmpty ? t('annotations.emptyShelfNotesDesc') : t('annotations.filterNotesDesc'))}</div>${clearBtn}</div>`
+            document.getElementById('btn-shelf-notes-clear-filters')?.addEventListener('click', () => {
+                this.shelfNotesFilter = { bookId: 'all', color: 'all', query: '' }
+                const sIn = document.getElementById('input-shelf-notes-search'); if (sIn) sIn.value = ''
+                const cBtn = document.getElementById('btn-clear-shelf-notes-search'); if (cBtn) cBtn.style.display = 'none'
+                const bSel = document.getElementById('select-notes-book-filter'); if (bSel) bSel.value = 'all'
+                document.querySelectorAll('.shelf-notes-color-dot, .shelf-notes-filter-tab').forEach(el => el.classList.toggle('active', el.dataset.color === 'all' || el.dataset.filter === 'all'))
+                this.renderShelfNotesView()
+            })
             return
         }
 

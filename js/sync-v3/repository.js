@@ -59,7 +59,8 @@ export const CANONICAL_TOMB_TYPES = Object.freeze({
 
 export function normalizeTombstoneTypeCanonical(type) {
     const clean = String(type || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '')
-    return CANONICAL_TOMB_TYPES[clean] || (String(type || 'unknown').trim().toLowerCase() || 'unknown')
+    return Object.hasOwn(CANONICAL_TOMB_TYPES, clean) ? CANONICAL_TOMB_TYPES[clean]
+        : (String(type || 'unknown').trim().toLowerCase() || 'unknown')
 }
 
 export function generateCsprngId128() {
@@ -188,7 +189,7 @@ async function saveInkEvents(store, events, G = new Map(), epoch = null) {
     return null
 }
 
-function runIdbTx(db, storeNames, mode, executor) {
+export function runIdbTx(db, storeNames, mode, executor) {
     return new Promise((resolve, reject) => {
         const available = storeNames.filter(s => db.objectStoreNames.contains(s))
         if (available.length === 0) {

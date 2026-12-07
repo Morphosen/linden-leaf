@@ -526,6 +526,11 @@ export class PdfDrawingController {
         }
     }
 
+    async refreshPdfDrawingPages(bookId, pages) {
+        for (const page of pages) this._clearPdfPageStrokesCache(bookId, page)
+        if (this.app.currentBookId === bookId) await this.renderPdfDrawingOverlayForCurrentPage()
+    }
+
     async renderPdfDrawingOverlayForCurrentPage() {
         if (!this.app.pdfViewport) return
         await Promise.all([...this.app.pdfViewport.activeSlots].map(([page, slot]) =>

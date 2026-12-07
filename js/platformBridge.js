@@ -4,6 +4,21 @@ import { getLocale, t } from './i18n.js'
 
 const withLocale = (cfg) => ({ ...(cfg || {}), locale: cfg?.locale || getLocale() })
 
+export function safeExternalUrl(url) {
+    if (typeof url !== 'string') return null;
+    const trimmed = url.trim();
+    if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+    try {
+        const parsed = new URL(trimmed);
+        if (!['https:', 'http:', 'mailto:'].includes(parsed.protocol)) return null;
+        return parsed.protocol === 'mailto:'
+            ? (parsed.pathname ? trimmed : null)
+            : (parsed.hostname ? trimmed : null);
+    } catch (_) {
+        return null;
+    }
+}
+
 class PlatformBridge {
     constructor() {
         this._initEnvironment();
@@ -118,27 +133,22 @@ class PlatformBridge {
      * }>}
      */
     getCapabilities() {
-        const os = this.getOS();
+        const os = this.isAndroid ? 'android' : this.getOS();
         const isTauri = this.isTauri;
         const isAndroid = os === 'android';
         const isWindows = os === 'windows';
 
         return Object.freeze({
-            platform: this.platform, // 'tauri' | 'web'
+            platform: isTauri ? 'tauri' : this.platform, // 'tauri' | 'web'
             os,
             isAndroid,
             isWindows,
-            // Native compiled Rust PDF backend available in Tauri
-            hasNativePdf: Boolean(isTauri),
-            hasNativeMuPdf: Boolean(isTauri),
-            // Android SAF (Storage Access Framework) content:// URIs - NOT yet implemented in native layer
-            hasContentUriSupport: false,
-            // Persistent permissions require Android ContentResolver takePersistableUriPermission - NOT yet implemented
-            hasPersistentUriPermission: false,
-            // Streaming copy to app-private cache snapshot
-            hasPrivateCacheStreaming: Boolean(isTauri && isWindows),
-            // Secure credential storage (Windows DPAPI)
-            hasSecureStorage: Boolean(isTauri && isWindows),
+            hasNativePdf: Boolean(isTauri && this._nativePdfAvailable),
+            hasNativeMuPdf: Boolean(isTauri && this._nativePdfAvailable),
+            hasContentUriSupport: Boolean(isTauri && isAndroid),
+            hasPersistentUriPermission: Boolean(isTauri && isAndroid),
+            hasPrivateCacheStreaming: Boolean(isTauri && (isWindows || isAndroid)),
+            hasSecureStorage: Boolean(isTauri && (isWindows || isAndroid)),
             hasExternalBrowserIntent: true,
             // Desktop window controls (minimize, maximize, close)
             hasWindowControls: Boolean(isTauri && !isAndroid)
@@ -203,96 +213,25 @@ class PlatformBridge {
         return uriString.trim().toLowerCase().startsWith('content://');
     }
 
-    /**
-     * Stream copy a document source (file, blob, or content URI) into app private snapshot cache.
-     * Contract: Ensures that file-seekable engines have an isolated private file.
-     * @param {object} source
-     * @param {string} [source.path]
-     * @param {string} [source.contentUri]
-     * @param {Blob} [source.blob]
-     * @param {ArrayBuffer} [source.buffer]
-     * @param {string} [source.filename]
-     * @param {object} [options]
-     * @param {string} [options.destinationFilename]
-     * @param {Function} [options.onProgress]
-     * @param {AbortSignal} [options.signal]
-     * @returns {Promise<{ success: boolean, cachedPath?: string, bytesWritten?: number, error?: string }>}
-     */
-    async copySourceToPrivateCache(source, options = {}) {
-        if (!source) {
-            return { success: false, error: t('bridge.error.noInputSource') };
-        }
-
+    /** Stage an authorized document URI or PDF for a native reader. */
+    async copySourceToPrivateCache(source, { signal } = {}) {
+        if (!source) return { success: false, error: t('bridge.error.noInputSource') };
         const caps = this.getCapabilities();
-        if (!caps.hasPrivateCacheStreaming) {
-            return {
-                success: false,
-                error: t('bridge.error.noPrivateCache')
-            };
-        }
+        if (!caps.hasPrivateCacheStreaming) return { success: false, error: t('bridge.error.noPrivateCache') };
+        if (signal?.aborted) return { success: false, error: t('bridge.error.opCancelled') };
 
-        if (options.signal?.aborted) {
-            return { success: false, error: t('bridge.error.opCancelled') };
-        }
-
-        // 1. Android content:// URIs use Android native import/snapshot commands rather than legacy SAF cache IPC
         if (source.contentUri && this.isContentUri(source.contentUri)) {
-            return { success: false, error: t('bridge.error.noContentResolver') };
+            if (!caps.hasContentUriSupport) return { success: false, error: t('bridge.error.noContentResolver') };
+            const staged = await this.resolveSafContentUri(source.contentUri);
+            const cachedPath = staged?.snapshot_path || staged?.cache_path;
+            return cachedPath ? { success: true, cachedPath }
+                : { success: false, error: staged?.error || t('bridge.error.noContentResolver') };
         }
-
-        // 2. If native local file path is available
-        if (source.path && typeof source.path === 'string') {
-            try {
-                // If it's a PDF, we can reuse stagePdfSource
-                if (/\.pdf$/i.test(source.path) && this.stagePdfSource) {
-                    const staged = await this.stagePdfSource(source.path);
-                    const snapPath = typeof staged === 'string' ? staged : staged?.snapshotPath;
-                    if (snapPath) {
-                        return {
-                            success: true,
-                            cachedPath: snapPath,
-                            bytesWritten: typeof staged === 'object' ? (staged?.size || 0) : 0
-                        };
-                    }
-                }
-
-                // Generic snapshot creation for any document file
-                const buf = await this.readFileBuffer(source.path, { signal: options.signal });
-                if (buf && this.createBookSnapshot) {
-                    const fname = options.destinationFilename || source.filename || source.path.split(/[\\/]/).pop();
-                    const snapPath = await this.createBookSnapshot(fname, buf);
-                    if (snapPath) {
-                        return {
-                            success: true,
-                            cachedPath: snapPath,
-                            bytesWritten: buf.byteLength
-                        };
-                    }
-                }
-            } catch (err) {
-                return { success: false, error: t('bridge.error.localCopyError', { error: err.message || err }) };
-            }
+        if (typeof source.path === 'string' && /\.pdf$/i.test(source.path)) {
+            const staged = await this.stagePdfSource(source.path);
+            if (staged?.path) return { success: true, cachedPath: staged.path, bytesWritten: staged.size || 0 };
         }
-
-        // 3. If Blob or ArrayBuffer is provided
-        const buffer = source.buffer || (source.blob ? await source.blob.arrayBuffer() : null);
-        if (buffer && this.createBookSnapshot) {
-            try {
-                const fname = options.destinationFilename || source.filename || `doc_${Date.now()}`;
-                const snapPath = await this.createBookSnapshot(fname, buffer);
-                if (snapPath) {
-                    return {
-                        success: true,
-                        cachedPath: snapPath,
-                        bytesWritten: buffer.byteLength
-                    };
-                }
-            } catch (err) {
-                return { success: false, error: t('bridge.error.memCopyError', { error: err.message || err }) };
-            }
-        }
-
-        return { success: false, error: t('bridge.error.noCacheStrategy') };
+        return { success: false, error: t('bridge.error.noPrivateCache') };
     }
 
     /**
@@ -503,10 +442,11 @@ class PlatformBridge {
     async hasNativePdfBackend() {
         if (!this.isTauri) return false
         try {
-            return Boolean(await this._invokeTauri('mupdf_is_available'))
+            this._nativePdfAvailable = Boolean(await this._invokeTauri('mupdf_is_available'))
         } catch {
-            return false
+            this._nativePdfAvailable = false
         }
+        return this._nativePdfAvailable
     }
 
     async isNativePdfAvailable() {
@@ -637,9 +577,13 @@ class PlatformBridge {
             try {
                 if (window.__TAURI__?.window?.getCurrentWindow) {
                     await window.__TAURI__.window.getCurrentWindow().toggleMaximize();
-                } else {
-                    await this._invokeTauri('window_maximize');
+                    return;
                 }
+            } catch (e) {
+                console.warn('[PlatformBridge] Tauri window.toggleMaximize error, falling back:', e);
+            }
+            try {
+                await this._invokeTauri('window_maximize');
             } catch (e) {
                 console.warn('[PlatformBridge] Tauri window_maximize error:', e);
             }
@@ -906,6 +850,7 @@ class PlatformBridge {
                 items.truncated = true;
                 items.limit = Number(res.limit) || 20000;
             }
+            items.inkTruncated = Boolean(res?.inkTruncated);
             return items;
         } catch (e) {
             console.warn('[PlatformBridge] mupdf_extract_annotations failed:', e);
@@ -1080,15 +1025,17 @@ class PlatformBridge {
         });
     }
 
-    async txtOpenStream(filePath, customPatterns = null) {
-        if (!this.isTauri || !filePath) return null;
-        return await this._invokeTauri('txt_open_stream', {
-            filePath,
-            customPatterns: Array.isArray(customPatterns) && customPatterns.length ? customPatterns : null
-        });
+    async getInstallerLocale() {
+        if (!this.isTauri || this.isAndroid) return null;
+        return await this._invokeTauri('get_installer_locale');
     }
 
-    async txtReadChapter(streamId, chapterIndex) {
+    async txtOpenStream(filePath) {
+        if (!this.isTauri || !filePath) return null;
+        return await this._invokeTauri('txt_open_stream', { filePath });
+    }
+
+    async txtReadChapter(streamId, chapterIndex, encoding = 'utf-8') {
         if (!this.isTauri || !streamId) return '';
         const raw = await this._invokeTauri('txt_read_chapter', { streamId, chapterIndex });
         if (typeof raw === 'string') return raw;
@@ -1097,8 +1044,8 @@ class PlatformBridge {
         else if (ArrayBuffer.isView(raw)) u8 = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
         else if (raw?.body instanceof ArrayBuffer) u8 = new Uint8Array(raw.body);
         else if (Array.isArray(raw)) u8 = new Uint8Array(raw);
-        else return '';
-        return new TextDecoder('utf-8').decode(u8);
+        else throw new Error('Invalid TXT chapter response');
+        return new TextDecoder(encoding).decode(u8);
     }
 
     async txtCloseStream(streamId) {
@@ -1546,27 +1493,12 @@ class PlatformBridge {
         return true;
     }
 
-    _isSafeExternalUrl(url) {
-        if (typeof url !== 'string') return null;
-        const trimmed = url.trim();
-        if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
-        try {
-            const parsed = new URL(trimmed);
-            if (!['https:', 'http:', 'mailto:'].includes(parsed.protocol)) return null;
-            return parsed.protocol === 'mailto:'
-                ? (trimmed.length > 'mailto:'.length ? trimmed : null)
-                : (parsed.hostname ? trimmed : null);
-        } catch (_) {
-            return null;
-        }
-    }
-
     /**
      * Open URL in user's default web browser
      * @param {string} url
      */
     async openExternal(url) {
-        const safeUrl = this._isSafeExternalUrl(url);
+        const safeUrl = safeExternalUrl(url);
         if (!safeUrl) return false;
         if (this.isTauri) {
             if (window.__TAURI__?.shell?.open) {
@@ -1875,6 +1807,53 @@ class PlatformBridge {
         return this._invokeTauri('android_export_book_file', { filePath, filename, share, locale: getLocale() })
     }
 
+    async exportBookBlob(blob, filename, share = false, fallbackFormat = '') {
+        if (!this.isAndroid || !this.isTauri || !blob?.size) throw new Error(t('bridge.error.exportUnsupported'))
+        const extractExt = (name) => {
+            if (typeof name !== 'string') return ''
+            const trimmed = name.trim()
+            const dotIndex = trimmed.lastIndexOf('.')
+            return (dotIndex >= 0 && dotIndex < trimmed.length - 1) ? trimmed.slice(dotIndex + 1).toLowerCase() : ''
+        }
+        let extension = extractExt(filename) || extractExt(blob.name)
+        if (!extension && fallbackFormat) {
+            extension = String(fallbackFormat).replace(/^\./, '').trim().toLowerCase()
+        }
+        if (!extension && blob.type) {
+            const mimeExtMap = {
+                'application/epub+zip': 'epub',
+                'application/pdf': 'pdf',
+                'text/plain': 'txt',
+                'text/markdown': 'md',
+                'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx',
+                'application/x-mobipocket-ebook': 'mobi',
+                'application/vnd.amazon.ebook': 'azw',
+                'application/vnd.amazon.mobi8-ebook': 'azw3',
+                'application/x-fictionbook+xml': 'fb2',
+                'application/vnd.comicbook+zip': 'cbz'
+            }
+            extension = mimeExtMap[String(blob.type).split(';')[0].trim().toLowerCase()] || ''
+        }
+        if (!extension) throw new Error(t('bridge.error.exportUnsupported'))
+        const uploadId = Array.from(crypto.getRandomValues(new Uint32Array(4)),
+            value => value.toString(16).padStart(8, '0')).join('')
+        const chunkSize = 256 * 1024
+        const request = { uploadId, extension, size: blob.size }
+        let path = null
+        try {
+            for (let offset = 0; offset < blob.size; offset += chunkSize) {
+                const bytes = new Uint8Array(await blob.slice(offset, offset + chunkSize).arrayBuffer())
+                path = await this._invokeTauri('android_stage_book_export', {
+                    ...request, offset, data: this._bytesToBase64(bytes)
+                })
+            }
+            if (!path) throw new Error(t('mobile.share.exportIncomplete'))
+            return await this.exportBookFile(path, filename, share)
+        } finally {
+            await this._invokeTauri('android_stage_book_export', { ...request, offset: 0, data: null }).catch(() => {})
+        }
+    }
+
     async acknowledgeTtsListening(throughSequence) {
         if (!this.isAndroid || !this.isTauri) return
         return this._invokeTauri('android_acknowledge_tts_listening', { throughSequence })
@@ -2174,33 +2153,15 @@ class PlatformBridge {
      * @returns {Promise<{ success: boolean, cachePath?: string, buffer?: ArrayBuffer, filename?: string, error?: string }>}
      */
     async resolveSafContentUri(contentUri) {
-        if (!contentUri) return { success: false, error: 'Empty content URI' };
-        
-        // 1. If running under Tauri Android layer
-        if (this.isTauri) {
-            try {
-                const res = await this._invokeTauri('android_resolve_content_uri', { contentUri });
-                if (res && res.success) return res;
-            } catch (err) {
-                console.warn('[PlatformBridge] Tauri android_resolve_content_uri failed:', err);
-            }
+        if (!this.isTauri || !this.isAndroid || !this.isContentUri(contentUri)) {
+            return { success: false, error: t('bridge.error.noContentResolver') };
         }
-
-        // 2. Browser / WebView fetch streaming fallback
         try {
-            const resp = await fetch(contentUri);
-            if (!resp.ok) throw new Error(`HTTP ${resp.status} resolving content URI`);
-            const buffer = await resp.arrayBuffer();
-            const filename = contentUri.split('/').pop() || 'book';
-            return {
-                success: true,
-                buffer,
-                filename
-            };
+            return await this._invokeTauri('android_resolve_content_uri', { contentUri: contentUri.trim() });
         } catch (e) {
             return {
                 success: false,
-                error: e.message || 'Failed to resolve content URI'
+                error: e?.message || String(e)
             };
         }
     }
@@ -2209,14 +2170,14 @@ class PlatformBridge {
      * Request persistent URI permission for Android SAF
      */
     async takePersistableUriPermission(contentUri) {
-        if (this.isTauri) {
+        if (this.isTauri && this.isAndroid && this.isContentUri(contentUri)) {
             try {
-                return await this._invokeTauri('android_take_persistable_uri_permission', { contentUri });
+                return await this._invokeTauri('android_take_persistable_uri_permission', { contentUri: contentUri.trim() });
             } catch (e) {
                 console.warn('[PlatformBridge] takePersistableUriPermission warning:', e);
             }
         }
-        return true;
+        return false;
     }
 
     /**

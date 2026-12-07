@@ -23,6 +23,7 @@ import { resolveReadingState, setReadingStatus, updateBookTags } from './tags-ma
 import { escapeHTML, sanitizeSafeImageUrl, DEFAULT_READER_NAME, getGreetingPeriodKey, renderEditorialCoverHTML, mapHighlightDisplayColor } from './ui-format.js'
 import { getDefaultReaderSettings, resolveEffectiveReaderLayout } from './reader-style-builder.js'
 import { FEATURE_CURL_PAGE_TURN_ENABLED } from './page-turn-controller.js'
+import { renderMobileHomeTab } from './mobile-home-view.js'
 
 const LEGACY_DEFAULT_READER_NAMES = new Set(['Linden 读者', '我的书架', '读者'])
 
@@ -294,6 +295,8 @@ export class MobileShellController {
         const segControl = document.getElementById('mobile-shelf-segmented-control')
         if (segControl) segControl.style.display = isMobile ? '' : 'none'
 
+        window.app?.externalCompanion?.syncControlsPlacement?.(isMobile)
+
         if (!isMobile) {
             document.body.classList.remove('mobile-ai-history-active')
             document.getElementById('mobile-history-actions-dialog')?.close()
@@ -503,18 +506,22 @@ export class MobileShellController {
                 </div>
             </section>
 
-            <!-- Mobile Bookshelf Header Bar -->
-            <header id="mobile-header-bar" class="mobile-header-bar mobile-only" style="display: none;">
-                <div class="mobile-header-title-group">
-                    <h1 class="mobile-header-title" data-i18n="mobile.nav.shelf">${t('mobile.nav.shelf')}</h1>
-                    <span class="mobile-header-subtitle" id="mobile-shelf-book-count">${escapeHTML(t('mobile.shelf.countDefault', { count: 0 }))}</span>
+            <!-- Mobile Bookshelf Header Bar (Compact Search + Import Pill) -->
+            <header id="mobile-header-bar" class="mobile-header-bar mobile-shelf-compact-bar mobile-only" style="display: none;">
+                <span class="mobile-header-subtitle" id="mobile-shelf-book-count" hidden>${escapeHTML(t('mobile.shelf.countDefault', { count: 0 }))}</span>
+                <div class="mobile-shelf-top-pill">
+                    <button type="button" id="btn-mobile-shelf-search" class="mobile-shelf-pill-search" aria-label="${escapeHTML(t('mobile.shelf.searchPlaceholder'))}">
+                        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                        <span id="mobile-shelf-search-label" data-i18n="mobile.shelf.searchPlaceholder">${escapeHTML(t('mobile.shelf.searchPlaceholder'))}</span>
+                    </button>
+                    <span class="mobile-shelf-pill-divider" aria-hidden="true"></span>
+                    <button type="button" id="btn-mobile-import-book" class="mobile-shelf-pill-import" title="${escapeHTML(t('mobile.shelf.importBook'))}" data-i18n-title="mobile.shelf.importBook" aria-label="${escapeHTML(t('mobile.shelf.importBook'))}">
+                        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                    </button>
                 </div>
                 <div class="mobile-header-actions">
                     <button id="btn-mobile-shelf-filter" class="mobile-icon-btn" title="${escapeHTML(t('mobile.shelf.filterTitle'))}" data-i18n-title="mobile.shelf.filterTitle">
                         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="6" x2="20" y2="6"/><line x1="7" y1="12" x2="17" y2="12"/><line x1="10" y1="18" x2="14" y2="18"/></svg>
-                    </button>
-                    <button id="btn-mobile-import-book" class="mobile-icon-btn" title="${escapeHTML(t('mobile.shelf.importBook'))}" data-i18n-title="mobile.shelf.importBook">
-                        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
                     </button>
                 </div>
             </header>
@@ -1095,6 +1102,12 @@ export class MobileShellController {
             this.switchTab('me')
         })
 
+        // Bookshelf compact top pill search trigger
+        document.getElementById('btn-mobile-shelf-search')?.addEventListener('click', () => {
+            this.switchTab('search')
+            setTimeout(() => { document.getElementById('mobile-search-input')?.focus() }, 100)
+        })
+
         // Bookshelf header filter button
         document.getElementById('btn-mobile-shelf-filter')?.addEventListener('click', () => {
             const tagBtn = document.getElementById('btn-overview-open-tags')
@@ -1401,66 +1414,22 @@ export class MobileShellController {
             }
         }
 
-        const searchBarEl = document.getElementById('mobile-shelf-search-bar')
-        const searchSpan = searchBarEl?.querySelector('.mobile-shelf-search-inner span')
-        if (searchSpan) {
-            searchSpan.innerText = visibleCount === 1
+        const topSearchLabel = document.getElementById('mobile-shelf-search-label')
+        if (topSearchLabel) {
+            topSearchLabel.innerText = visibleCount === 1
                 ? t('mobile.shelf.searchBookCountOne')
                 : t('mobile.shelf.searchBookCount', { count: visibleCount })
-            if (searchBarEl) searchBarEl.dataset.localeApplied = getLocale()
         }
+
+        const searchBarEl = document.getElementById('mobile-shelf-search-bar')
+        if (searchBarEl) searchBarEl.style.display = 'none'
     }
 
     ensureShelfSearchBar() {
         const existingBar = document.getElementById('mobile-shelf-search-bar')
-        if (!this.isMobileViewport()) {
-            if (existingBar) existingBar.style.display = 'none'
-            return
-        }
-        const shelfScreen = document.getElementById('modern-shelf-screen')
-        if (!shelfScreen || !shelfScreen.parentNode) return
-
-        let searchBar = existingBar
-        if (!searchBar) {
-            searchBar = document.createElement('div')
-            searchBar.id = 'mobile-shelf-search-bar'
-            searchBar.className = 'mobile-shelf-search-bar mobile-only'
-            searchBar.innerHTML = `
-                <div class="mobile-shelf-search-inner">
-                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-                    <span data-i18n="mobile.shelf.searchPlaceholder">${escapeHTML(t('mobile.shelf.searchPlaceholder'))}</span>
-                </div>
-            `
-            shelfScreen.parentNode.insertBefore(searchBar, shelfScreen)
-        } else {
-            searchBar.style.display = ''
-            const span = searchBar.querySelector('.mobile-shelf-search-inner span')
-            if (span) {
-                span.setAttribute('data-i18n', 'mobile.shelf.searchPlaceholder')
-                if (searchBar.dataset.localeApplied !== getLocale() || !document.getElementById('mobile-shelf-segmented-control')) {
-                    span.textContent = t('mobile.shelf.searchPlaceholder')
-                }
-            }
-        }
-        searchBar.onclick = () => {
-            this.switchTab('search')
-            setTimeout(() => {
-                const inp = document.getElementById('mobile-search-input')
-                inp?.focus()
-            }, 100)
-        }
-
-        // Ensure order: segmented control -> search bar -> shelfScreen
-        const segControl = document.getElementById('mobile-shelf-segmented-control')
-        if (segControl && searchBar && segControl.nextSibling !== searchBar) {
-            shelfScreen.parentNode.insertBefore(segControl, searchBar)
-        }
-
-        // Clean up any legacy continue reading card inside bookshelf so it does not duplicate
+        if (existingBar) existingBar.style.display = 'none'
         const oldContCard = document.getElementById('mobile-continue-reading-container')
-        if (oldContCard) {
-            oldContCard.style.display = 'none'
-        }
+        if (oldContCard) oldContCard.style.display = 'none'
     }
 
     renderShelfTab() {
@@ -1482,287 +1451,13 @@ export class MobileShellController {
     }
 
     async renderHomeTab() {
-        const container = document.getElementById('mobile-home-cards-container')
-        if (!container) return
-
-        const userName = resolveGreetingDisplayName()
-
-        const greeting = document.getElementById('mobile-home-greeting')
-        if (greeting) { greeting.textContent = formatGreetingText(userName) }
-        const renderGeneration = this.homeGeneration = (this.homeGeneration || 0) + 1
-        try {
-            const books = await db.getAllBooks()
-            if (this.homeGeneration !== renderGeneration) return
-            if (!books || books.length === 0) {
-                container.innerHTML = `
-                    <div class="home-empty-container">
-                        <div class="home-empty-icon">
-                            <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
-                        </div>
-                        <h3 class="home-empty-title">${escapeHTML(t('mobile.home.emptyTitle'))}</h3>
-                        <p class="home-empty-desc">${escapeHTML(t('mobile.home.emptyDesc'))}</p>
-                        <button class="home-empty-btn" id="btn-home-empty-import" type="button">
-                            <span>${escapeHTML(t('mobile.shelf.importBook'))}</span>
-                        </button>
-                    </div>
-                `
-                container.querySelector('#btn-home-empty-import')?.addEventListener('click', () => {
-                    document.getElementById('btn-mobile-import-book')?.click()
-                })
-                return
-            }
-
-            // 1. Calculate Cumulative Reading Stats & Analytics
-            let analytics = null
-            try {
-                analytics = await db.getReadingStats()
-            } catch (_) {}
-            if (this.homeGeneration !== renderGeneration) return
-
-            const totalSecs = analytics?.totalSeconds ?? books.reduce((acc, b) => acc + (b.totalReadingSeconds || 0), 0)
-            const totalH = Math.floor(totalSecs / 3600)
-            const totalM = Math.floor((totalSecs % 3600) / 60)
-            const totalBooksCount = books.length
-            const totalDurationStr = totalH > 0
-                ? t('time.hoursMinutes', { hours: totalH, mins: totalM })
-                : t('time.minutes', { count: totalM })
-            const totalBooksLabel = totalBooksCount === 1
-                ? t('mobile.home.bookCountOne')
-                : t('mobile.home.bookCountOther', { count: totalBooksCount })
-            const readingStatsStr = t('mobile.home.cumulativeSummary', {
-                duration: totalDurationStr,
-                books: totalBooksLabel
-            })
-
-            // 2. Select Currently Reading Book (Hero Card)
-            const sortedByRead = [...books].sort((a, b) => {
-                const aTime = Math.max(...[a.lastReadAt, a.lastOpenedAt, a.progress?.updatedAt].map(value => new Date(value || 0).getTime() || 0))
-                const bTime = Math.max(...[b.lastReadAt, b.lastOpenedAt, b.progress?.updatedAt].map(value => new Date(value || 0).getTime() || 0))
-                return bTime - aTime
-            })
-            const currentBook = sortedByRead.find(b => resolveReadingState(b) === 'reading') || sortedByRead[0]
-            const fraction = getBookFraction(currentBook)
-            const pct = Number.isFinite(fraction) ? Math.round(fraction * 100) : 0
-            const pctDisplay = Number.isFinite(fraction)
-                ? ((fraction * 100).toFixed(1).replace(/\.0$/, '') + '%')
-                : '0%'
-
-            // Book reading duration (No falsy bug)
-            const bSecs = (typeof currentBook.totalReadingSeconds === 'number') ? currentBook.totalReadingSeconds : 0
-            let bookTimeLabel = ''
-            if (bSecs >= 3600) {
-                const bH = Math.floor(bSecs / 3600)
-                const bM = Math.floor((bSecs % 3600) / 60)
-                bookTimeLabel = t('mobile.home.bookReadTime', { time: t('time.hoursMinutes', { hours: bH, mins: bM }) })
-            } else if (bSecs >= 60) {
-                const bM = Math.floor(bSecs / 60)
-                bookTimeLabel = t('mobile.home.bookReadTime', { time: t('time.minutes', { count: bM }) })
-            } else if (bSecs > 0) {
-                bookTimeLabel = t('mobile.home.bookReadTime', { time: t('mobile.time.seconds', { count: bSecs }) })
-            } else if (pct > 0) {
-                bookTimeLabel = t('mobile.home.bookReadTime', { time: t('time.lessThanOneMinute') })
-            } else {
-                bookTimeLabel = t('mobile.home.notStartedReading')
-            }
-
-            // Streak days (computed from analytics or stored preference)
-            const streakDays = Math.max(0, Number(analytics?.streakDays) || 0)
-            const streakLabel = streakDays > 0
-                ? (streakDays === 1 ? t('mobile.home.streakDaysOne') : t('mobile.home.streakDays', { days: streakDays }))
-                : t('mobile.home.streakStart')
-
-            // User initial or avatar
-            const userInitial = userName ? userName.charAt(0).toUpperCase() : 'R'
-
-            // 3. Today's Reading Goals (Card 3 Dynamic Calculation)
-            const storedDailyGoal = parseInt(localStorage.getItem('linden_daily_goal_minutes') || '0', 10)
-            const settingsDailyGoal = Number(window.app?.settings?.readingGoalToday)
-            const targetMins = Math.max(1, Number.isFinite(settingsDailyGoal) && settingsDailyGoal > 0 ? settingsDailyGoal : (storedDailyGoal > 0 ? storedDailyGoal : 45))
-
-            const todaySecs = Math.max(0, Number(analytics?.todaySeconds) || 0)
-            const todayMins = Math.floor(todaySecs / 60)
-            const todayH = Math.floor(todayMins / 60)
-            const remM = todayMins % 60
-            const todayTimeStr = todayH > 0
-                ? t('time.hoursMinutes', { hours: todayH, mins: remM })
-                : t('time.minutes', { count: todayMins })
-            const targetH = Math.floor(targetMins / 60)
-            const targetRemM = targetMins % 60
-            const targetTimeStr = targetH > 0
-                ? (targetRemM > 0 ? t('time.hoursMinutes', { hours: targetH, mins: targetRemM }) : t('time.hours', { hours: targetH }))
-                : t('time.minutes', { count: targetMins })
-
-            const timePct = Math.min(100, Math.round((todayMins / targetMins) * 100))
-            const encouragement = timePct >= 100
-                ? t('mobile.home.goalDone')
-                : todaySecs > 0
-                    ? t('mobile.home.goalInProgress', { time: todayTimeStr })
-                    : t('mobile.home.goalStart')
-
-            // 4. Recommended books gallery
-            const otherBooks = books.filter(b => b.id !== currentBook.id)
-            const recList = otherBooks.length > 0 ? otherBooks : books
-            const start = (this.recommendationOffset || 0) % recList.length
-            const recommendations = [...recList.slice(start), ...recList.slice(0, start)].slice(0, 10)
-            const recsHTML = recommendations.map(b => `
-                <div class="home-rec-item" data-rec-id="${escapeHTML(String(b.id))}">
-                    <div class="home-rec-cover">
-                        ${renderBookCoverHTML(b, 'rec-cover-inner', true)}
-                    </div>
-                    <span class="home-rec-title" title="${escapeHTML(b.title || t('book.untitled'))}">${escapeHTML(b.title || t('book.untitled'))}</span>
-                </div>
-            `).join('')
-
-            if (this.homeGeneration !== renderGeneration) return
-            // Render reading overview and the current book.
-            container.innerHTML = `
-                <!-- Card 1: Cumulative Reading Card -->
-                <div class="home-card home-cumulative-card" id="home-card-cumulative">
-                    <div class="home-cumulative-left">
-                        <div class="home-avatar-circle" id="home-avatar-circle">
-                            <span>${escapeHTML(userInitial)}</span>
-                        </div>
-                        <div class="home-cumulative-info">
-                            <span class="home-cumulative-title">${escapeHTML(t('mobile.home.cumulativeTitle'))}</span>
-                            <span class="home-cumulative-sub" id="home-cumulative-sub">${escapeHTML(readingStatsStr)}</span>
-                        </div>
-                    </div>
-                    <div class="home-card-chevron">
-                        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
-                    </div>
-                </div>
-
-                <!-- Card 2: Currently Reading Hero Card -->
-                <div class="home-card home-hero-card" id="home-hero-card" data-book-id="${escapeHTML(String(currentBook.id || ''))}">
-                    <div class="home-hero-header">
-                        <span class="home-hero-label" id="btn-home-hero-reading-link">
-                            ${escapeHTML(t('mobile.home.currentlyReading'))}
-                            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
-                        </span>
-                        <span class="home-hero-streak-badge">${escapeHTML(streakLabel)}</span>
-                    </div>
-                    <div class="home-hero-body" id="btn-home-hero-open">
-                        <div class="home-hero-book-3d reading-book-cover-3d">
-                            ${renderBookCoverHTML(currentBook, 'stage-main-cover-inner')}
-                        </div>
-                        <div class="home-hero-info">
-                            <h2 class="home-hero-book-title hero-book-title reading-stage-book-title">${escapeHTML(currentBook.title || t('book.untitled'))}</h2>
-                            <p class="home-hero-book-author reading-stage-book-author">${escapeHTML(currentBook.author || t('book.unknownAuthor'))}</p>
-                            <div class="home-hero-progress-row">
-                                <span>${escapeHTML(t('mobile.home.readingProgress'))}</span>
-                                <span class="home-hero-progress-pct hero-progress-text">${pctDisplay}</span>
-                            </div>
-                            <div class="home-hero-progress-track reading-stage-progress-track">
-                                <div class="home-hero-progress-fill reading-stage-progress-bar" style="width: ${pct}%;"></div>
-                            </div>
-                        </div>
-                    </div>
-                    <div class="home-hero-footer">
-                        <span class="home-hero-time">
-                            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
-                            <span>${escapeHTML(bookTimeLabel)}</span>
-                        </span>
-                        <button type="button" class="home-hero-action" id="btn-home-continue-reading">
-                            ${escapeHTML(t('mobile.home.continueReading'))}
-                            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
-                        </button>
-                    </div>
-                </div>
-
-                <!-- Card 3: Today's Reading Goals -->
-                <div class="home-card home-goals-card" id="home-goals-card">
-                    <div class="home-goals-header">
-                        <span class="home-goals-title">${escapeHTML(t('mobile.home.todayGoalTitle'))}</span>
-                        <div class="home-goals-actions">
-                            <button type="button" class="home-goals-action-btn" id="btn-goal-share" title="${escapeHTML(t('mobile.home.shareTitle'))}" hidden>
-                                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>
-                            </button>
-                            <button type="button" class="home-goals-action-btn" id="btn-goal-edit" title="${escapeHTML(t('mobile.home.editGoalTitle'))}">
-                                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
-                            </button>
-                        </div>
-                    </div>
-                    <p class="home-goals-encouragement">${escapeHTML(encouragement)}</p>
-                    <div class="home-goal-item">
-                        <div class="home-goal-item-top">
-                            <span class="home-goal-item-left">
-                                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
-                                <span>${escapeHTML(t('mobile.stats.readingTime'))}</span>
-                            </span>
-                            <span class="home-goal-item-val"><strong>${escapeHTML(todayTimeStr)}</strong> / ${escapeHTML(targetTimeStr)}</span>
-                        </div>
-                        <div class="home-goal-track">
-                            <div class="home-goal-fill" style="width: ${timePct}%;"></div>
-                        </div>
-                    </div>
-                </div>
-
-                <!-- Card 4: Featured / Random Recommendations -->
-                <div class="home-card home-recs-card" id="home-recs-card">
-                    <div class="home-recs-header">
-                        <span class="home-recs-title" id="btn-home-recs-title">
-                            ${escapeHTML(t('mobile.home.featuredBooks'))}
-                            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
-                        </span>
-                        <button type="button" class="home-recs-refresh-btn" id="btn-recs-refresh" title="${escapeHTML(t('mobile.home.refreshRecsTitle'))}">
-                            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.19"/></svg>
-                        </button>
-                    </div>
-                    <div class="home-recs-gallery" id="home-recs-gallery">
-                        ${recsHTML}
-                    </div>
-                </div>
-            `
-
-            // Bind Event Listeners
-            container.querySelector('#home-card-cumulative')?.addEventListener('click', () => {
-                this.openStatsSubview()
-            })
-
-            container.querySelector('#btn-home-hero-reading-link')?.addEventListener('click', (e) => {
-                e.stopPropagation()
-                this.shelfFilter = 'reading'
-                this.switchTab('shelf')
-            })
-
-            const heroCardEl = container.querySelector('#home-hero-card')
-            container.querySelector('#btn-home-continue-reading')?.addEventListener('click', (e) => {
-                e.stopPropagation()
-                this._openBookFromHome(currentBook.id, heroCardEl, currentBook)
-            })
-
-            heroCardEl?.addEventListener('click', (e) => {
-                if (e.target?.closest?.('#btn-home-hero-reading-link')) return
-                this._openBookFromHome(currentBook.id, e.currentTarget, currentBook)
-            })
-
-            container.querySelector('#btn-goal-edit')?.addEventListener('click', (e) => {
-                e.stopPropagation()
-                this.openGoalEditSheet()
-            })
-
-            container.querySelector('#btn-home-recs-title')?.addEventListener('click', () => {
-                this.switchTab('shelf')
-            })
-
-            container.querySelector('#btn-recs-refresh')?.addEventListener('click', (e) => {
-                e.stopPropagation()
-                this.recommendationOffset = start + Math.min(3, recList.length)
-                this.renderHomeTab()
-            })
-
-            const recBookMap = new Map(recList.map(b => [String(b.id), b]))
-            container.querySelectorAll('.home-rec-item').forEach(item => {
-                item.addEventListener('click', (e) => {
-                    e.stopPropagation()
-                    const bId = item.dataset.recId
-                    if (bId) this._openBookFromHome(bId, item, recBookMap.get(String(bId)) || null)
-                })
-            })
-
-        } catch (err) {
-            console.error('[MobileShell] Error rendering home tab:', err)
-        }
+        return renderMobileHomeTab(this, {
+            renderBookCoverHTML,
+            resolveReadingState,
+            getBookFraction,
+            resolveGreetingDisplayName,
+            formatGreetingText
+        })
     }
 
     async _openBookFromHome(bookId, triggerEl = null, bookHint = null) {
@@ -1871,6 +1566,17 @@ export class MobileShellController {
                 try {
                     if (event.target.closest('.note-act-more-btn')) {
                         this.openNoteActions(highlight, bookMap.get(highlight.bookId))
+                    } else if (event.target.closest('.note-act-share-btn')) {
+                        const book = bookMap.get(highlight.bookId)
+                        await window.app?.openQuoteCardModal?.(highlight.text || highlight.note || '',
+                            highlight.chapterTitle || '', null,
+                            {
+                                bookId: highlight.bookId,
+                                bookTitle: book?.title || t('annotations.unknownBook'),
+                                author: book?.author || '',
+                                format: book?.format || '',
+                                noteText: highlight.text ? (highlight.note || '') : ''
+                            })
                     } else {
                         await this.locateNote(highlight)
                     }
@@ -1912,6 +1618,9 @@ export class MobileShellController {
                 <div class="note-card-footer">
                     <span class="note-footer-date">${escapeHTML(bottomMeta)}</span>
                     <div class="note-footer-actions">
+                        <button class="note-act-share-btn" type="button" title="${escapeHTML(t('mobile.notes.createQuoteCard'))}" aria-label="${escapeHTML(t('mobile.notes.createQuoteCard'))}" data-hl-id="${safeHlId}">
+                            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M7 9h10M7 13h6"/></svg>
+                        </button>
                         <button class="note-act-more-btn" type="button" title="${escapeHTML(t('mobile.common.moreActions'))}" data-hl-id="${safeHlId}">
                             <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>
                         </button>
@@ -1984,7 +1693,13 @@ export class MobileShellController {
                 } else if (action === 'quote') {
                     await window.app?.openQuoteCardModal?.(highlight.text || highlight.note || '',
                         highlight.chapterTitle || '', null,
-                        { bookId: highlight.bookId, bookTitle: book?.title || t('annotations.unknownBook'), author: book?.author || '', format: book?.format || '' })
+                        {
+                            bookId: highlight.bookId,
+                            bookTitle: book?.title || t('annotations.unknownBook'),
+                            author: book?.author || '',
+                            format: book?.format || '',
+                            noteText: highlight.text ? (highlight.note || '') : ''
+                        })
                 }
             } catch (error) {
                 window.app?.showToast?.(error.message || t('mobile.common.actionIncomplete'), 'warning')
@@ -3049,16 +2764,14 @@ export class MobileShellController {
         const exportFile = async (share) => {
             const app = window.app
             try {
-                let nativePath = await db.getBookNativePath(bookId)
+                const snapshot = await db.getBookFileSnapshot(bookId)
                 const filename = book.filename || `${book.title || 'book'}.${book.format || 'epub'}`
-                if (!nativePath) {
-                    const snapshot = await db.getBookFileSnapshot(bookId)
-                    if (!snapshot?.blob) throw new Error(t('mobile.share.downloadFirstError'))
-                    nativePath = snapshot.nativePath || await platformBridge.createBookSnapshot(filename, await snapshot.blob.arrayBuffer())
-                }
-                if (!nativePath) throw new Error(t('mobile.share.unsupportedError'))
+                const nativePath = snapshot?.nativeSnapshotOnly ? snapshot.nativeSnapshotPath
+                    : (!snapshot?.blob ? await db.getBookNativePath(bookId) : null)
+                if (!nativePath && !snapshot?.blob) throw new Error(t('mobile.share.downloadFirstError'))
                 this.closeAllSheets()
-                const result = await platformBridge.exportBookFile(nativePath, filename, share)
+                const result = nativePath ? await platformBridge.exportBookFile(nativePath, filename, share)
+                    : await platformBridge.exportBookBlob(snapshot.blob, filename, share)
                 if (result?.cancelled) return
                 if (!result?.success) throw new Error(result?.error || t('mobile.share.exportIncomplete'))
                 app?.showToast?.(share ? t('mobile.share.openedSystemShare') : t('mobile.share.fileSaved'), 'success')

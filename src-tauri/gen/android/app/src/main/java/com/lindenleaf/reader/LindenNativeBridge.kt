@@ -40,6 +40,7 @@ object LindenNativeBridge {
         "application/vnd.amazon.ebook" to "azw",
         "application/vnd.amazon.mobi8-ebook" to "azw3",
         "application/x-fictionbook+xml" to "fb2",
+        "application/fb2+xml" to "fb2",
         "application/vnd.comicbook+zip" to "cbz",
         "application/x-cbz" to "cbz"
     )

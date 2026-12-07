@@ -4,6 +4,9 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tauri::ipc::Response;
 use tauri::Manager;
 
+mod read_registry;
+pub use read_registry::{init_authorized_read_registry, register_authorized_read_dir, register_authorized_read_path};
+
 pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     "epub", "pdf", "docx", "txt", "md", "mobi", "azw", "azw3", "fb2", "cbz",
 ];
@@ -21,11 +24,6 @@ static AUTHORIZED_SIDECAR_DIR: std::sync::OnceLock<std::sync::Mutex<Option<PathB
     std::sync::OnceLock::new();
 static AUTHORIZED_SAVE_PATHS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<Vec<String>>>> =
     std::sync::OnceLock::new();
-static AUTHORIZED_READ_DIRS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
-    std::sync::OnceLock::new();
-static AUTHORIZED_READ_PATHS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<Vec<String>>>> =
-    std::sync::OnceLock::new();
-static AUTHORIZED_READ_INITIALIZED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 static CACHED_APP_CONFIG_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 static CACHED_APP_CACHE_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
@@ -160,11 +158,7 @@ pub fn init_authorized_sidecar_dir() -> Option<String> {
 }
 
 pub fn is_authorized_write_dir(dir: &Path) -> bool {
-    let norm = normalize_for_auth(dir);
-    let dir_key = normalized_path_key(&norm);
-    authorized_root_dirs()
-        .iter()
-        .any(|root| key_starts_with(&dir_key, &normalized_path_key(root)))
+    authorize_write_dir(&dir.to_string_lossy()).is_ok()
 }
 
 pub fn register_authorized_save_path(path: &Path) {
@@ -183,142 +177,6 @@ pub fn register_authorized_save_path(path: &Path) {
     set.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
-#[serde(rename_all = "camelCase")]
-struct AuthorizedReadConfig {
-    #[serde(default)]
-    read_dirs: Vec<String>,
-    #[serde(default)]
-    read_paths: Vec<String>,
-}
-
-fn authorized_read_config_path() -> PathBuf {
-    resolve_app_data_dir().join("authorized-read-config.json")
-}
-
-fn read_dirs_store() -> &'static std::sync::Mutex<std::collections::HashSet<PathBuf>> {
-    AUTHORIZED_READ_DIRS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
-}
-
-fn read_paths_store() -> &'static std::sync::Mutex<std::collections::HashSet<Vec<String>>> {
-    AUTHORIZED_READ_PATHS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
-}
-
-fn key_to_display_path(key: &[String]) -> String {
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(first) = key.first() {
-            if first.ends_with(':') {
-                let mut joined = format!("{}\\", first);
-                if key.len() > 1 {
-                    joined.push_str(&key[1..].join("\\"));
-                }
-                return joined;
-            }
-        }
-        key.join("\\")
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        format!("/{}", key.join("/"))
-    }
-}
-
-fn persist_authorized_read_registry() {
-    // Avoid polluting user's real AppData during unit tests unless explicitly scoped via LINDEN_APP_DATA_DIR
-    if cfg!(test) && std::env::var_os("LINDEN_APP_DATA_DIR").is_none() {
-        return;
-    }
-    let dirs_vec: Vec<String> = read_dirs_store()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .take(256)
-        .map(|p| p.to_string_lossy().into_owned())
-        .collect();
-    let paths_vec: Vec<String> = read_paths_store()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .take(2048)
-        .map(|k| key_to_display_path(k))
-        .collect();
-    let cfg = AuthorizedReadConfig {
-        read_dirs: dirs_vec,
-        read_paths: paths_vec,
-    };
-    let cfg_path = authorized_read_config_path();
-    if let Some(parent) = cfg_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(&cfg) {
-        let _ = std::fs::write(&cfg_path, json.as_bytes());
-    }
-}
-
-pub fn init_authorized_read_registry() {
-    AUTHORIZED_READ_INITIALIZED.get_or_init(|| {
-        if !(cfg!(test) && std::env::var_os("LINDEN_APP_DATA_DIR").is_none()) {
-            let cfg_path = authorized_read_config_path();
-            if let Ok(raw) = std::fs::read_to_string(&cfg_path) {
-                if let Ok(cfg) = serde_json::from_str::<AuthorizedReadConfig>(&raw) {
-                    if let Ok(mut dirs_guard) = read_dirs_store().lock() {
-                        for d in cfg.read_dirs {
-                            if let Ok(abs) = validate_safe_path_syntax(&d) {
-                                let norm = normalize_for_auth(&abs);
-                                let key = normalized_path_key(&norm);
-                                if key.len() > 2 || norm.parent().is_some() {
-                                    dirs_guard.insert(norm);
-                                }
-                            }
-                        }
-                    }
-                    if let Ok(mut paths_guard) = read_paths_store().lock() {
-                        for p in cfg.read_paths {
-                            if let Ok(abs) = validate_safe_path_syntax(&p) {
-                                let norm = normalize_for_auth(&abs);
-                                paths_guard.insert(normalized_path_key(&norm));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        true
-    });
-}
-
-pub fn register_authorized_read_path(path: &Path) {
-    init_authorized_read_registry();
-    let norm = normalize_for_auth(path);
-    let key = normalized_path_key(&norm);
-    if key.is_empty() {
-        return;
-    }
-    let inserted = {
-        let mut guard = read_paths_store().lock().unwrap_or_else(|e| e.into_inner());
-        guard.insert(key)
-    };
-    if inserted {
-        persist_authorized_read_registry();
-    }
-}
-
-pub fn register_authorized_read_dir(dir: &Path) {
-    init_authorized_read_registry();
-    let norm = normalize_for_auth(dir);
-    let key = normalized_path_key(&norm);
-    if key.is_empty() || (key.len() <= 2 && norm.parent().is_none()) {
-        return;
-    }
-    let inserted = {
-        let mut guard = read_dirs_store().lock().unwrap_or_else(|e| e.into_inner());
-        guard.insert(norm)
-    };
-    if inserted {
-        persist_authorized_read_registry();
-    }
-}
 
 pub(crate) fn validate_safe_path_syntax(raw: &str) -> Result<PathBuf, String> {
     let clean = raw.trim().trim_matches('"').trim_matches('\'');
@@ -340,6 +198,18 @@ pub(crate) fn validate_safe_path_syntax(raw: &str) -> Result<PathBuf, String> {
         if matches!(comp, std::path::Component::ParentDir) {
             return Err("PATH_DENIED: Parent directory traversal ('..') is not allowed".to_string());
         }
+        #[cfg(target_os = "windows")]
+        match comp {
+            std::path::Component::Prefix(prefix) if !matches!(prefix.kind(),
+                std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_) |
+                std::path::Prefix::UNC(_, _) | std::path::Prefix::VerbatimUNC(_, _)) => {
+                return Err("PATH_DENIED: Device namespace paths are not allowed".into());
+            }
+            std::path::Component::Normal(name) if name.to_string_lossy().contains(':') => {
+                return Err("PATH_DENIED: Alternate data streams are not allowed".into());
+            }
+            _ => {}
+        }
     }
     Ok(to_absolute_path(path))
 }
@@ -348,7 +218,7 @@ fn check_leaf_not_symlink(path: &Path) -> Result<(), String> {
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             return Err(format!(
-                "PATH_DENIED: Symbolic links are not allowed in write path: {}",
+                "PATH_DENIED: Symbolic links are not allowed in IPC paths: {}",
                 path.display()
             ));
         }
@@ -436,9 +306,7 @@ fn authorized_read_root_dirs() -> Vec<PathBuf> {
     if let Some(res_dir) = resolve_resource_dir() {
         roots.push(normalize_for_auth(&res_dir));
     }
-    for dir in read_dirs_store().lock().unwrap_or_else(|e| e.into_inner()).iter() {
-        roots.push(dir.clone());
-    }
+    roots.extend(read_registry::authorized_directories());
     roots
 }
 
@@ -459,10 +327,7 @@ pub(crate) fn authorize_read_path(raw: &str, allowed_exts: Option<&[&str]>) -> R
     let resolved = canonicalize_nearest_ancestor(&abs_path)?;
     let resolved_key = normalized_path_key(&resolved);
 
-    let in_read_paths = read_paths_store()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(&resolved_key);
+    let in_read_paths = read_registry::has_authorized_path(&resolved_key);
     let in_save_paths = AUTHORIZED_SAVE_PATHS
         .get()
         .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).contains(&resolved_key))
@@ -510,6 +375,20 @@ pub(crate) fn authorize_read_dir(raw: &str) -> Result<PathBuf, String> {
     ))
 }
 
+pub(crate) fn authorize_write_dir(raw: &str) -> Result<PathBuf, String> {
+    let abs_dir = validate_safe_path_syntax(raw)?;
+    check_leaf_not_symlink(&abs_dir)?;
+    let resolved = canonicalize_nearest_ancestor(&abs_dir)?;
+    let resolved_key = normalized_path_key(&resolved);
+    for root in authorized_root_dirs() {
+        if key_starts_with(&resolved_key, &normalized_path_key(&root)) {
+            check_no_symlink_below_root(&abs_dir, &root)?;
+            return Ok(resolved);
+        }
+    }
+    Err(format!("PATH_DENIED: Folder '{raw}' is outside authorized write locations"))
+}
+
 pub(crate) fn authorize_write_path(raw: &str, allowed_exts: &[&str]) -> Result<PathBuf, String> {
     let abs_path = validate_safe_path_syntax(raw)?;
     let ext = abs_path
@@ -523,6 +402,12 @@ pub(crate) fn authorize_write_path(raw: &str, allowed_exts: &[&str]) -> Result<P
     check_leaf_not_symlink(&abs_path)?;
     let resolved = canonicalize_nearest_ancestor(&abs_path)?;
     let resolved_key = normalized_path_key(&resolved);
+    let app_data = normalize_for_auth(&resolve_app_data_dir());
+    if ["authorized-read-config.json", "sidecar-config.json", "sync-config.json", "resources_config.json"]
+        .iter().any(|name| resolved_key == normalized_path_key(&app_data.join(name)))
+    {
+        return Err("PATH_DENIED: Authorization settings require the corresponding native command".into());
+    }
 
     if let Some(exact_set) = AUTHORIZED_SAVE_PATHS.get() {
         if exact_set.lock().unwrap_or_else(|e| e.into_inner()).contains(&resolved_key) {
@@ -1016,9 +901,6 @@ pub(crate) fn scan_folder_sync(
                         .map(|s| s.to_lowercase())
                         .unwrap_or_default();
                     if SUPPORTED_EXTENSIONS.contains(&ext.as_str()) {
-                        if ext == "pdf" {
-                            let _ = crate::commands::mupdf::authorize_direct_pdf_path(&p);
-                        }
                         let meta = entry.metadata().ok();
                         let ident = read_path_file_identity(&p, meta.as_ref());
                         let name = p.file_name()
@@ -1486,6 +1368,7 @@ mod tests {
         let sample = base.join("nested").join("book.epub");
         assert!(validate_safe_path_syntax(sample.to_str().unwrap()).is_ok());
     }
+
 
     #[test]
     fn test_authorize_read_path_and_dir_enforces_boundary() {

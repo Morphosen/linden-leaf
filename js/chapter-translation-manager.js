@@ -306,11 +306,13 @@ export class ChapterTranslationManager {
         if (start) { start.innerText = this.sessionRecords.has(this.cachedRecord?.id) && pending.length === 0 ? t('chapterTrans.modal.saveAction') : hasPrevious ? t('chapterTrans.modal.resumeAction') : t('chapterTrans.startConfirmBtn'); start.disabled = pending.length === 0 && !this.sessionRecords.has(this.cachedRecord?.id) }
         const styleNote = document.getElementById('chapter-trans-config-note')
         if (styleNote) styleNote.innerText = hasPrevious ? t('chapterTrans.modal.styleNoteResume') : t('chapterTrans.modal.styleNoteNew')
+        if (this.app?.appearance?.desktopPopovers?.openChapterTransPopover?.()) return
         modal.style.display = 'flex'
         modal.classList.add('show')
     }
 
     closeConfirmModal() {
+        this.app?.appearance?.desktopPopovers?.closeChapterTransPopover?.()
         const modal = this.dom.modalChapterTransConfirm
         if (modal) {
             modal.classList.remove('show')

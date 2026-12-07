@@ -7,6 +7,7 @@ import { buildTranslationRevisionArchive, checkTranslationCompatibility } from '
 import { resolveReadingState } from './book-metadata.js'
 import { withReadableBookTitle } from './book-title.js'
 import { getLocale, isEnglish, t } from './i18n.js'
+import { RESTORE_STORES, RESTORE_TOMBSTONE_STORES, coalesceRestoreEntries, commitRestoreAuthority, computeRecordRevision, matchesRestoreBook, restoreRecordTime } from './backup-restore-authority.js'
 import {
     SyncRepository,
     normalizeTombstoneTypeCanonical,
@@ -2689,7 +2690,8 @@ export const getReadingStats = async (viewMode = 'month', targetYear = new Date(
                 fullDate: en ? `${weekLabels[i]}, ${enMonthDayFmt.format(d)}` : `${d.getMonth() + 1}月${d.getDate()}日 (${weekLabels[i]})`,
                 seconds: secs,
                 minutes: mins,
-                isCurrent: dateStr === todayStr
+                isCurrent: dateStr === todayStr,
+                isFuture: dateStr > todayStr
             })
         }
     } else if (viewMode === 'month') {
@@ -2769,6 +2771,7 @@ export const getReadingStats = async (viewMode = 'month', targetYear = new Date(
                 peakInfo = { label: t('db.stats.peakYear', { year: y }), timeStr: fmtPeakTime(mins), seconds: secs }
             }
             chartData.push({
+                year: y,
                 label: en ? `${y}` : `${y}年`,
                 fullDate: en ? `${y}` : `${y}年`,
                 seconds: secs,
@@ -4128,26 +4131,6 @@ export const releaseRestoreOperationLock = async (operationId) => {
     }
 }
 
-const computeRecordRevision = (rec) => {
-    if (!rec || typeof rec !== 'object') return String(rec)
-    const summary = {}
-    for (const k of Object.keys(rec).sort()) {
-        if (k === '_preserveUpdatedAt') continue
-        const v = rec[k]
-        if (typeof Blob !== 'undefined' && v instanceof Blob) {
-            summary[k] = `[blob:${v.size || 0}:${v.type || ''}]`
-        } else if (typeof ArrayBuffer !== 'undefined' && (v instanceof ArrayBuffer || ArrayBuffer.isView(v))) {
-            summary[k] = `[binary:${v.byteLength || 0}]`
-        } else {
-            summary[k] = v
-        }
-    }
-    try {
-        return JSON.stringify(summary)
-    } catch (_) {
-        return String(rec.updatedAt || rec.createdAt || rec.deletedAt || '')
-    }
-}
 
 /**
  * Atomic Single-Transaction Restore Plan Executor (Item 2 / Group 1)
@@ -4164,11 +4147,7 @@ export const applyRestorePlan = async (plan, customDb = null) => {
         throw new Error(t('db.error.invalidRestorePlan'))
     }
     const db = customDb || await openDB()
-    const targetStores = [
-        'books', 'book_files', 'highlights', 'bookmarks',
-        'reading_sessions', 'chapter_translations', 'pdf_drawings',
-        'custom_lists', 'portals', 'settings', 'deleted_records'
-    ].filter(s => db.objectStoreNames.contains(s))
+    const targetStores = RESTORE_STORES.filter(s => db.objectStoreNames.contains(s))
 
     const operationId = plan.operationId || `restore_op_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
     if (plan.persistJournal !== false) {
@@ -4234,7 +4213,7 @@ export const applyRestorePlan = async (plan, customDb = null) => {
                                 value: journal,
                                 updatedAt: Date.now()
                             })
-                        } catch (_) {}
+                        } catch (error) { fail(error) }
                     }
                 }
             }
@@ -4247,43 +4226,63 @@ export const applyRestorePlan = async (plan, customDb = null) => {
                 }
             }
 
-            const executeWritesWithTombstones = (existingDeletedInTx) => {
+            const removeOlderRecord = (store, id, deletedAt, matches = () => true) => {
+                if (typeof store.get !== 'function' || typeof store.delete !== 'function') return
+                beginAsyncOp()
+                const req = store.get(id)
+                req.onsuccess = () => {
+                    const record = req.result
+                    if (!aborted && record && restoreRecordTime(record) <= deletedAt && matches(record)) {
+                        journalEntries.push({ store: store.name, key: id, hadBefore: true, beforeImage: record, afterAction: 'delete' })
+                        store.delete(id)
+                        if (store.name === 'books' && tx.objectStoreNames.contains('book_files')) {
+                            removeOlderRecord(tx.objectStore('book_files'), id, deletedAt,
+                                file => contentIdentityRelation(file, record) !== 'different')
+                        }
+                    }
+                    endAsyncOp()
+                }
+                req.onerror = () => {
+                    fail(req.error || new Error(`Failed to get from ${store.name}`))
+                    endAsyncOp()
+                }
+            }
+
+            const executeWritesWithTombstones = (existingDeletedInTx, existingBooks = []) => {
                 if (aborted) return
 
-                const deletedList = plan.deletedRecordsToPut || plan.deletedRecords || []
+                const incomingDeleted = new Map()
+                const requestedDeletes = plan.deletedRecordsToPut || plan.deletedRecords
+                for (const row of (Array.isArray(requestedDeletes) ? requestedDeletes : [])) {
+                    if (!row) continue
+                    if (!isValidIdbKey(row.id)) return abortWithDataError()
+                    const type = normalizeTombstoneTypeCanonical(row.type || row.recordType)
+                    const key = canonicalJson([type, String(row.id)])
+                    if (!incomingDeleted.has(key) || (incomingDeleted.get(key).deletedAt || 0) <= (row.deletedAt || 0)) {
+                        incomingDeleted.set(key, { ...row, type })
+                    }
+                }
+                const deletedList = [...incomingDeleted.values()]
                 const combinedTombstones = [
                     ...(Array.isArray(existingDeletedInTx) ? existingDeletedInTx : []),
-                    ...(Array.isArray(deletedList) ? deletedList : [])
-                ].filter(Boolean)
+                    ...deletedList
+                ].filter(Boolean).map(row => ({ ...row, type: normalizeTombstoneTypeCanonical(row.type || row.recordType) }))
 
-                const getBookTombstoneDeletedAt = (b) => {
-                    if (!b) return 0
-                    let maxDel = 0
-                    for (const dr of combinedTombstones) {
-                        if (dr.type !== 'book') continue
-                        const matchId = dr.id && b.id && dr.id === b.id
-                        const matchHash = b.documentHash && dr.documentHash && dr.documentHash === b.documentHash
-                        const matchStableId = dr.stableKey && b.id && dr.stableKey === `id:${b.id}`
-                        const matchStableHash = dr.stableKey && b.documentHash && dr.stableKey === `hash:${b.documentHash}`
-                        if (matchId || matchHash || matchStableId || matchStableHash) {
-                            const delAt = dr.deletedAt || 0
-                            if (delAt > maxDel) maxDel = delAt
-                        }
-                    }
-                    return maxDel
-                }
-
-                const getBookIdTombstoneDeletedAt = (bookId) => {
+                const bookTombstones = combinedTombstones.filter(row => row.type === 'book')
+                const bookTombstone = book => bookTombstones.reduce((latest, row) =>
+                    matchesRestoreBook(row, book) && (row.deletedAt || 0) > (latest?.deletedAt || 0) ? row : latest, null)
+                const allBooks = new Map([...existingBooks, ...(plan.booksToPut || [])].filter(book => book?.id)
+                    .map(book => [book.id, book]))
+                const survivingBooks = new Set((plan.booksToPut || []).filter(book => {
+                    const tombstone = bookTombstone(book)
+                    return book?.id && (!tombstone || tombstone.deletedAt < restoreRecordTime(book))
+                }).map(book => book.id))
+                const getBookIdTombstoneDeletedAt = (bookId, item) => {
                     if (!bookId) return 0
-                    let maxDel = 0
-                    for (const dr of combinedTombstones) {
-                        if (dr.type !== 'book') continue
-                        if (dr.id === bookId || dr.stableKey === `id:${bookId}`) {
-                            const delAt = dr.deletedAt || 0
-                            if (delAt > maxDel) maxDel = delAt
-                        }
-                    }
-                    return maxDel
+                    const book = identityHashes(item).length ? { ...item, id: bookId } : allBooks.get(bookId)
+                    if (book) return bookTombstone(book)?.deletedAt || 0
+                    return bookTombstones.reduce((latest, row) => row.id === bookId || row.stableKey === `id:${bookId}`
+                        ? Math.max(latest, row.deletedAt || 0) : latest, 0)
                 }
 
                 const getItemTombstoneDeletedAt = (type, item) => {
@@ -4296,42 +4295,16 @@ export const applyRestorePlan = async (plan, customDb = null) => {
                         }
                     }
                     if (item.bookId) {
-                        const bookDel = getBookIdTombstoneDeletedAt(item.bookId)
+                        const bookDel = getBookIdTombstoneDeletedAt(item.bookId, item)
                         if (bookDel > maxDel) maxDel = bookDel
                     }
                     return maxDel
                 }
 
-                const putWithLWW = (store, item, id, statKey, mergeFn = null, tombstoneDeletedAt = 0) => {
-                    const inTime = item.updatedAt || item.addedAt || item.createdAt || item.startTime || item.modified_time || 0
+                const putWithLWW = (store, item, id, statKey, mergeFn = null, tombstoneDeletedAt = 0, matches) => {
+                    const inTime = restoreRecordTime(item)
                     if (tombstoneDeletedAt > 0 && tombstoneDeletedAt >= inTime) {
-                        // Suppressed by newer or equal tombstone; if store already has an older active record, remove it
-                        if (typeof store.get === 'function' && typeof store.delete === 'function') {
-                            beginAsyncOp()
-                            const getReq = store.get(id)
-                            getReq.onsuccess = () => {
-                                if (!aborted) {
-                                    const existing = getReq.result
-                                    const exTime = existing ? (existing.updatedAt || existing.addedAt || existing.createdAt || existing.startTime || existing.modified_time || 0) : 0
-                                    if (existing && exTime <= tombstoneDeletedAt) {
-                                        journalEntries.push({
-                                            store: store.name,
-                                            key: id,
-                                            hadBefore: true,
-                                            beforeImage: existing,
-                                            afterAction: 'delete',
-                                            afterRevision: null
-                                        })
-                                        store.delete(id)
-                                    }
-                                }
-                                endAsyncOp()
-                            }
-                            getReq.onerror = () => {
-                                endAsyncOp()
-                                fail(getReq.error || new Error(`Failed to get from ${store.name}`))
-                            }
-                        }
+                        removeOlderRecord(store, id, tombstoneDeletedAt, matches)
                         return
                     }
 
@@ -4364,7 +4337,7 @@ export const applyRestorePlan = async (plan, customDb = null) => {
                             return
                         }
                         const existing = getReq.result
-                        const exTime = existing ? (existing.updatedAt || existing.addedAt || existing.createdAt || existing.startTime || existing.modified_time || 0) : 0
+                        const exTime = restoreRecordTime(existing)
                         if (existing && exTime > inTime) {
                             // Existing record is newer (e.g. concurrent edit)! Do not overwrite with older backup edit.
                             endAsyncOp()
@@ -4442,8 +4415,9 @@ export const applyRestorePlan = async (plan, customDb = null) => {
                     for (const b of plan.booksToPut) {
                         if (b) {
                             if (!isValidIdbKey(b.id)) return abortWithDataError()
-                            const tombDelAt = getBookTombstoneDeletedAt(b)
-                            putWithLWW(bookStore, b, b.id, 'books', mergeBook, tombDelAt)
+                            const tombstone = bookTombstone(b)
+                            putWithLWW(bookStore, b, b.id, 'books', mergeBook, tombstone?.deletedAt,
+                                record => matchesRestoreBook(tombstone, record))
                         }
                     }
                 }
@@ -4454,7 +4428,7 @@ export const applyRestorePlan = async (plan, customDb = null) => {
                     for (const f of plan.bookFilesToPut) {
                         if (f) {
                             if (!isValidIdbKey(f.id)) return abortWithDataError()
-                            const tombDelAt = getBookIdTombstoneDeletedAt(f.id)
+                            const tombDelAt = getBookIdTombstoneDeletedAt(f.id, f)
                             const fTime = f.updatedAt || 0
                             if (tombDelAt > 0 && tombDelAt >= fTime) continue
                             if (typeof fileStore.get === 'function') {
@@ -4518,7 +4492,7 @@ export const applyRestorePlan = async (plan, customDb = null) => {
                     for (const s of plan.sessionsToPut) {
                         if (s) {
                             if (!isValidIdbKey(s.id)) return abortWithDataError()
-                            const tombDelAt = getItemTombstoneDeletedAt('session', s)
+                            const tombDelAt = getItemTombstoneDeletedAt('reading_session', s)
                             putWithLWW(sessStore, s, s.id, 'sessions', null, tombDelAt)
                         }
                     }
@@ -4530,7 +4504,7 @@ export const applyRestorePlan = async (plan, customDb = null) => {
                     for (const ct of plan.translationsToPut) {
                         if (ct) {
                             if (!isValidIdbKey(ct.id)) return abortWithDataError()
-                            const tombDelAt = getItemTombstoneDeletedAt('translation', ct)
+                            const tombDelAt = getItemTombstoneDeletedAt('chapter_translation', ct)
                             putWithLWW(trStore, ct, ct.id, 'translations', null, tombDelAt)
                         }
                     }
@@ -4542,7 +4516,7 @@ export const applyRestorePlan = async (plan, customDb = null) => {
                     for (const d of plan.drawingsToPut) {
                         if (d) {
                             if (!isValidIdbKey(d.id)) return abortWithDataError()
-                            const tombDelAt = getItemTombstoneDeletedAt('drawing', d)
+                            const tombDelAt = getItemTombstoneDeletedAt('pdf_drawing', d)
                             putWithLWW(drawStore, d, d.id, 'drawings', null, tombDelAt)
                         }
                     }
@@ -4554,7 +4528,7 @@ export const applyRestorePlan = async (plan, customDb = null) => {
                     for (const l of plan.listsToPut) {
                         if (l) {
                             if (!isValidIdbKey(l.id)) return abortWithDataError()
-                            const tombDelAt = getItemTombstoneDeletedAt('list', l)
+                            const tombDelAt = getItemTombstoneDeletedAt('custom_list', l)
                             putWithLWW(listStore, l, l.id, 'lists', null, tombDelAt)
                         }
                     }
@@ -4610,58 +4584,22 @@ export const applyRestorePlan = async (plan, customDb = null) => {
                 }
 
                 // 9. Deleted Records (tombstones)
-                const tombstoneTypeToStore = {
-                    book: 'books',
-                    books: 'books',
-                    highlight: 'highlights',
-                    highlights: 'highlights',
-                    bookmark: 'bookmarks',
-                    bookmarks: 'bookmarks',
-                    session: 'reading_sessions',
-                    sessions: 'reading_sessions',
-                    reading_session: 'reading_sessions',
-                    translation: 'chapter_translations',
-                    translations: 'chapter_translations',
-                    drawing: 'pdf_drawings',
-                    drawings: 'pdf_drawings',
-                    list: 'custom_lists',
-                    lists: 'custom_lists',
-                    portal: 'portals',
-                    portals: 'portals'
-                }
-                if (Array.isArray(deletedList) && tx.objectStoreNames.contains('deleted_records')) {
+                if (tx.objectStoreNames.contains('deleted_records')) {
                     const delStore = tx.objectStore('deleted_records')
                     for (const dr of deletedList) {
                         if (dr) {
                             if (!isValidIdbKey(dr.id)) return abortWithDataError()
-                            const targetStoreName = dr.type ? tombstoneTypeToStore[String(dr.type).toLowerCase()] : null
+                            const targetStoreName = Object.hasOwn(RESTORE_TOMBSTONE_STORES, dr.type) ? RESTORE_TOMBSTONE_STORES[dr.type] : null
                             if (targetStoreName && tx.objectStoreNames.contains(targetStoreName)) {
                                 const tStore = tx.objectStore(targetStoreName)
-                                if (typeof tStore.get === 'function' && typeof tStore.delete === 'function') {
-                                    beginAsyncOp()
-                                    const tGetReq = tStore.get(dr.id)
-                                    tGetReq.onsuccess = () => {
-                                        if (!aborted) {
-                                            const activeRec = tGetReq.result
-                                            const activeTime = activeRec ? (activeRec.updatedAt || activeRec.addedAt || activeRec.createdAt || activeRec.startTime || activeRec.modified_time || 0) : 0
-                                            if (activeRec && (dr.deletedAt || 0) >= activeTime) {
-                                                journalEntries.push({
-                                                    store: targetStoreName,
-                                                    key: dr.id,
-                                                    hadBefore: true,
-                                                    beforeImage: activeRec,
-                                                    afterAction: 'delete',
-                                                    afterRevision: null
-                                                })
-                                                tStore.delete(dr.id)
-                                            }
-                                        }
-                                        endAsyncOp()
+                                if (dr.type === 'book') {
+                                    const targets = new Set([dr.id, ...existingBooks.filter(b => matchesRestoreBook(dr, b)).map(b => b.id)])
+                                    for (const id of targets) {
+                                        if (!survivingBooks.has(id)) removeOlderRecord(tStore, id, dr.deletedAt || 0,
+                                            record => matchesRestoreBook(dr, record))
                                     }
-                                    tGetReq.onerror = () => {
-                                        endAsyncOp()
-                                        fail(tGetReq.error)
-                                    }
+                                } else {
+                                    removeOlderRecord(tStore, dr.id, dr.deletedAt || 0)
                                 }
                             }
                             if (typeof delStore.get !== 'function') {
@@ -4729,20 +4667,27 @@ export const applyRestorePlan = async (plan, customDb = null) => {
                 }
             }
 
+            const withBooks = deleted => {
+                const books = tx.objectStoreNames.contains('books') ? tx.objectStore('books') : null
+                if (typeof books?.getAll !== 'function') return executeWritesWithTombstones(deleted)
+                const req = books.getAll()
+                req.onsuccess = () => executeWritesWithTombstones(deleted, req.result || [])
+                req.onerror = () => fail(req.error)
+            }
             if (tx.objectStoreNames.contains('deleted_records')) {
                 const delStore = tx.objectStore('deleted_records')
                 if (delStore && typeof delStore.getAll === 'function') {
                     const allDelReq = delStore.getAll()
                     allDelReq.onsuccess = () => {
                         if (aborted) return
-                        executeWritesWithTombstones(allDelReq.result || [])
+                        withBooks(allDelReq.result || [])
                     }
                     allDelReq.onerror = () => fail(allDelReq.error || new Error('Failed to read deleted_records in transaction'))
                 } else {
-                    executeWritesWithTombstones([])
+                    withBooks([])
                 }
             } else {
-                executeWritesWithTombstones([])
+                withBooks([])
             }
 
             tx.oncomplete = () => {
@@ -4773,17 +4718,20 @@ export const applyRestorePlan = async (plan, customDb = null) => {
 export const commitRestoreOperation = async (operationId, customDb = null, { retainLock = false } = {}) => {
     if (!operationId) return false
     try {
-        try {
-            if (typeof localStorage !== 'undefined') {
-                localStorage.removeItem(RESTORE_LOCALSTORAGE_JOURNAL_KEY)
-            }
-        } catch (_) {}
         const db = customDb || await openDB()
         if (!db || !db.objectStoreNames || !db.objectStoreNames.contains('settings')) return true
+        const key = `${RESTORE_JOURNAL_PREFIX}${operationId}`
+        if (db.objectStoreNames.contains('sync_entities') && db.objectStoreNames.contains('content_blocks')) {
+            const removedSnapshots = await commitRestoreAuthority(db, key, defaultSyncRepo, {
+                buildBookCrdtOperations, buildTranslationParagraphOps, prepareLegacySyncOperations
+            })
+            for (const path of removedSnapshots) void reclaimUnusedBookSnapshot(db, path)
+            return true
+        }
         await new Promise((resolve, reject) => {
             try {
                 const tx = db.transaction(['settings'], 'readwrite')
-                const req = tx.objectStore('settings').delete(`${RESTORE_JOURNAL_PREFIX}${operationId}`)
+                const req = tx.objectStore('settings').delete(key)
                 if (req && typeof req === 'object') {
                     req.onerror = () => reject(req.error || new Error('Failed to delete restore journal entry'))
                 }
@@ -4796,6 +4744,7 @@ export const commitRestoreOperation = async (operationId, customDb = null, { ret
         })
         return true
     } finally {
+        try { globalThis.localStorage?.removeItem(RESTORE_LOCALSTORAGE_JOURNAL_KEY) } catch (_) {}
         if (!retainLock) await releaseRestoreOperationLock(operationId)
     }
 }
@@ -4808,11 +4757,7 @@ export const commitRestoreOperation = async (operationId, customDb = null, { ret
 export const rollbackRestoreOperation = async (operationId, fallbackJournal = null, customDb = null, { retainLock = false } = {}) => {
     try {
         const db = customDb || await openDB()
-        const targetStores = [
-            'books', 'book_files', 'highlights', 'bookmarks',
-            'reading_sessions', 'chapter_translations', 'pdf_drawings',
-            'custom_lists', 'portals', 'settings', 'deleted_records'
-        ].filter(s => db.objectStoreNames && db.objectStoreNames.contains(s))
+        const targetStores = RESTORE_STORES.filter(s => db.objectStoreNames?.contains(s))
 
         let journal = fallbackJournal
         if (!journal && operationId && targetStores.includes('settings')) {
@@ -4839,7 +4784,7 @@ export const rollbackRestoreOperation = async (operationId, fallbackJournal = nu
             await new Promise((resolve, reject) => {
                 try {
                     const tx = db.transaction(targetStores, 'readwrite')
-                    for (const entry of journal.entries) {
+                    for (const entry of coalesceRestoreEntries(journal.entries)) {
                         if (!entry || !entry.store || !tx.objectStoreNames.contains(entry.store)) continue
                         const st = tx.objectStore(entry.store)
                         if (typeof st.get !== 'function') continue
@@ -5392,8 +5337,12 @@ export const acceptRemoteProgressToken = async (sessionOrToken, remotePositionEn
 }
 
 export const appendPdfDrawingStroke = async (bookId, pageIndex, stroke, versionMeta = {}, observation = null) => {
-    if (!bookId || pageIndex == null || !stroke) return { saved: false, strokes: [] }
-    return commitPdfInk(bookId, pageIndex, [stroke], versionMeta || {}, { observation })
+    return appendPdfDrawingStrokes(bookId, pageIndex, stroke ? [stroke] : [], versionMeta, observation)
+}
+
+export const appendPdfDrawingStrokes = async (bookId, pageIndex, strokes, versionMeta = {}, observation = null) => {
+    if (!bookId || pageIndex == null || !strokes.length) return { saved: false, strokes: [] }
+    return commitPdfInk(bookId, pageIndex, strokes, versionMeta || {}, { observation })
 }
 
 export async function observePdfPageDrawing(bookId, pageIndex, versionMeta = {}) {
@@ -5550,7 +5499,7 @@ export async function setSyncReadingPresets(before, after) {
     if (operations.length) await defaultSyncRepo.mutate(operations)
 }
 
-export const prepareLegacySyncOperations = async (payload = {}) => {
+export const prepareLegacySyncOperations = async (payload = {}, { includeShelf = true } = {}) => {
     const operations = []
     const blocks = new Map()
     const add = (entityKey, patch) => operations.push({ entityKey, patch })
@@ -5595,7 +5544,7 @@ export const prepareLegacySyncOperations = async (payload = {}) => {
         })
     }
     for (const [scope, data] of [['global', payload.settings], ['advanced', payload.advancedSettings],
-        ['shelf', { userName: payload.userName || '', customPalette: payload.customPalette || null }]]) {
+        ['shelf', includeShelf ? { userName: payload.userName || '', customPalette: payload.customPalette || null } : null]]) {
         if (data && Object.keys(data).length) add(makeSettingsKey(scope), { data: ['put', sanitizeSettingsForSync(data)] })
     }
     for (const preset of payload.readingPresets || []) {

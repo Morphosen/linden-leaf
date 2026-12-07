@@ -117,6 +117,8 @@ export class UiDialogs {
 
             const description = document.getElementById('global-modal-description')
             if (description) { description.textContent = message; description.hidden = !message }
+            if (message && description) this.dom.globalModalBackdrop.setAttribute('aria-describedby', 'global-modal-description')
+            else this.dom.globalModalBackdrop.removeAttribute('aria-describedby')
             const previousFocus = document.activeElement
             let isResolved = false
             const close = (result) => {
@@ -142,11 +144,31 @@ export class UiDialogs {
 
             const onCancel = () => close(null)
 
+            const getFocusable = () => {
+                const scope = modalCard || this.dom.globalModalBackdrop
+                if (!scope?.querySelectorAll) return []
+                return [...scope.querySelectorAll('button, input, textarea, select, [tabindex]:not([tabindex="-1"])')]
+                    .filter(el => !el.disabled && !el.hidden && el.style?.display !== 'none' && getComputedStyle(el).display !== 'none')
+            }
+
             const onKeydown = (e) => {
                 if (e.key === 'Escape') {
                     e.preventDefault()
+                    e.stopPropagation()
                     onCancel()
-                } else if (e.key === 'Enter' && (!isMultiline || e.ctrlKey || e.metaKey)) {
+                } else if (e.key === 'Tab') {
+                    const focusable = getFocusable()
+                    if (!focusable.length) return
+                    const first = focusable[0]
+                    const last = focusable[focusable.length - 1]
+                    const idx = focusable.indexOf(document.activeElement)
+                    if (e.shiftKey) {
+                        if (idx <= 0) { e.preventDefault(); last.focus() }
+                    } else if (idx === -1 || idx === focusable.length - 1) {
+                        e.preventDefault()
+                        first.focus()
+                    }
+                } else if (e.key === 'Enter' && e.target === this.dom.globalModalInput && (!isMultiline || e.ctrlKey || e.metaKey)) {
                     e.preventDefault()
                     onConfirm()
                 }
@@ -156,7 +178,7 @@ export class UiDialogs {
                 this.dom.globalModalConfirm?.removeEventListener('click', onConfirm)
                 this.dom.globalModalCancel?.removeEventListener('click', onCancel)
                 this.dom.globalModalClose?.removeEventListener('click', onCancel)
-                this.dom.globalModalInput?.removeEventListener('keydown', onKeydown)
+                this.dom.globalModalBackdrop?.removeEventListener('keydown', onKeydown)
                 this._inputDialogCleanup = null
             }
 
@@ -165,7 +187,7 @@ export class UiDialogs {
             this.dom.globalModalConfirm?.addEventListener('click', onConfirm)
             this.dom.globalModalCancel?.addEventListener('click', onCancel)
             this.dom.globalModalClose?.addEventListener('click', onCancel)
-            this.dom.globalModalInput?.addEventListener('keydown', onKeydown)
+            this.dom.globalModalBackdrop?.addEventListener('keydown', onKeydown)
 
             this.app.annotations.hideSelectionPopup?.(true)
             if (this.app.annotations.dom.highlightActionPopup) {

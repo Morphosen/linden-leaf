@@ -7,9 +7,118 @@ import { tmpdir } from 'node:os'
 import { extname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
+import { runInNewContext } from 'node:vm'
 import { EXTRACTOR_VERSION, FullTextSearchEngine, tokenizeText } from '../js/fulltext-search.js'
 import { OpdsBrowser, parseOpdsFeed, opdsFilename } from '../js/opds-browser.js'
 import { registerOfflineShell } from '../js/pwa-register.js'
+import { makeStreamingTXT, makeTXT } from '../foliate-js-main/txt.js'
+import { platformBridge, safeExternalUrl } from '../js/platformBridge.js'
+
+test('startup hydration ignores a retired manual system palette and preserves green and e-ink', () => {
+    const script = readFileSync(new URL('../js/boot-hydrate.js', import.meta.url), 'utf8')
+    const hydrate = theme => {
+        const attrs = {}
+        runInNewContext(script, {
+            window: { innerWidth: 1024, matchMedia: () => ({ matches: true }) },
+            navigator: { language: 'en', userAgent: 'Desktop' },
+            localStorage: { getItem: key => ({ linden_leaf_theme_mode: 'manual', linden_leaf_theme: theme }[key]) },
+            document: {
+                documentElement: { dataset: {}, style: {}, setAttribute: (key, value) => { attrs[key] = value } },
+                body: { style: {} },
+                addEventListener() {},
+            },
+        })
+        return attrs['data-theme']
+    }
+    assert.equal(hydrate('system'), 'black')
+    assert.equal(hydrate('green'), 'green')
+    assert.equal(hydrate('eink'), 'eink')
+})
+
+test('PDF link policy rejects non-browser schemes and accepts ordinary external URLs', () => {
+    assert.equal(safeExternalUrl(' https://example.test/reader#chapter-2 '), 'https://example.test/reader#chapter-2')
+    assert.equal(safeExternalUrl('mailto:reader@example.test'), 'mailto:reader@example.test')
+    assert.equal(safeExternalUrl('file:///example.pdf'), null)
+    assert.equal(safeExternalUrl('mailto:'), null)
+    assert.equal(safeExternalUrl('/unexpected-relative-link'), null)
+})
+
+test('Android exports stored book bytes in bounded chunks and releases the staged file after the result', async () => {
+    const previousWindow = globalThis.window
+    const previousInvoke = platformBridge._invokeTauri
+    const events = []
+    let fail = false
+    globalThis.window = { __TAURI__: {}, __TAURI_PLATFORM__: 'android' }
+    platformBridge._invokeTauri = async (name, args) => {
+        events.push([name, args])
+        if (name === 'android_export_book_file') {
+            if (fail) throw new Error('fixture export error')
+            return { success: true }
+        }
+        return args.offset && args.data ? '/fixture/books/exports/book.epub' : null
+    }
+    const chunkSize = 256 * 1024
+    const book = new Blob([new Uint8Array(chunkSize + 1)])
+    try {
+        const capabilities = platformBridge.getCapabilities()
+        assert.ok(capabilities.hasContentUriSupport && capabilities.hasPersistentUriPermission && capabilities.hasSecureStorage)
+        assert.deepEqual(await platformBridge.exportBookBlob(book, 'book.epub', true), { success: true })
+        assert.deepEqual(events.slice(0, 2).map(([, args]) => [args.offset, Buffer.from(args.data, 'base64').length]),
+            [[0, chunkSize], [chunkSize, 1]])
+        assert.equal(events[2][1].filePath, '/fixture/books/exports/book.epub')
+        assert.equal(events[3][1].data, null)
+        fail = true
+        await assert.rejects(platformBridge.exportBookBlob(book, 'book.epub'), /fixture export error/)
+        assert.equal(events.at(-1)[1].data, null)
+    } finally {
+        platformBridge._invokeTauri = previousInvoke
+        if (previousWindow === undefined) delete globalThis.window
+        else globalThis.window = previousWindow
+    }
+})
+
+test('large TXT uses the detected encoding for every chapter and falls back when the first read fails', async () => {
+    const calls = []
+    let failed = false
+    const previous = globalThis.window
+    const warnings = []
+    const originalWarn = console.warn
+    console.warn = (...args) => warnings.push(args)
+    globalThis.window = { platformBridge: {
+        isTauri: true,
+        async txtOpenStream() {
+            return { streamId: 'txt-fixture', encoding: 'big5', chapters: [
+                { title: '第一章', startByte: 0, endByte: 40 }, { title: '第二章', startByte: 40, endByte: 80 },
+            ] }
+        },
+        async txtReadChapter(id, index, encoding) {
+            calls.push([id, index, encoding])
+            if (failed) throw new Error('fixture read failure')
+            return index ? '第二章\n這是後續正文。' : '第一章\n這是開頭正文。'
+        },
+        async txtCloseStream(id) { calls.push(['closed', id]) },
+    } }
+    const file = new File(['第一章\n這是記憶體載入的內容。'], 'fixture.txt', { type: 'text/plain' })
+    Object.defineProperties(file, { size: { value: 5 * 1024 * 1024 }, nativePath: { value: 'fixture.txt' } })
+    try {
+        const streamed = await makeStreamingTXT(file)
+        const chapter = await fetch(await streamed.sections[1].load()).then(response => response.text())
+        assert.match(chapter, /這是後續正文/)
+        streamed.destroy()
+        failed = true
+        const fallback = await makeTXT(file)
+        assert.ok(!fallback.isStreamingTxt)
+        assert.equal(fallback.toc[0].label, '第一章')
+        fallback.destroy()
+        assert.equal(warnings.length, 1)
+        assert.deepEqual(calls, [['txt-fixture', 0, 'big5'], ['txt-fixture', 1, 'big5'],
+            ['closed', 'txt-fixture'], ['txt-fixture', 0, 'big5'], ['closed', 'txt-fixture']])
+    } finally {
+        console.warn = originalWarn
+        if (previous === undefined) delete globalThis.window
+        else globalThis.window = previous
+    }
+})
 
 const section = (text, index) => ({ id: `s${index}`, sectionIndex: index, sectionTitle: `Chapter ${index}`,
     text, location: { cfi: `/6/${index}` }, tokens: [...tokenizeText(text)] })
@@ -234,9 +343,12 @@ const browserPage = String.raw`<!doctype html><body><script type="module">
         const reader = doc.getElementById('reader-view')
         reader.classList.add('active', 'is-pdf-mode')
         reader.style.display = 'block'
-        const companion = doc.getElementById('companion-floating-bar')
-        companion.style.display = 'flex'
-        companion.classList.add('is-open')
+        const companion = doc.getElementById('companion-controls-popover')
+        const companionToggle = doc.getElementById('btn-companion-controls')
+        const footer = doc.getElementById('reader-bottom-bar')
+        footer.classList.remove('autohide')
+        companionToggle.hidden = false
+        doc.getElementById('companion-toolbar-provider').textContent = 'Google AI Studio'
         doc.getElementById('companion-bar-provider-label').textContent = 'Google AI Studio'
         doc.getElementById('companion-bar-status').textContent = 'Connected'
         const toolbar = doc.getElementById('pdf-zoom-control-bar')
@@ -251,10 +363,16 @@ const browserPage = String.raw`<!doctype html><body><script type="module">
         for (const theme of ['light', 'dark']) {
             doc.documentElement.dataset.theme = theme
             probe.style.backgroundColor = paper()
-            const bar = bounds(companion)
-            check(bar.width > 0 && bar.right <= win.innerWidth, 'Companion controls overflow the narrow reader')
-            check(bounds(toolbar).width > 0 && bounds(panel).height > 0 && separated(bar, bounds(toolbar)) && separated(bar, bounds(panel)),
-                'Companion controls or PDF tools are out of place: ' + JSON.stringify([bar, bounds(toolbar), bounds(panel)]))
+            const toggle = bounds(companionToggle)
+            check(toggle.width > 0 && toggle.right <= win.innerWidth && toggle.top >= bounds(footer).top,
+                'The collapsed companion control must fit inside the reader toolbar')
+            check(!companion.getClientRects().length && separated(toggle, bounds(toolbar)) && separated(toggle, bounds(panel)),
+                'Collapsed companion controls must leave the PDF body and tools clear')
+            companion.showPopover()
+            const controls = bounds(companion)
+            check(controls.width > 0 && controls.left >= 0 && controls.right <= win.innerWidth && controls.bottom <= bounds(footer).top,
+                'Expanded companion controls must fit above the footer')
+            companion.hidePopover()
             const wizard = doc.getElementById('modal-companion-ext-wizard')
             wizard.style.display = 'flex'
             wizard.classList.add('show')

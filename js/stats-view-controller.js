@@ -7,7 +7,7 @@ import { resolveBookTitle } from './book-title.js'
 import { coverUrlPool } from './cover-url-pool.js'
 import { uiSymbol, escapeHTML, renderEditorialCoverHTML, mapHighlightDisplayColor } from './ui-format.js'
 import { getReadingChartScale } from './stats-chart-scale.js'
-import { formatMinutesClean, formatAxisLabel, renderCleanBarChart, renderCalendarHeatmap } from './app-modules.js'
+import { formatMinutesClean, formatAxisLabel, renderCleanBarChart, renderCalendarHeatmap, renderMonthlyCalendar, renderAllYearsTimeline } from './app-modules.js'
 
 /** Owns stats UI state, DOM queries and bindings. App supplies shared reading/session coordination. */
 export class StatsViewController {
@@ -130,9 +130,11 @@ export class StatsViewController {
             this.openStatsDetailModal('finished_books')
         });
         this.events.on(document.getElementById('card-quad-read-days'), 'click', () => {
-            const chartCard = document.querySelector('.stats-chart-card')
-            if (chartCard) {
-                chartCard.scrollIntoView({ behavior: 'smooth', block: 'center' })
+            const target = this.statsViewMode === 'year'
+                ? document.querySelector('.stats-heatmap-card')
+                : document.querySelector('.stats-chart-card')
+            if (target) {
+                target.scrollIntoView({ behavior: 'smooth', block: 'center' })
             }
         });
         this.events.on(document.getElementById('card-quad-notes'), 'click', () => {
@@ -253,7 +255,40 @@ export class StatsViewController {
                 this.dom.statsHeatmapDayDetails.style.display = 'none'
             }
             this.dom.statsCalendarHeatmap?.querySelectorAll('.heatmap-cell.active').forEach(c => c.classList.remove('active'))
+            this.dom.statsDistributionChart?.querySelectorAll('.stats-month-cal-cell.active').forEach(c => c.classList.remove('active'))
         });
+    }
+
+    _getDailyGoalMinutes() {
+        return Math.max(15, Number(this.app?.settings?.readingGoalToday) || 45)
+    }
+
+    _syncActiveTabUI(mode) {
+        this.dom.statsSegmentedTabs?.forEach(btn => {
+            btn.classList.toggle('active', btn.dataset.mode === mode)
+        })
+    }
+
+    _drillIntoYear(year) {
+        const targetYear = Number(year)
+        if (!Number.isFinite(targetYear)) return
+        this.statsViewMode = 'year'
+        this.statsYear = targetYear
+        this._activeHeatmapDay = null
+        this._syncActiveTabUI('year')
+        this.renderStatsDashboard()
+    }
+
+    _drillIntoMonth(year, month) {
+        const targetYear = Number(year)
+        const targetMonth = Number(month)
+        if (!Number.isFinite(targetYear) || !Number.isFinite(targetMonth)) return
+        this.statsViewMode = 'month'
+        this.statsYear = targetYear
+        this.statsMonth = Math.max(1, Math.min(12, targetMonth))
+        this._activeHeatmapDay = null
+        this._syncActiveTabUI('month')
+        this.renderStatsDashboard()
     }
 
     dispose() { this.events.dispose(); this._bound = false }
@@ -276,7 +311,10 @@ export class StatsViewController {
 
     _updateQuadUnit(el, count, pluralKey, singularKey) {
         if (!el) return
-        el.innerText = t(Number(count) === 1 ? singularKey : pluralKey)
+        const raw = t(Number(count) === 1 ? singularKey : pluralKey)
+        el.innerText = document.documentElement.classList.contains('is-mobile-viewport')
+            ? raw.replace(/\s*[›>]\s*$/, '')
+            : raw
     }
 
     async openStatsView() {
@@ -352,6 +390,7 @@ export class StatsViewController {
 
         try {
             const mode = this.statsViewMode || 'month'
+            this.dom.statsDashboardContainer.setAttribute?.('data-stats-mode', mode)
             const stats = await db.getReadingStats(mode, this.statsYear, this.statsMonth, this.statsWeekOffset || 0)
             if (currentReqId !== this._statsReqId) return // Drop stale response!
 
@@ -417,7 +456,7 @@ export class StatsViewController {
                     const h = stats.viewHours || 0
                     const m = stats.viewMins || 0
                     if (h > 0) {
-                        this.dom.statsHeroTime.innerHTML = `${h}<span class="stats-unit">${escapeHTML(t('stats.unitHours'))}</span> ${m}<span class="stats-unit">${escapeHTML(t('stats.unitMinutes'))}</span>`
+                        this.dom.statsHeroTime.innerHTML = `${h}<span class="stats-unit">${escapeHTML(t('stats.unitHours'))}</span>${m}<span class="stats-unit">${escapeHTML(t('stats.unitMinutes'))}</span>`
                     } else {
                         this.dom.statsHeroTime.innerHTML = `${m}<span class="stats-unit">${escapeHTML(t('stats.unitMinutes'))}</span>`
                     }
@@ -537,8 +576,10 @@ export class StatsViewController {
                 }
             }
 
-            // 5. Render Distribution Bar Chart
-            this.renderDistributionChart(stats)
+            // 5. Render Period Primary Visualization (Week bars / Month calendar / Total year strips)
+            const dailyGoalMinutes = this._getDailyGoalMinutes()
+            await this.renderDistributionChart(stats, currentReqId, dailyGoalMinutes)
+            if (currentReqId !== this._statsReqId) return
 
             // 6. Books Leaderboard: in specific periods (week, month, year), do NOT fall back to historical topBooks!
             const isTotalMode = stats.viewMode === 'total'
@@ -568,29 +609,45 @@ export class StatsViewController {
             // 7. Recent Sessions Timeline
             this.renderRecentSessions(stats.recentSessions)
 
-            // 7.5. Reading Calendar Heatmap
+            // 7.5. Annual Reading Calendar Heatmap (Year view owns the 12-month almanac)
             const heatmapYear = stats.targetYear || new Date().getFullYear()
             if (this.dom.statsHeatmapYearSubtitle) {
                 this.dom.statsHeatmapYearSubtitle.innerText = t('statsView.period.yearOnly', { year: heatmapYear })
             }
-            const restoredDate = this._activeHeatmapDay?.dateStr
-            const canKeepHeatmapDetail = Boolean(restoredDate && restoredDate.startsWith(`${heatmapYear}-`))
-            if (!canKeepHeatmapDetail && this.dom.statsHeatmapDayDetails) {
-                this._activeHeatmapDay = null
-                this.dom.statsHeatmapDayDetails.style.display = 'none'
-            }
-            if (this.dom.statsCalendarHeatmap) {
-                const heatmapResult = await renderCalendarHeatmap(this.dom.statsCalendarHeatmap, heatmapYear, (dateStr, payload) => {
-                    this._activeHeatmapDay = { dateStr, payload }
-                    this.renderHeatmapDayDetails(dateStr, payload)
-                })
-                if (currentReqId !== this._statsReqId) return
-                if (canKeepHeatmapDetail) {
-                    const activeCell = this.dom.statsCalendarHeatmap.querySelector(`.heatmap-cell[data-date="${restoredDate}"]`)
-                    activeCell?.classList.add('active')
-                    const freshPayload = heatmapResult?.getDayPayload?.(restoredDate) || this._activeHeatmapDay.payload
-                    this._activeHeatmapDay = { dateStr: restoredDate, payload: freshPayload }
-                    this.renderHeatmapDayDetails(restoredDate, freshPayload)
+            if (mode === 'year') {
+                const restoredDate = this._activeHeatmapDay?.dateStr
+                const canKeepHeatmapDetail = Boolean(restoredDate && restoredDate.startsWith(`${heatmapYear}-`))
+                if (!canKeepHeatmapDetail && this.dom.statsHeatmapDayDetails) {
+                    this._activeHeatmapDay = null
+                    this.dom.statsHeatmapDayDetails.style.display = 'none'
+                }
+                if (this.dom.statsCalendarHeatmap) {
+                    const heatmapResult = await renderCalendarHeatmap(
+                        this.dom.statsCalendarHeatmap,
+                        heatmapYear,
+                        (dateStr, payload) => {
+                            this._activeHeatmapDay = { dateStr, payload }
+                            this.renderHeatmapDayDetails(dateStr, payload)
+                        },
+                        {
+                            dailyGoalMinutes,
+                            isCurrent: () => currentReqId === this._statsReqId,
+                            onMonthClick: (yr, mo) => this._drillIntoMonth(yr, mo)
+                        }
+                    )
+                    if (currentReqId !== this._statsReqId) return
+                    if (canKeepHeatmapDetail) {
+                        const activeCell = this.dom.statsCalendarHeatmap.querySelector(`.heatmap-cell[data-date="${restoredDate}"]`)
+                        activeCell?.classList.add('active')
+                        const freshPayload = heatmapResult?.getDayPayload?.(restoredDate) || this._activeHeatmapDay.payload
+                        this._activeHeatmapDay = { dateStr: restoredDate, payload: freshPayload }
+                        this.renderHeatmapDayDetails(restoredDate, freshPayload)
+                    }
+                }
+            } else if (mode !== 'month') {
+                if (this.dom.statsHeatmapDayDetails) {
+                    this._activeHeatmapDay = null
+                    this.dom.statsHeatmapDayDetails.style.display = 'none'
                 }
             }
 
@@ -599,12 +656,91 @@ export class StatsViewController {
         }
     }
 
-    renderDistributionChart(stats) {
+    async renderDistributionChart(stats, reqId = this._statsReqId, dailyGoalMinutes = this._getDailyGoalMinutes()) {
         const container = this.dom.statsDistributionChart
-        if (!container) return
+        const isCurrent = () => reqId === this._statsReqId
+        if (!container || !isCurrent()) return
         container.innerHTML = ''
+        container.classList.remove('is-compact-cols', 'is-month-calendar', 'is-all-years')
 
+        const mode = stats.viewMode || 'month'
         const data = stats.chartData || []
+
+        // Update Peak Pill (concise single-line editorial note)
+        if (this.dom.statsPeakPill && this.dom.statsPeakText) {
+            if (stats.peakInfo && stats.peakInfo.seconds > 0) {
+                this.dom.statsPeakText.innerHTML = `<span class="stats-peak-dot" aria-hidden="true"></span>${escapeHTML(t('statsView.peakLine', { label: stats.peakInfo.label, time: stats.peakInfo.timeStr }))}`
+                this.dom.statsPeakPill.style.display = 'inline-flex'
+            } else {
+                this.dom.statsPeakPill.style.display = 'none'
+            }
+        }
+
+        // Update Chart Section Title
+        const chartTitleEl = this.dom.statsCardTitle || document.querySelector('.stats-card-title')
+        if (chartTitleEl) {
+            if (mode === 'week') {
+                chartTitleEl.innerText = stats.weekOffset === 0 ? t('statsView.chart.thisWeek') : t('statsView.chart.rangeWeek', { range: stats.weekDateRangeStr })
+            } else if (mode === 'month') {
+                const monthDisplay = isEnglish()
+                    ? new Intl.DateTimeFormat('en-US', { month: 'short' }).format(new Date(stats.targetYear, (stats.targetMonth || 1) - 1, 1))
+                    : stats.targetMonth
+                chartTitleEl.innerText = t('statsView.chart.monthDaily', { year: stats.targetYear, month: monthDisplay })
+            } else if (mode === 'year') {
+                chartTitleEl.innerText = t('statsView.chart.yearMonthly', { year: stats.targetYear })
+            } else if (mode === 'total') {
+                chartTitleEl.innerText = t('statsView.chart.allYears')
+            }
+        }
+
+        // Month View: Editorial Monthly Calendar (replaces sparse 31-day bar chart)
+        if (mode === 'month') {
+            container.classList.add('is-month-calendar')
+            if (this.dom.statsYMax) this.dom.statsYMax.innerText = ''
+            if (this.dom.statsYMid) this.dom.statsYMid.innerText = ''
+
+            const monthPrefix = `${stats.targetYear}-${String(stats.targetMonth).padStart(2, '0')}-`
+            const restoredDate = this._activeHeatmapDay?.dateStr
+            const canKeepDayDetail = Boolean(restoredDate && restoredDate.startsWith(monthPrefix))
+            if (!canKeepDayDetail && this.dom.statsHeatmapDayDetails) {
+                this._activeHeatmapDay = null
+                this.dom.statsHeatmapDayDetails.style.display = 'none'
+            }
+
+            const calResult = await renderMonthlyCalendar(container, stats.targetYear, stats.targetMonth, {
+                dailyGoalMinutes,
+                isCurrent,
+                onDayClick: (dateStr, payload) => {
+                    this._activeHeatmapDay = { dateStr, payload }
+                    this.renderHeatmapDayDetails(dateStr, payload)
+                }
+            })
+            if (reqId !== this._statsReqId) return
+            if (canKeepDayDetail) {
+                const activeCell = container.querySelector(`.stats-month-cal-cell[data-date="${restoredDate}"]`)
+                activeCell?.classList.add('active')
+                const freshPayload = calResult?.getDayPayload?.(restoredDate) || this._activeHeatmapDay.payload
+                this._activeHeatmapDay = { dateStr: restoredDate, payload: freshPayload }
+                this.renderHeatmapDayDetails(restoredDate, freshPayload)
+            }
+            return
+        }
+
+        // Total View: All-Years Reading Catalog (one sleek horizontal heatmap strip per year)
+        if (mode === 'total') {
+            container.classList.add('is-all-years')
+            if (this.dom.statsYMax) this.dom.statsYMax.innerText = ''
+            if (this.dom.statsYMid) this.dom.statsYMid.innerText = ''
+            await renderAllYearsTimeline(container, data, {
+                dailyGoalMinutes,
+                isCurrent,
+                onYearClick: (yr) => this._drillIntoYear(yr)
+            })
+            return
+        }
+
+        // Year View: Desktop displays the 12-month frameless almanac in .stats-heatmap-card;
+        // keep clean scale calculation if rendered on mobile or compact fallback.
         const scale = getReadingChartScale(data)
         if (this.dom.statsYMax) this.dom.statsYMax.innerText = scale.hasData ? formatAxisLabel(scale.maxMinutes, scale.unit) : ''
         if (this.dom.statsYMid) this.dom.statsYMid.innerText = scale.hasData ? formatAxisLabel(scale.midMinutes, scale.unit) : ''
@@ -613,34 +749,7 @@ export class StatsViewController {
             return
         }
 
-        // Update Chart Card Title
-        const chartTitleEl = this.dom.statsCardTitle || document.querySelector('.stats-card-title')
-        if (chartTitleEl) {
-            if (stats.viewMode === 'week') {
-                chartTitleEl.innerText = stats.weekOffset === 0 ? t('statsView.chart.thisWeek') : t('statsView.chart.rangeWeek', { range: stats.weekDateRangeStr })
-            }
-            else if (stats.viewMode === 'month') {
-                const monthDisplay = isEnglish()
-                    ? new Intl.DateTimeFormat('en-US', { month: 'short' }).format(new Date(stats.targetYear, (stats.targetMonth || 1) - 1, 1))
-                    : stats.targetMonth
-                chartTitleEl.innerText = t('statsView.chart.monthDaily', { year: stats.targetYear, month: monthDisplay })
-            }
-            else if (stats.viewMode === 'year') chartTitleEl.innerText = t('statsView.chart.yearMonthly', { year: stats.targetYear })
-            else if (stats.viewMode === 'total') chartTitleEl.innerText = t('statsView.chart.allYears')
-        }
-
-        // Render clean, trackless bar chart without false 8% floor
-        renderCleanBarChart(container, data)
-
-        // Update Peak Pill
-        if (this.dom.statsPeakPill && this.dom.statsPeakText) {
-            if (stats.peakInfo && stats.peakInfo.seconds > 0) {
-                this.dom.statsPeakText.innerHTML = `<span style="font-weight: 700; margin-right: 4px; color: var(--accent-primary, #da7756);">●</span> ${escapeHTML(t('statsView.peakLine', { label: stats.peakInfo.label, time: stats.peakInfo.timeStr }))}`
-                this.dom.statsPeakPill.style.display = 'inline-flex'
-            } else {
-                this.dom.statsPeakPill.style.display = 'none'
-            }
-        }
+        await renderCleanBarChart(container, data, { isCurrent })
     }
 
     renderLeaderboard(books, viewMode = 'total') {

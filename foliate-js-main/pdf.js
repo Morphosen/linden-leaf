@@ -316,7 +316,7 @@ export const makePDF = async file => {
         cMapUrl: pdfjsPath('cmaps/'),
         cMapPacked: true,
         standardFontDataUrl: pdfjsPath('standard_fonts/'),
-        isEvalSupported: true,
+        isEvalSupported: false,
     }).promise
 
     let defaultViewport = { width: 800, height: 1100 }

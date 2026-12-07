@@ -1256,15 +1256,13 @@ pub async fn dict_install_from_file(source_path: String, locale: Option<String>)
 
 fn dict_install_from_file_sync(source_path: String, locale: Option<String>) -> Result<DictStatus, String> {
     let en = is_en_locale(locale.as_deref());
-    let resolved_path = if source_path == "resources/dictionary/ecdict.db" && !Path::new(&source_path).exists() {
-        get_bundled_db_path()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|| source_path.clone())
+    let resolved_path = if source_path == "resources/dictionary/ecdict.db" {
+        get_bundled_db_path().ok_or_else(|| l10n(en, "内置词典文件不存在", "Bundled dictionary file does not exist").to_string())?
     } else {
-        source_path.clone()
+        crate::commands::fs::authorize_read_path(&source_path, Some(&["db", "sqlite", "sqlite3", "csv"]))?
     };
-    let src = Path::new(&resolved_path);
-    if !src.exists() {
+    let src = resolved_path.as_path();
+    if !fs::symlink_metadata(src).is_ok_and(|metadata| metadata.is_file()) {
         return Err(l10n(en, "所选词典文件不存在", "Selected dictionary file does not exist").to_string());
     }
 
@@ -1273,7 +1271,7 @@ fn dict_install_from_file_sync(source_path: String, locale: Option<String>) -> R
     DOWNLOAD_CANCEL.store(false, Ordering::SeqCst);
     let dest = get_dict_db_path();
     let tmp = get_dict_storage_dir().join("ecdict.db.tmp");
-    let is_csv = resolved_path.to_lowercase().ends_with(".csv");
+    let is_csv = src.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("csv"));
 
     let count: u64 = if is_csv {
         let _ = fs::remove_file(&tmp);
@@ -2051,11 +2049,10 @@ pub fn dict_migrate_storage(
 
     let _guard = InstallingGuard::new_localized(en)?;
 
-    let target = PathBuf::from(&raw_target);
-    let canon_target = target.canonicalize().unwrap_or_else(|_| target.clone());
+    let target = crate::commands::fs::authorize_write_dir(&raw_target)?;
 
     // Basic filesystem sanity: target must not be filesystem root
-    if canon_target.parent().is_none() || canon_target.to_string_lossy().trim_end_matches(['\\', '/']).is_empty() {
+    if target.parent().is_none() {
         return Err(l10n(
             en,
             "安全保护拦截：禁止将词库迁移至系统根目录",
@@ -2077,7 +2074,7 @@ pub fn dict_migrate_storage(
         return Err(l10n(en, "目标路径不是有效的目录", "Target path is not a valid directory").to_string());
     }
 
-    let current_dir = get_dict_storage_dir();
+    let current_dir = get_dict_storage_dir().canonicalize().map_err(|e| format!("Cannot resolve current dictionary directory: {e}"))?;
     if target == current_dir {
         return Ok(dict_get_status());
     }
@@ -2085,132 +2082,78 @@ pub fn dict_migrate_storage(
     let dest_db = target.join("ecdict.db");
     let dest_meta = target.join("metadata.json");
 
-    // Protection contract: Never overwrite existing user files in the target directory
-    if dest_db.exists() {
-        return Err(l10n(
-            en,
-            "目标目录已存在同名词库文件 (ecdict.db)，为保护用户已有数据，禁止直接覆盖",
-            "A dictionary file (ecdict.db) already exists in the target directory; overwriting user data is prohibited",
-        )
-        .to_string());
-    }
-    if dest_meta.exists() {
-        return Err(l10n(
-            en,
-            "目标目录已存在同名词库元数据 (metadata.json)，为保护用户已有数据，禁止直接覆盖",
-            "Dictionary metadata (metadata.json) already exists in the target directory; overwriting user data is prohibited",
-        )
-        .to_string());
-    }
+    let migration_failed = |err: &dyn std::fmt::Display| {
+        format!("{}: {err}", l10n(en, "无法迁移词典", "Could not migrate dictionary"))
+    };
+    let ensure_available = |path: &Path| match fs::symlink_metadata(path) {
+        Ok(_) => Err(format!("{}: {}", l10n(en, "目标文件已存在", "Target file already exists"), path.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(migration_failed(&err)),
+    };
+    ensure_available(&dest_db)?;
+    ensure_available(&dest_meta)?;
 
-    // Check target is writable by creating a unique test file
-    let pid = std::process::id();
-    let test_file = target.join(format!(".linden_write_test_{}", pid));
-    fs::write(&test_file, b"ok").map_err(|e| {
-        if en {
-            format!("Target directory is not writable: {}", e)
-        } else {
-            format!("目标目录没有写入权限: {}", e)
-        }
-    })?;
-    let _ = fs::remove_file(&test_file);
-
-    {
-        let _lock = DB_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
-        invalidate_cached_dict_conn();
-        let src_db = get_dict_db_path();
-        let src_meta = get_dict_meta_path();
-
-    if src_db.exists() {
-        let unique_id = format!("{}_{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis());
-        let tmp_dest = target.join(format!("ecdict.db.tmp.{}", unique_id));
-        let _ = fs::remove_file(&tmp_dest);
-
-        fs::copy(&src_db, &tmp_dest).map_err(|e| {
-            if en {
-                format!("Failed to copy dictionary to new directory: {}", e)
-            } else {
-                format!("复制词典到新目录失败: {}", e)
-            }
-        })?;
-
-        let conn = Connection::open_with_flags(&tmp_dest, OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|e| {
-                let _ = fs::remove_file(&tmp_dest);
-                if en {
-                    format!("Failed to verify dictionary database in new directory: {}", e)
-                } else {
-                    format!("验证新目录词典数据库失败: {}", e)
-                }
-            })?;
-        let count: u64 = conn.query_row("SELECT count(*) FROM entries;", [], |r| r.get(0))
-            .map_err(|e| {
-                let _ = fs::remove_file(&tmp_dest);
-                if en {
-                    format!("Failed to validate dictionary entries in new directory: {}", e)
-                } else {
-                    format!("新目录词典检验失败: {}", e)
-                }
-            })?;
+    let _lock = DB_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
+    invalidate_cached_dict_conn();
+    let src_db = current_dir.join("ecdict.db");
+    let src_meta = current_dir.join("metadata.json");
+    let stage_copy = |source: &Path| -> Result<Option<tempfile::NamedTempFile>, String> {
+        let mut input = match fs::File::open(source) {
+            Ok(input) => input,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(migration_failed(&err)),
+        };
+        let mut temp = tempfile::NamedTempFile::new_in(&target).map_err(|err| migration_failed(&err))?;
+        std::io::copy(&mut input, &mut temp).map_err(|err| migration_failed(&err))?;
+        temp.as_file().sync_all().map_err(|err| migration_failed(&err))?;
+        Ok(Some(temp))
+    };
+    let staged_db = stage_copy(&src_db)?;
+    if let Some(ref candidate) = staged_db {
+        let conn = Connection::open_with_flags(candidate.path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|err| migration_failed(&err))?;
+        let count: u64 = conn.query_row("SELECT count(*) FROM entries;", [], |row| row.get(0))
+            .map_err(|err| migration_failed(&err))?;
         if count == 0 {
-            let _ = fs::remove_file(&tmp_dest);
-            return Err(l10n(
-                en,
-                "新目录词典校验条目为0，放弃激活",
-                "Migrated dictionary contains 0 entries; activation aborted",
-            )
-            .to_string());
-        }
-        drop(conn);
-
-        if let Err(e) = fs::rename(&tmp_dest, &dest_db) {
-            let _ = fs::remove_file(&tmp_dest);
-            return Err(if en {
-                format!("Failed to activate dictionary file in new directory: {}", e)
-            } else {
-                format!("激活新目录词典文件失败: {}", e)
-            });
-        }
-
-        if src_meta.exists() {
-            let _ = fs::copy(&src_meta, &dest_meta);
+            return Err(l10n(en, "新目录词典校验条目为 0，放弃激活",
+                "Migrated dictionary contains 0 entries; activation aborted").to_string());
         }
     }
+    let staged_meta = stage_copy(&src_meta)?;
 
-    let meta_file = crate::commands::fs::resolve_app_data_dir()
-        .join("resources_config.json");
-        let conf = serde_json::json!({
-            "dictionaryDir": target.to_string_lossy().to_string(),
-            "migratedAt": chrono_or_now()
-        });
-        
-        // Critical: config write MUST succeed atomically before updating in-memory pointer or deleting old db!
-        let unique_cfg_id = format!("{}_{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis());
-        let meta_tmp = meta_file.with_extension(format!("tmp.{}", unique_cfg_id));
-        fs::write(&meta_tmp, serde_json::to_string_pretty(&conf).unwrap_or_default()).map_err(|e| {
-            if en {
-                format!("Failed to persist new directory configuration: {}", e)
-            } else {
-                format!("持久化新目录配置失败: {}", e)
+    let app_dir = crate::commands::fs::resolve_app_data_dir();
+    let config = serde_json::json!({
+        "dictionaryDir": target.to_string_lossy(),
+        "migratedAt": chrono_or_now()
+    });
+    let mut config_tmp = tempfile::NamedTempFile::new_in(&app_dir).map_err(|err| migration_failed(&err))?;
+    serde_json::to_writer_pretty(&mut config_tmp, &config).map_err(|err| migration_failed(&err))?;
+    config_tmp.as_file().sync_all().map_err(|err| migration_failed(&err))?;
+    let mut published = Vec::new();
+    let activate = (|| {
+        for (staged, dest) in [(staged_db, &dest_db), (staged_meta, &dest_meta)] {
+            if let Some(staged) = staged {
+                staged.persist_noclobber(dest).map_err(|err| migration_failed(&err))?;
+                published.push(dest);
             }
-        })?;
-        fs::rename(&meta_tmp, &meta_file).map_err(|e| {
-            if en {
-                format!("Failed to activate new directory configuration: {}", e)
-            } else {
-                format!("启用新目录配置失败: {}", e)
-            }
-        })?;
-
-        if let Ok(mut guard) = get_custom_dict_dir_lock().write() {
-            *guard = Some(target.clone());
         }
-
-        if current_dir == get_default_dict_storage_dir() && src_db.exists() && dest_db.exists() {
-            let _ = fs::remove_file(&src_db);
+        config_tmp.persist(app_dir.join("resources_config.json")).map_err(|err| migration_failed(&err))?;
+        Ok::<(), String>(())
+    })();
+    if let Err(err) = activate {
+        for path in published {
+            let _ = fs::remove_file(path);
         }
+        return Err(err);
     }
 
+    *get_custom_dict_dir_lock().write().unwrap_or_else(|p| p.into_inner()) = Some(target);
+    if get_default_dict_storage_dir().canonicalize().is_ok_and(|path| path == current_dir)
+        && published.contains(&&dest_db)
+    {
+        let _ = fs::remove_file(&src_db);
+    }
+    drop(_lock);
     Ok(dict_get_status())
 }
 

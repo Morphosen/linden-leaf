@@ -509,7 +509,7 @@ await runTest('All static t(...) and tList(...) string-literal keys across js/*.
     assert.deepEqual(typeMismatches, [], `JS i18n t/tList type mismatches:\n${typeMismatches.join('\n')}`);
 });
 
-await runTest('Runtime i18n.js gate detection, setLocale, interpolation, tList, applyI18n, and listeners', async () => {
+await runTest('Runtime initial locale, setLocale, interpolation, tList, applyI18n, and listeners', async () => {
     const { store, registerEl, makeEl, mockRoot, documentMock } = installI18nGlobals({
         savedLocale: null,
         userInitialized: null,
@@ -518,15 +518,16 @@ await runTest('Runtime i18n.js gate detection, setLocale, interpolation, tList, 
 
     const i18n = await import(`../js/i18n.js?testRun=${Date.now()}`);
 
-    // 1. Pre-onboarding locale gate rules
-    assert.equal(i18n.shouldShowPreOnboardingLocaleGate(), true, 'Fresh install with no stored locale or init flag should show gate');
+    // 1. Installer language on a fresh profile, with saved preferences taking priority.
+    assert.equal(await i18n.initializeFirstLocale(async () => 'zh-CN'), 'zh-CN');
+    assert.equal(store.get('linden_locale'), 'zh-CN');
+    assert.equal(await i18n.initializeFirstLocale(async () => 'en'), 'zh-CN');
+    store.delete('linden_locale');
     store.set('linden_user_initialized', 'true');
-    assert.equal(i18n.shouldShowPreOnboardingLocaleGate(), false, 'Existing initialized user should bypass pre-onboarding gate');
+    assert.equal(await i18n.initializeFirstLocale(async () => 'en'), 'zh-CN');
     store.delete('linden_user_initialized');
-    store.set('linden_locale', 'zh-CN');
-    assert.equal(i18n.shouldShowPreOnboardingLocaleGate(), false, 'Saved locale should bypass pre-onboarding gate');
     store.set('linden_locale', 'invalid-locale');
-    assert.equal(i18n.shouldShowPreOnboardingLocaleGate(), true, 'Corrupt locale with no init flag should re-show gate');
+    assert.equal(await i18n.initializeFirstLocale(async () => null), 'en');
 
     // 2. Normalization helpers
     assert.equal(i18n.normalizeLocale('en-GB'), 'en');

@@ -281,6 +281,22 @@ pub fn apply_responses_stream_line(line: &str, full_text: &mut String) -> Result
     Ok(SiwcStreamUpdate::default())
 }
 
+fn next_responses_stream_update(
+    buffer: &mut Vec<u8>,
+    eof: bool,
+    full_text: &mut String,
+) -> Option<Result<SiwcStreamUpdate, String>> {
+    if buffer.is_empty() { return None; }
+    let len = match buffer.iter().position(|&b| b == b'\n') {
+        Some(pos) => pos + 1,
+        None if eof => buffer.len(),
+        None => return None,
+    };
+    let result = apply_responses_stream_line(&String::from_utf8_lossy(&buffer[..len]), full_text);
+    buffer.drain(..len);
+    Some(result)
+}
+
 fn store_token_bundle(app: &tauri::AppHandle, token_json: &serde_json::Value) -> Result<SiwcTokenMeta, String> {
     let access_token = token_json
         .get("access_token")
@@ -969,46 +985,12 @@ pub async fn ai_request_siwc_completion(
                 break;
             }
             chunk_res = response.chunk() => {
-                match chunk_res {
+                let eof = match chunk_res {
                     Ok(Some(bytes)) => {
                         byte_buffer.extend_from_slice(&bytes);
-                        while let Some(pos) = byte_buffer.iter().position(|&b| b == b'\n') {
-                            let line = String::from_utf8_lossy(&byte_buffer[..pos]).trim().to_string();
-                            byte_buffer.drain(..=pos);
-                            match apply_responses_stream_line(&line, &mut full_text) {
-                                Ok(upd) => {
-                                    received_done |= upd.done;
-                                    if upd.usage.is_some() { usage_val = upd.usage; }
-                                    if upd.incomplete_reason.is_some() { finish_reason = Some("length".to_string()); }
-                                    if let Some(delta) = upd.delta {
-                                        let _ = window.emit(&format!("ai:chunk:{}", req_id), serde_json::json!({ "delta": delta }));
-                                    }
-                                }
-                                Err(raw) => {
-                                    has_stream_error = true;
-                                    let message = sanitize_error_message_localized(500, &raw, payload.locale.as_deref());
-                                    last_stream_error = Some(message.clone());
-                                    let _ = window.emit(&format!("ai:error:{}", req_id), serde_json::json!({ "status": 500, "message": message }));
-                                }
-                            }
-                            if received_done || has_stream_error { break; }
-                        }
-                        if received_done || has_stream_error { break; }
+                        false
                     }
-                    Ok(None) => {
-                        if !byte_buffer.is_empty() {
-                            let trailing = String::from_utf8_lossy(&byte_buffer).trim().to_string();
-                            byte_buffer.clear();
-                            if let Ok(upd) = apply_responses_stream_line(&trailing, &mut full_text) {
-                                received_done |= upd.done;
-                                if upd.usage.is_some() { usage_val = upd.usage; }
-                                if let Some(delta) = upd.delta {
-                                    let _ = window.emit(&format!("ai:chunk:{}", req_id), serde_json::json!({ "delta": delta }));
-                                }
-                            }
-                        }
-                        break;
-                    }
+                    Ok(None) => true,
                     Err(e) => {
                         has_stream_error = true;
                         let err_msg = ai_stream_interrupted_msg(en, &e);
@@ -1016,7 +998,27 @@ pub async fn ai_request_siwc_completion(
                         let _ = window.emit(&format!("ai:error:{}", req_id), serde_json::json!({ "status": 500, "message": err_msg }));
                         break;
                     }
+                };
+                while let Some(update) = next_responses_stream_update(&mut byte_buffer, eof, &mut full_text) {
+                    match update {
+                        Ok(upd) => {
+                            received_done |= upd.done;
+                            if upd.usage.is_some() { usage_val = upd.usage; }
+                            if upd.incomplete_reason.is_some() { finish_reason = Some("length".to_string()); }
+                            if let Some(delta) = upd.delta {
+                                let _ = window.emit(&format!("ai:chunk:{}", req_id), serde_json::json!({ "delta": delta }));
+                            }
+                        }
+                        Err(raw) => {
+                            has_stream_error = true;
+                            let message = sanitize_error_message_localized(500, &raw, payload.locale.as_deref());
+                            last_stream_error = Some(message.clone());
+                            let _ = window.emit(&format!("ai:error:{}", req_id), serde_json::json!({ "status": 500, "message": message }));
+                        }
+                    }
+                    if received_done || has_stream_error { break; }
                 }
+                if eof || received_done || has_stream_error { break; }
             }
         }
     }
@@ -1025,12 +1027,8 @@ pub async fn ai_request_siwc_completion(
         "cancelled"
     } else if has_stream_error {
         "failed"
-    } else if received_done || !full_text.is_empty() {
-        if finish_reason.as_deref() == Some("length") {
-            "partial"
-        } else {
-            "completed"
-        }
+    } else if received_done && finish_reason.is_none() {
+        "completed"
     } else {
         "partial"
     };
@@ -1087,6 +1085,17 @@ pub async fn ai_request_siwc_completion(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn responses_stream_reports_an_error_frame_without_newline_at_eof() {
+        let mut lines = b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"draft\"}\ndata: {\"type\":\"error\",\"message\":\"fixture error\"}".to_vec();
+        let mut text = String::new();
+        let update = next_responses_stream_update(&mut lines, false, &mut text).unwrap().unwrap();
+        assert_eq!(update.delta.as_deref(), Some("draft"));
+        assert!(next_responses_stream_update(&mut lines, false, &mut text).is_none());
+        assert_eq!(next_responses_stream_update(&mut lines, true, &mut text).unwrap().err().as_deref(), Some("fixture error"));
+        assert!(lines.is_empty());
+    }
 
     #[test]
     fn test_pkce_s256_vector_and_authorize_url() {

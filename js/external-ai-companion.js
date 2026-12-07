@@ -270,6 +270,8 @@ export class ExternalAiCompanionManager {
     constructor(app) {
         this.app = app
         this.isActive = false
+        this.activeTabId = null
+        this._sessionRevision = 0
         this.companionHwnd = null
         this.extensionConnected = false
         this.snapDetachedByUser = false
@@ -387,7 +389,7 @@ export class ExternalAiCompanionManager {
             return
         }
         if (msg.type === 'tab_closed') {
-            this._refreshPillUI()
+            if (msg.tabId === this.activeTabId) void this.closeCompanion({ deactivate: false })
             return
         }
         if (msg.type === 'selection_backflow' && msg.selectionText) {
@@ -442,9 +444,10 @@ export class ExternalAiCompanionManager {
         }
     }
 
-    async _requireConnection(retry) {
+    async _requireConnection(retry, current) {
         const cfg = getCompanionConfig()
         const status = await this.startConfiguredBridge()
+        if (!current()) return 'session_changed'
         const reason = globalThis.__TAURI__?.core?.invoke ? companionConnectionReason(status, cfg) : 'platform_unavailable'
         if (reason) this._showSetup(reason, retry)
         return reason
@@ -464,13 +467,22 @@ export class ExternalAiCompanionManager {
         }).catch(error => console.debug('[Companion] Session sync:', error))
     }
 
-    async _bindForBook(cfg, target, bookId, previous, dock = cfg.autoDock) {
+    _currentReaderGuard() {
+        const revision = this._sessionRevision
+        const book = this.app?.currentBookId
+        const session = this.app?._activeSession
+        return () => revision === this._sessionRevision && book === this.app?.currentBookId
+            && (!session || session.isCurrent())
+    }
+
+    async _bindForBook(cfg, target, bookId, previous, { dock = cfg.autoDock, current }) {
         const otherBookTabIds = Object.values(readSessionsMap())
             .filter(item => item?.bookId !== bookId && item?.providerId === cfg.providerId && Number.isInteger(item.tabId))
             .map(item => item.tabId)
         const beforeHwnds = dock
             ? await this._invokeTauri('companion_snapshot_browser_hwnds').catch(() => null)
             : null
+        if (!current()) return { ok: false, reason: 'session_changed' }
         const bound = await this._invokeTauri('companion_send_command', {
             command: { type: 'open_or_bind_tab', bookId, providerId: target.providerId,
                 url: target.url, expectedOrigin: target.baseOrigin, preferredTabId: previous?.tabId,
@@ -480,6 +492,7 @@ export class ExternalAiCompanionManager {
                 allowContextMenu: cfg.allowContextMenu, allowGenericFallback: cfg.allowGenericCustomInsert },
             timeoutMs: 4500
         }).catch(() => null)
+        if (!current()) return { ok: false, reason: 'session_changed' }
         if (!bound?.ok) return bound || { ok: false, reason: 'bridge_error' }
         if (!bound.dedicated) return { ok: false, reason: 'popup_unavailable' }
         if (previous?.windowId !== bound.windowId) this.companionHwnd = null
@@ -489,13 +502,14 @@ export class ExternalAiCompanionManager {
             hwnd: previous?.windowId === bound.windowId ? previous?.hwnd || null : null
         })
         this.isActive = true
+        this.activeTabId = bound.tabId
         this._bindPillEvents()
         this._refreshPillUI()
         return { ...bound, beforeHwnds }
     }
 
-    async _dockBoundTab(bound, bookId, { force = false, notify = false } = {}) {
-        const stillReading = () => (this.app?.currentBookId ?? null) === bookId && this.isActive
+    async _dockBoundTab(bound, bookId, { force = false, notify = false, current }) {
+        const stillReading = () => current() && this.isActive && this.activeTabId === bound.tabId
         if (!stillReading()) return false
         const hwnd = bound.bounds
             ? await this._invokeTauri('companion_browser_window_for_bounds', {
@@ -511,7 +525,7 @@ export class ExternalAiCompanionManager {
         if (!force && hwnd === this.companionHwnd) return true
         this.companionHwnd = hwnd
         const docked = await this._dockWindow(notify)
-        if (docked?.ok && bookId) saveBookCompanionSession(bookId, { hwnd })
+        if (docked?.ok && stillReading() && bookId) saveBookCompanionSession(bookId, { hwnd })
         return Boolean(docked?.ok)
     }
 
@@ -527,8 +541,10 @@ export class ExternalAiCompanionManager {
     }
 
     async openCompanionForBook({ autoLaunch = true, dock = getCompanionConfig().autoDock, notifyDock = false } = {}) {
+        const current = this._currentReaderGuard()
         const retry = () => this.openCompanionForBook({ autoLaunch, dock, notifyDock })
-        const reason = await this._requireConnection(retry)
+        const reason = await this._requireConnection(retry, current)
+        if (!current()) return { ok: false, reason: 'session_changed' }
         if (reason) return { ok: false, reason }
         if (!autoLaunch) return { ok: true, waitingLaunch: true }
         const cfg = getCompanionConfig()
@@ -539,21 +555,22 @@ export class ExternalAiCompanionManager {
             this.app?.dialogs?.showToast?.(target.error, 'warning')
             return { ok: false, reason: 'invalid_url' }
         }
-        const bound = await this._bindForBook(cfg, target, bookId, previous, dock)
+        const bound = await this._bindForBook(cfg, target, bookId, previous, { dock, current })
+        if (!current()) return { ok: false, reason: 'session_changed' }
         if (!bound.ok) return this._reportDeliveryFailure(bound.reason, retry)
-        const docked = dock && await this._dockBoundTab(bound, bookId, { force: true, notify: notifyDock })
+        const docked = dock && await this._dockBoundTab(bound, bookId, { force: true, notify: notifyDock, current })
         return { ...bound, docked }
     }
 
     async sendReference(selectionInfo, { isWordContext = false, userQuestion = '' } = {}) {
         const retry = () => this.sendReference(selectionInfo, { isWordContext, userQuestion })
-        const reader = this.app?._activeSession
+        const current = this._currentReaderGuard()
         const activeBook = this.app?.currentBookId
-        const reason = await this._requireConnection(retry)
+        const reason = await this._requireConnection(retry, current)
+        if (!current()) return { ok: false, reason: 'session_changed' }
         if (reason) return { ok: false, reason }
         const ref = await this.buildSelectionReference(selectionInfo, { isWordContext })
         if (!ref?.selectedText) return { ok: false, reason: 'empty_selection' }
-        const current = () => (!reader || reader.isCurrent()) && activeBook === this.app?.currentBookId
         if (!current()) return { ok: false, reason: 'session_changed' }
         const cfg = getCompanionConfig()
         const bookId = ref.bookId || activeBook || null
@@ -563,11 +580,11 @@ export class ExternalAiCompanionManager {
             this.app?.dialogs?.showToast?.(target.error, 'warning')
             return { ok: false, reason: 'invalid_url' }
         }
-        const bound = await this._bindForBook(cfg, target, bookId, previous)
+        const bound = await this._bindForBook(cfg, target, bookId, previous, { current })
         if (!current()) return { ok: false, reason: 'session_changed' }
         if (!bound.ok) return this._reportDeliveryFailure(bound.reason, retry)
         if (bound.created) this.app?.dialogs?.showToast?.(t('companion.toastWaitingEditor'), 'info')
-        const docking = cfg.autoDock ? this._dockBoundTab(bound, bookId) : null
+        const docking = cfg.autoDock ? this._dockBoundTab(bound, bookId, { current }) : null
         const inserted = await this._invokeTauri('companion_send_command', {
             command: {
                 type: 'insert_reference', bookId, providerId: target.providerId, tabId: bound.tabId,
@@ -579,6 +596,7 @@ export class ExternalAiCompanionManager {
             timeoutMs: 10000
         }).catch(() => ({ ok: false, reason: 'bridge_error' }))
         await docking
+        if (!current()) return { ok: false, reason: 'session_changed' }
         if (!inserted?.ok) return this._reportDeliveryFailure(inserted?.reason, retry)
         this.recordReference(ref)
         if (bookId && inserted.url) saveBookCompanionSession(bookId, {
@@ -812,19 +830,22 @@ export class ExternalAiCompanionManager {
         this.closeBackflowModal()
     }
 
-    async closeCompanion() {
+    async closeCompanion({ deactivate = true } = {}) {
+        const revision = ++this._sessionRevision
         this.isActive = false
+        this.activeTabId = null
+        const hwnd = this.companionHwnd
+        this.companionHwnd = null
         if (typeof window !== 'undefined') window.mobileShell?.handleResize?.()
         this._refreshPillUI()
-        if (this.extensionConnected && globalThis.__TAURI__?.core?.invoke) {
+        if (deactivate && this.extensionConnected && globalThis.__TAURI__?.core?.invoke) {
             await this._invokeTauri('companion_send_command', {
                 command: { type: 'deactivate_companion' },
                 timeoutMs: 450
             }).catch(() => {})
         }
-        if (this.companionHwnd) {
+        if (hwnd && this._sessionRevision === revision && !this.isActive) {
             await this._invokeTauri('companion_set_snap_state', { enabled: false, restoreReaderLayout: true }).catch(() => {})
-            this.companionHwnd = null
         }
     }
 
@@ -832,13 +853,26 @@ export class ExternalAiCompanionManager {
         if (this._pillBound || typeof document === 'undefined') return
         this._pillBound = true
 
+        const popover = document.getElementById('companion-controls-popover')
+        const toggle = document.getElementById('btn-companion-controls')
+        popover?.addEventListener('toggle', event => toggle?.setAttribute('aria-expanded', String(event.newState === 'open')))
+        const closeControls = () => popover?.hidePopover?.()
         document.getElementById('btn-companion-dock')?.addEventListener('click', () => this.dockNow())
-        document.getElementById('btn-companion-connection')?.addEventListener('click', () => this.app?.appearance?.openCompanionExtWizard?.())
+        document.getElementById('btn-companion-connection')?.addEventListener('click', () => {
+            closeControls()
+            this.app?.appearance?.openCompanionExtWizard?.()
+        })
         document.getElementById('btn-companion-snap')?.addEventListener('click', () => this.toggleSnap())
         document.getElementById('btn-companion-compact')?.addEventListener('click', () => this.toggleCompactMode())
-        document.getElementById('btn-companion-pick-win')?.addEventListener('click', () => this.openWindowPickerModal())
-        document.getElementById('btn-companion-save-back')?.addEventListener('click', () => this.openSaveBackflowModal())
-        document.getElementById('btn-companion-close-bar')?.addEventListener('click', () => this.closeCompanion())
+        document.getElementById('btn-companion-pick-win')?.addEventListener('click', () => {
+            closeControls()
+            this.openWindowPickerModal()
+        })
+        document.getElementById('btn-companion-save-back')?.addEventListener('click', () => {
+            closeControls()
+            this.openSaveBackflowModal()
+        })
+        document.getElementById('btn-companion-end')?.addEventListener('click', () => this.closeCompanion())
 
         document.getElementById('btn-close-companion-backflow')?.addEventListener('click', () => this.closeBackflowModal())
         document.getElementById('btn-cancel-companion-backflow')?.addEventListener('click', () => this.closeBackflowModal())
@@ -852,13 +886,24 @@ export class ExternalAiCompanionManager {
         })
     }
 
+    syncControlsPlacement(isMobile) {
+        const toggle = document.getElementById('btn-companion-controls')
+        const bar = document.querySelector(isMobile ? '#mobile-reader-bottom-bar .mobile-reader-meta-row' : '#reader-bottom-bar')
+        if (!toggle || !bar || toggle.parentElement === bar) return
+        document.getElementById('companion-controls-popover')?.hidePopover?.()
+        bar.append(toggle)
+    }
+
     _refreshPillUI() {
         if (typeof document === 'undefined') return
-        const pill = document.getElementById('companion-floating-bar')
-        if (!pill) return
-        pill.style.display = this.isActive ? 'flex' : 'none'
-        pill.classList.toggle('is-open', this.isActive)
-        if (!this.isActive) return
+        this.syncControlsPlacement(document.documentElement.classList.contains('is-mobile-viewport'))
+        const toggle = document.getElementById('btn-companion-controls')
+        if (!toggle) return
+        toggle.hidden = !this.isActive
+        if (!this.isActive) {
+            document.getElementById('companion-controls-popover')?.hidePopover?.()
+            return
+        }
 
         const cfg = getCompanionConfig()
         const provider = EXTERNAL_AI_PROVIDERS[cfg.providerId] || EXTERNAL_AI_PROVIDERS.chatgpt
@@ -868,6 +913,9 @@ export class ExternalAiCompanionManager {
         if (label) {
             label.textContent = provider.name
         }
+        const toolbarLabel = document.getElementById('companion-toolbar-provider')
+        if (toolbarLabel) toolbarLabel.textContent = provider.name
+        toggle.querySelector('.companion-conn-dot')?.classList.toggle('is-connected', this.extensionConnected)
         if (dot) {
             dot.classList.toggle('is-connected', this.extensionConnected)
         }

@@ -1,28 +1,61 @@
-.companion-floating-bar {
-    position: fixed;
-    inset: auto 12px calc(var(--reader-bar-visible-bottom, 38px) + 12px) auto;
-    z-index: 650;
-    box-sizing: border-box;
-    max-inline-size: calc(100% - 24px);
-    flex-wrap: wrap;
+.reader-companion-toggle:not([hidden]) {
+    display: inline-flex;
     align-items: center;
-    gap: 4px;
-    padding: 5px 6px 5px 10px;
+    flex: 0 0 auto;
+    gap: 6px;
+    max-inline-size: 8.25rem;
+    min-block-size: 26px;
+    padding-inline: 8px;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--text-muted);
+    font: 600 0.74rem/1.3 var(--font-ui);
+    cursor: pointer;
+}
+.reader-companion-toggle:is(:hover, [aria-expanded="true"]) {
+    background: var(--bg-sidebar-hover);
+    color: var(--text-main);
+}
+.reader-companion-toggle .companion-conn-dot { flex: 0 0 6px; }
+#companion-toolbar-provider { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.mobile-reader-meta-row > .reader-companion-toggle:not([hidden]) { max-inline-size: min(8.25rem, 40vw); }
+
+.reader-bottom-bar:has(.reader-companion-toggle:not([hidden])) { gap: 0.5rem; }
+.reader-bottom-bar:has(.reader-companion-toggle:not([hidden])) :is(.progress-slider-container, #reader-progress-slider) {
+    min-inline-size: 0;
+}
+
+.companion-controls-popover.dpop-card {
+    display: none;
+    position: fixed;
+    inset: auto max(12px, var(--safe-right, 0px)) calc(var(--reader-bar-visible-bottom, 38px) + 8px) auto;
+    box-sizing: border-box;
+    margin: 0;
+    inline-size: min(345px, calc(100vw - 24px));
+    max-block-size: calc(100dvh - 5rem);
+    overflow: auto;
     border: 1px solid var(--line-soft);
     border-radius: 12px;
+    padding: 12px;
     background: var(--paper-raised);
-    box-shadow: var(--shadow-md);
     color: var(--text-main);
-    font: 500 0.76rem/1.4 var(--font-ui);
+    box-shadow: var(--shadow-md);
+    font: 500 0.78rem/1.45 var(--font-ui);
 }
-
-#reader-view.is-pdf-mode > .companion-floating-bar {
-    inset: calc(var(--reader-bar-visible-top, 42px) + 12px) auto auto 12px;
+html.is-mobile-viewport .companion-controls-popover {
+    bottom: calc(80px + var(--safe-bottom, 0px));
 }
-
-html:not(.is-mobile-viewport) #reader-view.is-pdf-mode:has(> .companion-floating-bar.is-open) > .pdf-zoom-control-bar .pdf-more-tools-panel {
-    max-height: min(420px, max(72px, calc(100dvh - var(--reader-bar-visible-top, 42px) - var(--reader-bar-visible-bottom, 38px) - 176px)));
+.companion-controls-popover:popover-open { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.companion-controls-footer {
+    flex-basis: 100%;
+    display: flex;
+    justify-content: space-between;
+    border-top: 1px solid var(--line-soft);
+    margin-top: 4px;
+    padding-top: 8px;
 }
+.companion-bar-btn.ends-companion { color: var(--accent-text); }
 
 .companion-bar-provider { font-weight: 700; }
 
@@ -138,7 +171,7 @@ html:not(.is-mobile-viewport) #reader-view.is-pdf-mode:has(> .companion-floating
 .ai-first-run-card button:is(.btn-primary-action, .btn-secondary-action) { align-self: flex-start; margin-block-start: auto; }
 .ai-provider-chip { font-size: 0.76rem; }
 
-.companion-floating-bar button:focus-visible, .companion-setup-card button:focus-visible {
+.companion-controls-popover button:focus-visible, .companion-setup-card button:focus-visible {
     outline: 2px solid var(--line-strong);
     outline-offset: 2px;
 }

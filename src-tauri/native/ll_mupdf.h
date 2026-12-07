@@ -160,11 +160,17 @@ typedef struct {
     char *text;           /* contents / note text */
     char *author;
     char *quote_text;     /* matched text inside markup quads */
+    int *ink_counts;      /* point count for each stroke */
+    float *ink_points;    /* normalized x,y pairs */
+    int ink_stroke_count;
+    int ink_point_count;
+    float ink_width;      /* page-space border width */
 } ll_pdf_annot;
 
 typedef struct {
     ll_pdf_annot *items;
     int count;
+    int ink_truncated;
 } ll_pdf_annot_list;
 
 typedef struct {

@@ -3,7 +3,7 @@
     width: min(45rem, calc(100vw - 2rem));
     max-height: calc(100dvh - 2rem);
     margin: auto;
-    padding: clamp(14px, 3vw, 24px);
+    padding: clamp(16px, 3vw, 24px);
     border: 1px solid var(--line-soft);
     border-radius: 14px;
     background: var(--paper-raised);
@@ -13,35 +13,152 @@
     overscroll-behavior: contain;
 }
 
+.opds-dialog[open] {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}
+
 .opds-dialog::backdrop { background: rgb(17 17 16 / 44%); }
-.opds-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-block-end: 14px; }
-.opds-heading h2 { margin: 0; font: 600 clamp(1.25rem, 3.2vw, 1.55rem)/1.25 var(--font-serif); letter-spacing: -0.01em; }
-.opds-form { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 6px; align-items: center; }
+
+.opds-heading {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-shrink: 0;
+    margin-block-end: 14px;
+}
+
+.opds-heading h2 {
+    margin: 0;
+    font: 600 clamp(1.25rem, 3.2vw, 1.55rem)/1.25 var(--font-serif);
+    letter-spacing: -0.01em;
+}
+
+.opds-form {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    gap: 8px;
+    align-items: center;
+    flex-shrink: 0;
+}
+
 .opds-form[hidden], .opds-books img[hidden], .opds-navigation:empty, .opds-books:empty { display: none; }
-.opds-address { box-sizing: border-box; width: 100%; min-width: 0; }
-.opds-status { margin: 0; color: var(--text-muted); }
-.opds-status:not(:empty) { padding-block: 10px; }
-.opds-results:not(:empty) { border-top: 1px solid var(--line-soft); padding-block-start: 14px; margin-block-start: 14px; }
-.opds-results h3, .opds-books strong { margin: 0; font: 600 1rem/1.4 var(--font-serif); }
-.opds-navigation, .opds-downloads { display: flex; flex-wrap: wrap; gap: 6px; margin-block-start: 8px; }
+
+.opds-address-field {
+    min-width: 0;
+    width: 100%;
+}
+
+.opds-address-field .opds-address {
+    min-width: 0;
+    width: 100%;
+}
+
+.opds-dialog .leaf-field-error {
+    flex-shrink: 0;
+    margin-top: 6px;
+}
+
+.opds-status {
+    margin: 0;
+    color: var(--ink-muted);
+    font-size: 0.82rem;
+    flex-shrink: 0;
+}
+
+.opds-status:not(:empty) { padding-block: 10px 2px; }
+
+.opds-results {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+}
+
+.opds-results:not(:empty) {
+    border-top: 1px solid var(--line-soft);
+    padding-block-start: 14px;
+    margin-block-start: 12px;
+}
+
+.opds-results h3, .opds-books strong {
+    margin: 0;
+    font: 600 1rem/1.4 var(--font-serif);
+}
+
+.opds-navigation, .opds-downloads {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-block-start: 8px;
+}
+
 .opds-books {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
-    gap: 8px;
+    gap: 10px;
     list-style: none;
     padding: 0;
     margin-block: 12px 0;
 }
+
 .opds-books li {
     display: flex;
     gap: 12px;
     align-items: flex-start;
     padding: 12px;
     border: 1px solid var(--line-soft);
-    border-radius: 8px;
+    border-radius: 10px;
+    background: var(--paper-raised);
     overflow-wrap: anywhere;
 }
-.opds-books img { width: 3.25rem; height: 4.5rem; flex: none; object-fit: contain; background: var(--paper-sunken); border-radius: 3px; }
-.opds-books li > div { min-width: 0; }
-.opds-books p { margin: 2px 0 0; color: var(--text-muted); font-size: 0.78rem; }
-.opds-dialog :is(button, input):focus-visible { outline: 2px solid var(--line-strong); outline-offset: 2px; }
+
+.opds-books img {
+    width: 3.25rem;
+    height: 4.5rem;
+    flex: none;
+    object-fit: contain;
+    background: var(--paper-sunken);
+    border-radius: 4px;
+}
+
+.opds-books li > div {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+}
+
+.opds-books p {
+    margin: 2px 0 0;
+    color: var(--ink-muted);
+    font-size: 0.78rem;
+}
+
+.opds-books .opds-unavailable {
+    margin-top: 10px;
+    color: var(--ink-muted);
+    font-size: 0.76rem;
+    line-height: 1.45;
+}
+
+.opds-books .opds-sample-btn {
+    border-style: dashed;
+}
+
+.opds-dialog button:focus-visible {
+    outline: 2px solid var(--line-strong);
+    outline-offset: 2px;
+}
+
+@media (max-width: 520px) {
+    .opds-form {
+        grid-template-columns: minmax(0, 1fr) auto;
+    }
+    .opds-form .opds-back {
+        grid-column: 1 / -1;
+        justify-self: start;
+    }
+}

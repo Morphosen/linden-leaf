@@ -1,10 +1,13 @@
 import { contentIdentityRelation } from './document-identity.js'
+import { matchesRestoreBook, restoreRecordTime } from './backup-restore-authority.js'
 // Backup/restore data operations. UI integration is supplied through applyConfig.
 import * as db from './db.js'
 import { sanitizeAdvancedSettings, STORAGE_KEY_CONFIG } from './advanced-settings-schema.js'
 import { buildBookSyncMeta } from './book-metadata.js'
 import { collectPdfPreferences, restoredPdfPreferenceEntries } from './pdf-preferences.js'
 import { SYNC_STORAGE_KEYS, stripSensitiveConfigFields } from './sync-config-contract.js'
+import { acquireSyncLock } from './sync-v3/locks.js'
+import { normalizeTombstoneTypeCanonical } from './sync-v3/repository.js'
 import { t } from './i18n.js'
 
 export async function assembleFullBackupData(activeDb = db, config = {}) {
@@ -90,7 +93,11 @@ export async function assembleFullBackupData(activeDb = db, config = {}) {
         sessions: enrichedSessions,
         highlights,
         bookmarks,
-        drawings,
+        drawings: (drawings || []).map(d => {
+            if (!d || typeof d !== 'object') return d
+            const { inkObservation: _obs, syncStrokes: _ss, ...rest } = d
+            return rest
+        }),
         customLists,
         readingLists: customLists,
         portals,
@@ -162,7 +169,12 @@ export async function restoreFullDataBackup(backupData, activeDb = db, applyConf
     const acquire = activeDb.acquireRestoreOperationLock
     if (typeof acquire === 'function') await acquire(operationId)
     try {
-        return await _restoreFullDataBackupLocked(backupData, activeDb, operationId, applyConfig)
+        const restore = () => _restoreFullDataBackupLocked(backupData, activeDb, operationId, applyConfig)
+        if (typeof activeDb.getSyncRepository !== 'function') return await restore()
+        const { libraryId } = await activeDb.getSyncRepository().ensureMeta()
+        const result = await acquireSyncLock(libraryId, restore, { ifAvailable: false })
+        if (!result.acquired) throw new Error(t('syncV3.busy'))
+        return result.value
     } finally {
         if (typeof activeDb.releaseRestoreOperationLock === 'function') await activeDb.releaseRestoreOperationLock(operationId)
     }
@@ -224,42 +236,22 @@ async function _restoreFullDataBackupLocked(backupData, activeDb, operationId, a
     const combinedDeleted = [
         ...(existingDeleted || []),
         ...(Array.isArray(backupData.deletedRecords) ? backupData.deletedRecords : [])
-    ].filter(Boolean)
-    const tombstonedBookIds = new Set()
-    const isTombstoned = (b) => {
-        if (!b) return false
-        return combinedDeleted.some(dr => {
-            if (
-                dr.id === b.id ||
-                (b.stableKey && (dr.id === `key:${b.stableKey}` || dr.stableKey === `id:${b.id}`)) ||
-                (b.documentHash && (dr.id === `docHash:${b.documentHash}` || dr.documentHash === b.documentHash || dr.stableKey === `hash:${b.documentHash}`))
-            ) {
-                return (dr.deletedAt || 0) >= (b.updatedAt || b.addedAt || 0)
-            }
-            return false
-        })
-    }
-    if (Array.isArray(backupData.books)) {
-        for (const b of backupData.books) {
-            if (b && b.id && isTombstoned(b)) {
-                tombstonedBookIds.add(b.id)
-            }
-        }
-    }
-    for (const dr of combinedDeleted) {
-        if (dr && (dr.type === 'book' || dr.type === 'books')) {
-            const matchBook = Array.isArray(backupData.books) ? backupData.books.find(b => b && b.id === dr.id) : null
-            if (!matchBook || (dr.deletedAt || 0) >= (matchBook.updatedAt || matchBook.addedAt || 0)) {
-                tombstonedBookIds.add(dr.id)
-            }
-        }
+    ].filter(Boolean).map(row => ({ ...row, type: normalizeTombstoneTypeCanonical(row.type || row.recordType) }))
+    const bookTombstones = combinedDeleted.filter(row => row.type === 'book')
+    const isTombstoned = book => bookTombstones.some(row => matchesRestoreBook(row, book)
+        && (row.deletedAt || 0) >= restoreRecordTime(book))
+    const restoreBooks = new Map([...snapshot.books, ...(backupData.books || [])].filter(book => book?.id)
+        .map(book => [book.id, book]))
+    const tombstonedBookIds = new Set([...restoreBooks.values()].filter(isTombstoned).map(book => book.id))
+    for (const row of bookTombstones) {
+        if (!restoreBooks.has(row.id)) tombstonedBookIds.add(row.id)
     }
 
-    const isItemTombstoned = (item) => {
+    const isItemTombstoned = (item, type) => {
         if (!item || !item.id) return false
         if (item.bookId && tombstonedBookIds.has(item.bookId)) return true
         return combinedDeleted.some(dr => {
-            if (dr.id === item.id) {
+            if (dr.type === type && dr.id === item.id) {
                 return (dr.deletedAt || 0) >= (item.updatedAt || item.createdAt || 0)
             }
             return false
@@ -320,7 +312,7 @@ async function _restoreFullDataBackupLocked(backupData, activeDb, operationId, a
         const existingTrMap = new Map((snapshot.translations || []).map(t => [t.id, t]))
         for (const ct of backupData.chapterTranslations) {
             if (ct && ct.bookId && ct.chapterKey) {
-                if (isItemTombstoned(ct)) continue
+                if (isItemTombstoned(ct, 'chapter_translation')) continue
                 const targetBookId = bookIdRemap.get(ct.bookId) || ct.bookId
                 const targetId = `${targetBookId}::${ct.chapterKey}`
                 const existing = existingTrMap.get(targetId)
@@ -341,7 +333,7 @@ async function _restoreFullDataBackupLocked(backupData, activeDb, operationId, a
         const existingSessionMap = new Map((snapshot.sessions || []).map(s => [s.id, s]))
         for (const s of backupData.sessions) {
             if (!s || !s.id) continue
-            if (isItemTombstoned(s)) continue
+            if (isItemTombstoned(s, 'reading_session')) continue
             const targetBookId = (s.bookId && bookIdRemap.has(s.bookId)) ? bookIdRemap.get(s.bookId) : s.bookId
             const targetSessionId = targetBookId !== s.bookId ? `${s.id}_remap_${targetBookId}` : s.id
             let finalSession = { ...s, id: targetSessionId, bookId: targetBookId }
@@ -364,7 +356,7 @@ async function _restoreFullDataBackupLocked(backupData, activeDb, operationId, a
         const existingHlMap = new Map((snapshot.highlights || []).map(h => [h.id, h]))
         for (const h of backupData.highlights) {
             if (!h || !h.id) continue
-            if (isItemTombstoned(h)) continue
+            if (isItemTombstoned(h, 'highlight')) continue
             const targetBookId = (h.bookId && bookIdRemap.has(h.bookId)) ? bookIdRemap.get(h.bookId) : h.bookId
             const targetHlId = targetBookId !== h.bookId ? `${h.id}_remap_${targetBookId}` : h.id
             const incomingTime = h.updatedAt || h.createdAt || 0
@@ -388,7 +380,7 @@ async function _restoreFullDataBackupLocked(backupData, activeDb, operationId, a
         const existingBmMap = new Map((snapshot.bookmarks || []).map(bm => [bm.id, bm]))
         for (const bm of backupData.bookmarks) {
             if (!bm || !bm.id) continue
-            if (isItemTombstoned(bm)) continue
+            if (isItemTombstoned(bm, 'bookmark')) continue
             const targetBookId = (bm.bookId && bookIdRemap.has(bm.bookId)) ? bookIdRemap.get(bm.bookId) : bm.bookId
             const targetBmId = targetBookId !== bm.bookId ? `${bm.id}_remap_${targetBookId}` : bm.id
             const incomingTime = bm.updatedAt || bm.createdAt || 0
@@ -405,7 +397,7 @@ async function _restoreFullDataBackupLocked(backupData, activeDb, operationId, a
     if (Array.isArray(backupData.drawings)) {
         for (const d of backupData.drawings) {
             if (!d || !d.bookId || d.pageIndex == null) continue
-            if (isItemTombstoned(d)) continue
+            if (isItemTombstoned(d, 'pdf_drawing')) continue
             const targetBookId = bookIdRemap.has(d.bookId) ? bookIdRemap.get(d.bookId) : d.bookId
             const targetDrawingId = (typeof activeDb.remapPdfDrawingId === 'function')
                 ? activeDb.remapPdfDrawingId(d, targetBookId)
@@ -414,8 +406,9 @@ async function _restoreFullDataBackupLocked(backupData, activeDb, operationId, a
                     : (typeof db.buildPdfDrawingKey === 'function'
                         ? db.buildPdfDrawingKey(targetBookId, d.pageIndex, d)
                         : `${targetBookId}_page_${d.pageIndex}`))
+            const { inkObservation: _ignoredObs, syncStrokes: _ignoredSyncStrokes, ...cleanDrawing } = d
             drawingsToPut.push({
-                ...d,
+                ...cleanDrawing,
                 bookId: targetBookId,
                 id: targetDrawingId
             })
@@ -439,7 +432,7 @@ async function _restoreFullDataBackupLocked(backupData, activeDb, operationId, a
         const existingPortalMap = new Map((existingPortals || []).map(p => [p.id, p]))
         for (const p of backupData.portals) {
             if (!p || !p.id) continue
-            if (isItemTombstoned(p)) continue
+            if (isItemTombstoned(p, 'portal')) continue
             const mappedSourceBookId = (p.sourceBookId && bookIdRemap.has(p.sourceBookId)) ? bookIdRemap.get(p.sourceBookId) : p.sourceBookId
             const mappedTargetBookId = (p.targetBookId && bookIdRemap.has(p.targetBookId)) ? bookIdRemap.get(p.targetBookId) : p.targetBookId
             const existing = existingPortalMap.get(p.id)
@@ -662,13 +655,14 @@ async function _restoreFullDataBackupLocked(backupData, activeDb, operationId, a
                     }
                 }
             }
+            for (const [key, value] of toolEntries) localStorage.setItem(key, value)
         }
-
-        for (const [key, value] of toolEntries) localStorage.setItem(key, value)
 
         // 7. Advanced Config
         if (backupData.config && typeof backupData.config === 'object') {
-            await applyConfig(sanitizeAdvancedSettings(backupData.config))
+            const config = sanitizeAdvancedSettings(backupData.config)
+            if (typeof localStorage !== 'undefined') localStorage.setItem(STORAGE_KEY_CONFIG, JSON.stringify(config))
+            await applyConfig(config)
         }
 
         // 8. Commit durable restore journal
@@ -718,13 +712,14 @@ async function _restoreFullDataBackupLocked(backupData, activeDb, operationId, a
         throw restoreErr
     }
 
-    const restoredBooks = booksToPut.length
-    const restoredHighlights = highlightsToPut.length
-    const restoredSessions = sessionsToPut.length
-    const restoredBookmarks = bookmarksToPut.length
-    const restoredDrawings = drawingsToPut.length
-    const restoredLists = listsToPut.length
-    const restoredPortals = portalsToPut.length
+    const stats = applyRes?.stats
+    const restoredBooks = stats?.books ?? booksToPut.length
+    const restoredHighlights = stats?.highlights ?? highlightsToPut.length
+    const restoredSessions = stats?.sessions ?? sessionsToPut.length
+    const restoredBookmarks = stats?.bookmarks ?? bookmarksToPut.length
+    const restoredDrawings = stats?.drawings ?? drawingsToPut.length
+    const restoredLists = stats?.lists ?? listsToPut.length
+    const restoredPortals = stats?.portals ?? portalsToPut.length
 
     return { restoredBooks, restoredSessions, restoredHighlights, restoredBookmarks, restoredDrawings, restoredLists, restoredPortals }
 }

@@ -1,0 +1,1034 @@
+/* ==========================================================================
+   Android / Mobile Editorial Polish (Stats v2, Presets, About, Home, Shelf, Share Card)
+   Strictly scoped to html.is-mobile-viewport with ZERO !important rules.
+   ========================================================================== */
+
+/* 1. True Symmetric Centering for Mobile Subview & Settings Headers */
+html.is-mobile-viewport #mobile-subview-header {
+  display: grid;
+  grid-template-columns: minmax(76px, 1fr) auto minmax(76px, 1fr);
+  align-items: center;
+  padding: calc(var(--safe-top, 0px) + 6px) 12px 8px;
+  border-bottom: none;
+}
+
+html.is-mobile-viewport #mobile-subview-header .mobile-subview-back {
+  grid-column: 1;
+  justify-self: start;
+}
+
+html.is-mobile-viewport #mobile-subview-header .mobile-subview-title {
+  grid-column: 2;
+  margin: 0;
+  text-align: center;
+  font-family: var(--mobile-font-editorial);
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+html.is-mobile-viewport .mobile-settings-header {
+  grid-template-columns: minmax(76px, 1fr) auto minmax(76px, 1fr);
+  padding: calc(var(--safe-top, 0px) + 4px) 12px 4px 12px;
+}
+
+html.is-mobile-viewport .mobile-settings-header h1 {
+  grid-column: 2;
+}
+
+html.is-mobile-viewport .mobile-settings-header-spacer {
+  grid-column: 3;
+  width: auto;
+}
+
+/* 2. Android Reading Stats v2 (Sculpted Lora 500 + Unified Editorial Overview Card) */
+html.is-mobile-viewport #stats-dashboard-container .wechat-stats-nav-bar {
+  margin: 4px 0 14px;
+}
+
+html.is-mobile-viewport #stats-dashboard-container .wechat-stats-segmented-tabs {
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  padding: 3px;
+  border-radius: 12px;
+  background: var(--mobile-bg-wash);
+  border: none;
+  box-shadow: none;
+}
+
+html.is-mobile-viewport #stats-dashboard-container .stats-tab-btn {
+  height: 32px;
+  padding: 0;
+  border-radius: 9px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--mobile-text-muted);
+}
+
+html.is-mobile-viewport #stats-dashboard-container .stats-tab-btn.active {
+  background: var(--mobile-card-bg);
+  color: var(--mobile-text-main);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(20, 20, 19, 0.06);
+}
+
+html.is-mobile-viewport #stats-dashboard-container .wechat-stats-header-card {
+  background: var(--mobile-card-bg);
+  border: 1px solid var(--mobile-card-border);
+  border-radius: 16px;
+  padding: 18px 18px 16px;
+  margin: 0 0 14px;
+  text-align: left;
+  box-shadow: none;
+}
+
+html.is-mobile-viewport #stats-dashboard-container .stats-date-navigator {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  margin-bottom: 14px;
+}
+
+html.is-mobile-viewport #stats-dashboard-container .stats-date-label {
+  font-family: var(--mobile-font-ui);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--mobile-text-muted);
+  letter-spacing: 0.01em;
+}
+
+html.is-mobile-viewport #stats-dashboard-container .stats-date-arrows {
+  display: inline-flex;
+  gap: 6px;
+}
+
+html.is-mobile-viewport #stats-dashboard-container .btn-stats-nav-arrow {
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  border: 1px solid var(--mobile-card-border);
+  background: var(--mobile-bg-page);
+  color: var(--mobile-text-muted);
+  font-size: 15px;
+}
+
+html.is-mobile-viewport #stats-dashboard-container .stats-hero-time {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  font-family: "Lora", "Noto Serif SC", Georgia, serif;
+  font-size: 40px;
+  font-weight: 500;
+  line-height: 1.06;
+  letter-spacing: -0.025em;
+  font-variant-numeric: lining-nums proportional-nums;
+  font-feature-settings: "lnum" 1, "pnum" 1, "tnum" 0;
+  color: var(--mobile-text-main);
+  margin: 0 0 8px;
+  gap: 0;
+}
+
+html.is-mobile-viewport #stats-dashboard-container .stats-hero-time .stats-unit {
+  font-family: var(--mobile-font-ui);
+  font-size: 13px;
+  font-weight: 400;
+  letter-spacing: 0;
+  color: var(--mobile-text-muted);
+  margin: 0 9px 0 3px;
+}
+
+html.is-mobile-viewport #stats-dashboard-container .stats-hero-time .stats-unit:last-child {
+  margin-right: 0;
+}
+
+html.is-mobile-viewport #stats-dashboard-container .stats-hero-sub {
+  font-family: var(--mobile-font-ui);
+  font-size: 12.5px;
+  font-weight: 400;
+  color: var(--mobile-text-subtle);
+  margin: 0 0 16px;
+  font-variant-numeric: tabular-nums;
+}
+
+html.is-mobile-viewport #stats-dashboard-container .stats-quad-kpis-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0;
+  margin: 0;
+  padding-top: 14px;
+  border-top: 1px solid var(--mobile-card-border);
+}
+
+html.is-mobile-viewport #stats-dashboard-container .stats-quad-card {
+  background: transparent;
+  border: none;
+  border-radius: 8px;
+  box-shadow: none;
+  padding: 4px 4px;
+  display: grid;
+  grid-template-columns: auto auto;
+  justify-content: center;
+  align-items: baseline;
+  row-gap: 4px;
+  column-gap: 2px;
+  position: relative;
+}
+
+html.is-mobile-viewport #stats-dashboard-container .stats-quad-card:active {
+  background: var(--mobile-bg-wash);
+}
+
+html.is-mobile-viewport #stats-dashboard-container .stats-quad-card + .stats-quad-card::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 6px;
+  bottom: 6px;
+  width: 1px;
+  background: var(--mobile-card-border);
+}
+
+html.is-mobile-viewport #stats-dashboard-container .stats-quad-num {
+  grid-row: 1;
+  grid-column: 1;
+  font-family: "Lora", "Noto Serif SC", Georgia, serif;
+  font-size: 20px;
+  font-weight: 500;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+  color: var(--mobile-text-main);
+  font-variant-numeric: tabular-nums;
+}
+
+html.is-mobile-viewport #stats-dashboard-container .stats-quad-unit {
+  grid-row: 1;
+  grid-column: 2;
+  font-family: var(--mobile-font-ui);
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--mobile-text-subtle);
+}
+
+html.is-mobile-viewport #stats-dashboard-container .stats-quad-label {
+  grid-row: 2;
+  grid-column: 1 / -1;
+  text-align: center;
+  font-family: var(--mobile-font-ui);
+  font-size: 11.5px;
+  font-weight: 400;
+  color: var(--mobile-text-muted);
+}
+
+html.is-mobile-viewport #stats-dashboard-container .wechat-stats-card {
+  background: var(--mobile-card-bg);
+  border: 1px solid var(--mobile-card-border);
+  border-radius: 16px;
+  padding: 16px;
+  margin-bottom: 14px;
+  box-shadow: none;
+}
+
+html.is-mobile-viewport #stats-dashboard-container .stats-card-title {
+  font-family: var(--mobile-font-editorial);
+  font-size: 15.5px;
+  font-weight: 600;
+  color: var(--mobile-text-main);
+}
+
+/* Hide empty annual heatmap card in Week / Total modes, and in Month mode unless day details are open */
+html.is-mobile-viewport #stats-dashboard-container[data-stats-mode="week"] .stats-heatmap-card,
+html.is-mobile-viewport #stats-dashboard-container[data-stats-mode="total"] .stats-heatmap-card {
+  display: none;
+}
+
+html.is-mobile-viewport #stats-dashboard-container[data-stats-mode="month"] .stats-heatmap-card:not(:has(#stats-heatmap-day-details[style*="block"])) {
+  display: none;
+}
+
+html.is-mobile-viewport #stats-dashboard-container[data-stats-mode="month"] .stats-heatmap-card .stats-card-header,
+html.is-mobile-viewport #stats-dashboard-container[data-stats-mode="month"] .stats-heatmap-card #stats-calendar-heatmap-container {
+  display: none;
+}
+
+/* Fix Total mode 52-week ribbon overlap on narrow 390px screens */
+html.is-mobile-viewport #stats-dashboard-container .stats-years-guide {
+  display: block;
+  padding: 0 0 8px 0;
+}
+
+html.is-mobile-viewport #stats-dashboard-container .stats-years-guide-spacer {
+  display: none;
+}
+
+html.is-mobile-viewport #stats-dashboard-container .stats-years-guide-axis {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  width: 100%;
+  padding: 0;
+  text-align: left;
+}
+
+html.is-mobile-viewport #stats-dashboard-container .stats-year-strip-row {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  grid-template-rows: auto auto;
+  row-gap: 8px;
+  column-gap: 8px;
+  padding: 12px 0;
+  align-items: center;
+}
+
+html.is-mobile-viewport #stats-dashboard-container .stats-year-strip-year {
+  grid-column: 1;
+  grid-row: 1;
+  width: auto;
+  font-size: 15px;
+}
+
+html.is-mobile-viewport #stats-dashboard-container .stats-year-strip-total {
+  grid-column: 2;
+  grid-row: 1;
+  width: auto;
+  justify-self: end;
+  font-size: 12.5px;
+  color: var(--mobile-text-muted);
+}
+
+html.is-mobile-viewport #stats-dashboard-container .stats-year-strip-ribbon {
+  grid-column: 1 / -1;
+  grid-row: 2;
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(52, minmax(0, 1fr));
+  gap: 2px;
+  height: 16px;
+}
+
+html.is-mobile-viewport #stats-dashboard-container .stats-year-strip-ribbon > span {
+  width: 100%;
+  height: 100%;
+}
+
+/* Fix Year mode 12-month bar value collisions on narrow phones: show peak & tapped bar */
+html.is-mobile-viewport #stats-dashboard-container[data-stats-mode="year"] .chart-clean-col:not(.is-peak):not(.active) .chart-bar-value {
+  opacity: 0;
+  pointer-events: none;
+}
+
+html.is-mobile-viewport #stats-dashboard-container[data-stats-mode="year"] .chart-clean-col:last-child .chart-bar-value {
+  left: auto;
+  right: 0;
+  transform: none;
+}
+
+/* 3. Android Reading Presets Card Styling Fix */
+html.is-mobile-viewport #mobile-settings-page #reading-presets-section .settings-presets-header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  min-height: 36px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--mobile-text-main);
+  font-family: var(--mobile-font-ui);
+  font-size: 15px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+html.is-mobile-viewport #mobile-settings-page .settings-title-meta-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+html.is-mobile-viewport #mobile-settings-page .settings-meta-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--mobile-bg-wash);
+  color: var(--mobile-text-muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+html.is-mobile-viewport #mobile-settings-page #hint-presets-toggle {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--mobile-text-subtle);
+  flex-shrink: 0;
+}
+
+html.is-mobile-viewport #mobile-settings-page #reading-presets-container.reading-presets-body {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--mobile-card-border);
+}
+
+html.is-mobile-viewport #mobile-settings-page .reading-presets-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+html.is-mobile-viewport #mobile-settings-page .settings-count-muted {
+  font-size: 12.5px;
+  color: var(--mobile-text-muted);
+}
+
+html.is-mobile-viewport #mobile-settings-page #btn-save-current-preset {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 32px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--mobile-primary);
+  background: var(--mobile-primary-subtle);
+  color: var(--mobile-tab-active-color);
+  font-family: var(--mobile-font-ui);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+html.is-mobile-viewport #mobile-settings-page #reading-presets-list {
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--mobile-text-muted);
+}
+
+/* 4. Android About Page Redesign (Centered Ex Libris Hero + Colophon Card) */
+html.is-mobile-viewport #mobile-settings-page[data-settings-group="about"] #about-settings-section {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  padding: 26px 18px 22px;
+}
+
+html.is-mobile-viewport #mobile-settings-page[data-settings-group="about"] .settings-about-emblem {
+  width: 86px;
+  height: 86px;
+  margin-bottom: 10px;
+}
+
+html.is-mobile-viewport #mobile-settings-page[data-settings-group="about"] .settings-about-mark {
+  width: 86px;
+  height: 86px;
+}
+
+html.is-mobile-viewport #mobile-settings-page[data-settings-group="about"] .settings-about-body {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+html.is-mobile-viewport #mobile-settings-page[data-settings-group="about"] .settings-about-brand {
+  justify-content: center;
+  align-items: baseline;
+  gap: 8px;
+}
+
+html.is-mobile-viewport #mobile-settings-page[data-settings-group="about"] .settings-about-name {
+  font-family: var(--mobile-font-editorial);
+  font-size: 26px;
+  font-weight: 500;
+  letter-spacing: -0.015em;
+  color: var(--mobile-text-main);
+}
+
+html.is-mobile-viewport #mobile-settings-page[data-settings-group="about"] .settings-about-version {
+  font-family: var(--mobile-font-editorial);
+  font-size: 12px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--mobile-card-border);
+  background: var(--mobile-bg-wash);
+  color: var(--mobile-text-muted);
+}
+
+html.is-mobile-viewport #mobile-settings-page[data-settings-group="about"] .setting-desc {
+  margin: 8px 0 0;
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--mobile-text-muted);
+}
+
+html.is-mobile-viewport #mobile-settings-page[data-settings-group="about"] .settings-about-actions {
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 20px;
+}
+
+html.is-mobile-viewport #mobile-settings-page[data-settings-group="about"] #btn-check-updates {
+  grid-column: 1 / -1;
+  width: 100%;
+  min-height: 42px;
+  justify-content: center;
+  box-shadow: none;
+}
+
+html.is-mobile-viewport #mobile-settings-page[data-settings-group="about"] #btn-replay-onboarding-guide,
+html.is-mobile-viewport #mobile-settings-page[data-settings-group="about"] #btn-open-github-repo {
+  width: 100%;
+  min-height: 40px;
+  padding: 0 10px;
+  justify-content: center;
+  font-size: 13px;
+  border-color: var(--mobile-card-border);
+  background: var(--mobile-bg-page);
+  color: var(--mobile-text-main);
+  box-shadow: none;
+}
+
+html.is-mobile-viewport #mobile-settings-page .about-colophon-root {
+  margin-top: 0;
+}
+
+html.is-mobile-viewport #mobile-settings-page .about-colophon-list {
+  background: var(--mobile-card-bg);
+  border-radius: 14px;
+  padding: 4px 16px;
+}
+
+html.is-mobile-viewport #mobile-settings-page .about-colophon-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 14px 0;
+}
+
+html.is-mobile-viewport #mobile-settings-page .about-colophon-row + .about-colophon-row {
+  border-top: 1px solid var(--mobile-card-border);
+}
+
+html.is-mobile-viewport #mobile-settings-page .about-colophon-label {
+  font-size: 12px;
+  color: var(--mobile-text-subtle);
+}
+
+html.is-mobile-viewport #mobile-settings-page .about-colophon-val {
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: var(--mobile-text-main);
+}
+
+html.is-mobile-viewport #mobile-settings-page .about-colophon-val-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+html.is-mobile-viewport #mobile-settings-page .about-colophon-copy-btn {
+  padding: 4px 10px;
+  border: 1px solid var(--mobile-card-border);
+  border-radius: 999px;
+  background: var(--mobile-bg-page);
+  color: var(--mobile-text-muted);
+  font-family: var(--mobile-font-ui);
+  font-size: 11.5px;
+}
+
+html.is-mobile-viewport #mobile-settings-page .about-colophon-formats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+html.is-mobile-viewport #mobile-settings-page .about-colophon-fmt {
+  padding: 2px 7px;
+  border-radius: 5px;
+  background: var(--mobile-bg-wash);
+  color: var(--mobile-text-muted);
+  font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+  font-size: 11px;
+}
+
+html.is-mobile-viewport #mobile-settings-page .about-colophon-muted {
+  font-size: 13px;
+  color: var(--mobile-text-muted);
+}
+
+html.is-mobile-viewport #mobile-settings-page .about-colophon-prose {
+  margin: 0;
+  font-family: var(--mobile-font-editorial);
+  font-size: 13px;
+  line-height: 1.75;
+  color: var(--mobile-text-muted);
+}
+
+html.is-mobile-viewport #mobile-settings-page .about-colophon-signature {
+  margin: 22px 0 8px;
+  text-align: center;
+  font-family: var(--mobile-font-editorial);
+  font-style: italic;
+  font-size: 12px;
+  color: var(--mobile-text-subtle);
+}
+
+/* 5. Android Home v2 (Dual-Card Cohesion: Continue Reading + Recent Strip, Goal Ring + Summary) */
+html.is-mobile-viewport #mobile-home-view .home-hero-v2 {
+  padding: 18px 18px 16px;
+}
+
+html.is-mobile-viewport #mobile-home-view .home-hero-v2 .home-hero-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 14px;
+}
+
+html.is-mobile-viewport #mobile-home-view .home-hero-all-link {
+  border: none;
+  background: transparent;
+  padding: 4px 2px;
+  font-family: var(--mobile-font-ui);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--mobile-text-muted);
+  cursor: pointer;
+}
+
+html.is-mobile-viewport #mobile-home-view .home-hero-v2 .home-hero-body {
+  display: flex;
+  gap: 15px;
+  align-items: stretch;
+  padding: 0;
+}
+
+html.is-mobile-viewport #mobile-home-view .home-hero-v2 .home-hero-book-3d {
+  width: 78px;
+  height: 110px;
+  flex-shrink: 0;
+  border-radius: 7px;
+}
+
+html.is-mobile-viewport #mobile-home-view .home-hero-v2 .home-hero-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+
+html.is-mobile-viewport #mobile-home-view .home-hero-v2 .home-hero-book-title {
+  margin: 0;
+  font-family: var(--mobile-font-editorial);
+  font-size: 17px;
+  font-weight: 600;
+  line-height: 1.32;
+  color: var(--mobile-text-main);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+html.is-mobile-viewport #mobile-home-view .home-hero-v2 .home-hero-book-author {
+  margin: 4px 0 0;
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--mobile-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+html.is-mobile-viewport #mobile-home-view .home-hero-v2 .home-hero-progress-track {
+  height: 4px;
+  margin: 10px 0 10px;
+  border-radius: 999px;
+  background: var(--mobile-bg-wash);
+  overflow: hidden;
+}
+
+html.is-mobile-viewport #mobile-home-view .home-hero-cta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+html.is-mobile-viewport #mobile-home-view .home-hero-v2 .home-hero-progress-pct {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--mobile-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+html.is-mobile-viewport #mobile-home-view .home-hero-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 32px;
+  padding: 0 15px;
+  border: none;
+  border-radius: 999px;
+  background: var(--mobile-primary);
+  color: #ffffff;
+  font-family: var(--mobile-font-ui);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: transform 0.14s ease, background-color 0.14s ease;
+}
+
+html.is-mobile-viewport #mobile-home-view .home-hero-pill-btn:active {
+  transform: scale(0.96);
+  background: var(--mobile-primary-hover);
+}
+
+html.is-mobile-viewport #mobile-home-view .home-recent-strip {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--mobile-card-border);
+}
+
+html.is-mobile-viewport #mobile-home-view .home-recent-strip::-webkit-scrollbar {
+  display: none;
+}
+
+html.is-mobile-viewport #mobile-home-view .home-recent-strip .home-rec-item.home-recent-chip {
+  flex: 0 0 auto;
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  width: auto;
+  min-width: 124px;
+  max-width: 156px;
+  padding: 6px 10px 6px 6px;
+  border: 1px solid var(--mobile-card-border);
+  border-radius: 10px;
+  background: var(--mobile-bg-page);
+  color: var(--mobile-text-main);
+  text-align: left;
+  overflow: hidden;
+  cursor: pointer;
+}
+
+html.is-mobile-viewport #mobile-home-view .home-recent-chip:active {
+  background: var(--mobile-bg-wash);
+}
+
+html.is-mobile-viewport #mobile-home-view .home-recent-thumb {
+  width: 26px;
+  height: 36px;
+  border-radius: 4px;
+  overflow: hidden;
+  flex-shrink: 0;
+  display: block;
+}
+
+html.is-mobile-viewport #mobile-home-view .home-recent-thumb .rec-cover-inner {
+  width: 100%;
+  height: 100%;
+  font-size: 7px;
+}
+
+html.is-mobile-viewport #mobile-home-view .home-recent-meta {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+html.is-mobile-viewport #mobile-home-view .home-recent-name {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--mobile-text-main);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+html.is-mobile-viewport #mobile-home-view .home-recent-pct {
+  font-size: 11px;
+  color: var(--mobile-text-subtle);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Home Card 2: Today's Goal Ring + Integrated 3-Col Summary Strip */
+html.is-mobile-viewport #mobile-home-view .home-goals-v2 {
+  padding: 18px 18px 14px;
+}
+
+html.is-mobile-viewport #mobile-home-view .home-goal-ring-row {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  margin: 12px 0 16px;
+}
+
+html.is-mobile-viewport #mobile-home-view .home-goal-ring-wrap {
+  position: relative;
+  width: 58px;
+  height: 58px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+html.is-mobile-viewport #mobile-home-view .home-goal-ring-svg {
+  transform: rotate(-90deg);
+}
+
+html.is-mobile-viewport #mobile-home-view .home-goal-ring-track {
+  fill: none;
+  stroke: var(--mobile-bg-wash);
+  stroke-width: 4.5;
+}
+
+html.is-mobile-viewport #mobile-home-view .home-goal-ring-fill {
+  fill: none;
+  stroke: var(--mobile-primary);
+  stroke-width: 4.5;
+  stroke-linecap: round;
+  transition: stroke-dashoffset 0.35s ease;
+}
+
+html.is-mobile-viewport #mobile-home-view .home-goal-ring-pct {
+  position: absolute;
+  font-family: "Lora", Georgia, serif;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--mobile-text-main);
+  font-variant-numeric: tabular-nums;
+}
+
+html.is-mobile-viewport #mobile-home-view .home-goal-ring-info {
+  flex: 1;
+  min-width: 0;
+}
+
+html.is-mobile-viewport #mobile-home-view .home-goal-ring-headline {
+  font-size: 15px;
+  color: var(--mobile-text-main);
+  font-variant-numeric: tabular-nums;
+}
+
+html.is-mobile-viewport #mobile-home-view .home-goal-ring-target {
+  font-size: 13px;
+  color: var(--mobile-text-muted);
+}
+
+html.is-mobile-viewport #mobile-home-view .home-goals-v2 .home-goals-encouragement {
+  margin: 5px 0 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--mobile-text-subtle);
+}
+
+html.is-mobile-viewport #mobile-home-view .home-summary-strip {
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  padding: 14px 0 2px;
+  margin: 0;
+  border: none;
+  border-top: 1px solid var(--mobile-card-border);
+  background: transparent;
+  cursor: pointer;
+}
+
+html.is-mobile-viewport #mobile-home-view .home-summary-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  position: relative;
+}
+
+html.is-mobile-viewport #mobile-home-view .home-summary-col + .home-summary-col::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 4px;
+  bottom: 4px;
+  width: 1px;
+  background: var(--mobile-card-border);
+}
+
+html.is-mobile-viewport #mobile-home-view .home-summary-val {
+  font-family: "Lora", "Noto Serif SC", Georgia, serif;
+  font-size: 17px;
+  font-weight: 500;
+  color: var(--mobile-text-main);
+  font-variant-numeric: tabular-nums;
+}
+
+html.is-mobile-viewport #mobile-home-view .home-summary-unit {
+  font-family: var(--mobile-font-ui);
+  font-size: 11px;
+  color: var(--mobile-text-subtle);
+  margin-left: 2px;
+}
+
+html.is-mobile-viewport #mobile-home-view .home-summary-key {
+  font-size: 11.5px;
+  color: var(--mobile-text-muted);
+}
+
+/* 6. Android Compact Bookshelf Header (Search + Import Pill) & De-Noised 3-Col Cards */
+html.is-mobile-viewport #mobile-header-bar.mobile-shelf-compact-bar {
+  min-height: calc(var(--mobile-top-padding) + 46px);
+  padding: calc(var(--safe-top, env(safe-area-inset-top, 0px)) + 10px) 14px 8px;
+  gap: 10px;
+  border-bottom: none;
+}
+
+html.is-mobile-viewport .mobile-shelf-top-pill {
+  flex: 1;
+  min-width: 0;
+  height: 40px;
+  display: flex;
+  align-items: center;
+  border-radius: 999px;
+  border: 1px solid var(--mobile-card-border);
+  background: var(--mobile-card-bg);
+  overflow: hidden;
+}
+
+html.is-mobile-viewport .mobile-shelf-pill-search {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 10px 0 14px;
+  border: none;
+  background: transparent;
+  color: var(--mobile-text-muted);
+  font-family: var(--mobile-font-ui);
+  font-size: 13.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+html.is-mobile-viewport .mobile-shelf-pill-search span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+html.is-mobile-viewport .mobile-shelf-pill-divider {
+  width: 1px;
+  height: 18px;
+  background: var(--mobile-card-border);
+  flex-shrink: 0;
+}
+
+html.is-mobile-viewport .mobile-shelf-pill-import {
+  width: 42px;
+  height: 100%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  background: transparent;
+  color: var(--mobile-text-main);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+html.is-mobile-viewport .mobile-shelf-pill-import:active {
+  background: var(--mobile-bg-wash);
+}
+
+html.is-mobile-viewport #mobile-header-bar.mobile-shelf-compact-bar .mobile-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+html.is-mobile-viewport #mobile-header-bar.mobile-shelf-compact-bar .mobile-icon-btn,
+html.is-mobile-viewport #mobile-header-bar.mobile-shelf-compact-bar #btn-mobile-palette {
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  background: transparent;
+  color: var(--mobile-text-main);
+}
+
+html.is-mobile-viewport #mobile-shelf-segmented-control {
+  padding: 2px 16px 6px;
+  gap: 18px;
+  border-bottom: 1px solid var(--mobile-card-border);
+  margin-bottom: 6px;
+}
+
+html.is-mobile-viewport .books-grid-layout:not(.is-list-mode) .mobile-book-more-btn {
+  display: none;
+}
+
+/* 7. Android Notes 1-Tap Share Card Button & Mobile Share Studio Polish */
+html.is-mobile-viewport .note-footer-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+html.is-mobile-viewport .note-act-share-btn {
+  width: 34px;
+  height: 34px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--mobile-text-subtle);
+  cursor: pointer;
+}
+
+html.is-mobile-viewport .note-act-share-btn:active {
+  background: var(--mobile-bg-wash);
+  color: var(--mobile-text-main);
+}
+
+html.is-mobile-viewport #quote-card-dialog .quote-font-picker {
+  gap: 8px;
+}
+
+html.is-mobile-viewport #quote-card-dialog .quote-font-pill {
+  min-height: 34px;
+  padding: 5px 13px;
+  border-color: var(--mobile-card-border);
+  background: var(--mobile-bg-page);
+  color: var(--mobile-text-muted);
+}
+
+html.is-mobile-viewport #quote-card-dialog .quote-font-pill.active {
+  background: var(--mobile-primary-subtle);
+  border-color: var(--mobile-primary);
+  color: var(--mobile-tab-active-color);
+}

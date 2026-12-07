@@ -38,6 +38,7 @@ fn main() {
 
     // NDK r26 defaults to 4 KiB ELF load segments.
     if is_target_android {
+        println!("cargo:rerun-if-env-changed=TAURI_ANDROID_PROJECT_PATH");
         println!("cargo:rustc-link-arg-cdylib=-Wl,-z,max-page-size=16384,-z,common-page-size=16384");
     }
 

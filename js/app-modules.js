@@ -38,14 +38,24 @@ export const formatAxisLabel = (mins, unit = mins >= 60 ? 'hours' : 'minutes') =
     return unit === 'hours' ? t('time.hours', { hours: Number((m / 60).toFixed(2)) }) : t('time.minutes', { count: m })
 }
 
-export const renderCleanBarChart = (container, data) => {
-    if (_statsHeatmapMod?.renderCleanBarChart) return _statsHeatmapMod.renderCleanBarChart(container, data)
-    return ensureStatsHeatmapModule().then(mod => mod?.renderCleanBarChart?.(container, data)).catch(() => {})
+export const renderCleanBarChart = (container, data, options) => {
+    if (_statsHeatmapMod?.renderCleanBarChart) return _statsHeatmapMod.renderCleanBarChart(container, data, options)
+    return ensureStatsHeatmapModule().then(mod => mod?.renderCleanBarChart?.(container, data, options)).catch(() => {})
 }
 
-export const renderCalendarHeatmap = (container, targetYear, onSelectDay) => {
-    if (_statsHeatmapMod?.renderCalendarHeatmap) return _statsHeatmapMod.renderCalendarHeatmap(container, targetYear, onSelectDay)
-    return ensureStatsHeatmapModule().then(mod => mod?.renderCalendarHeatmap?.(container, targetYear, onSelectDay)).catch(() => {})
+export const renderCalendarHeatmap = (container, targetYear, onSelectDay, options) => {
+    if (_statsHeatmapMod?.renderCalendarHeatmap) return _statsHeatmapMod.renderCalendarHeatmap(container, targetYear, onSelectDay, options)
+    return ensureStatsHeatmapModule().then(mod => mod?.renderCalendarHeatmap?.(container, targetYear, onSelectDay, options)).catch(() => {})
+}
+
+export const renderMonthlyCalendar = (container, targetYear, targetMonth, options) => {
+    if (_statsHeatmapMod?.renderMonthlyCalendar) return _statsHeatmapMod.renderMonthlyCalendar(container, targetYear, targetMonth, options)
+    return ensureStatsHeatmapModule().then(mod => mod?.renderMonthlyCalendar?.(container, targetYear, targetMonth, options)).catch(() => {})
+}
+
+export const renderAllYearsTimeline = (container, yearEntries, options) => {
+    if (_statsHeatmapMod?.renderAllYearsTimeline) return _statsHeatmapMod.renderAllYearsTimeline(container, yearEntries, options)
+    return ensureStatsHeatmapModule().then(mod => mod?.renderAllYearsTimeline?.(container, yearEntries, options)).catch(() => {})
 }
 
 export let _advancedSettingsModPromise = null

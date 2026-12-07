@@ -33,6 +33,8 @@ import {
     resolveReaderToolbarLayout,
 } from './reader-toolbar-config.js'
 import { t } from './i18n.js'
+import { DesktopSettingsPage, isDesktopSettingsEligible } from './desktop-settings-page.js'
+import { DesktopPopovers } from './desktop-popovers.js'
 
 /** Owns appearance UI state, DOM queries and bindings. App supplies shared reading/session coordination. */
 export class ReaderAppearanceController {
@@ -89,8 +91,6 @@ export class ReaderAppearanceController {
             pdfOpenModeSelect: document.getElementById('setting-pdf-open-mode'),
             comicModeSwitch: document.getElementById('setting-comic-mode'),
             btnResetTypography: document.getElementById('btn-reset-typography'),
-            btnToggleCustomPalette: document.getElementById('btn-toggle-custom-palette'),
-            customPaletteEditor: document.getElementById('custom-palette-editor'),
             paletteBgPrimary: document.getElementById('palette-bg-primary'),
             paletteBgPrimaryHex: document.getElementById('palette-bg-primary-hex'),
             paletteBgSecondary: document.getElementById('palette-bg-secondary'),
@@ -113,13 +113,6 @@ export class ReaderAppearanceController {
             presetsCountLabel: document.getElementById('presets-count-label'),
             btnSaveCurrentPreset: document.getElementById('btn-save-current-preset'),
             readingPresetsList: document.getElementById('reading-presets-list'),
-            imgBrightnessSlider: document.getElementById('setting-img-brightness'),
-            imgBrightnessValue: document.getElementById('value-img-brightness'),
-            imgContrastSlider: document.getElementById('setting-img-contrast'),
-            imgContrastValue: document.getElementById('value-img-contrast'),
-            imgGrayscaleSwitch: document.getElementById('setting-img-grayscale'),
-            imgInvertSwitch: document.getElementById('setting-img-invert'),
-            btnResetImgEnhance: document.getElementById('btn-reset-img-enhance'),
             settingUserName: document.getElementById('setting-user-name'),
             settingSearchEngine: document.getElementById('setting-search-engine'),
             settingSearchCustomRow: document.getElementById('setting-search-custom-row'),
@@ -164,7 +157,6 @@ export class ReaderAppearanceController {
             settingAiKey: document.getElementById('setting-ai-key'),
             settingDictEnabled: document.getElementById('setting-dict-enabled'),
             settingAiContextBudget: document.getElementById('setting-ai-context-budget'),
-            settingInplaceParaTrans: document.getElementById('setting-inplace-para-trans'),
             settingModelTokenizer: document.getElementById('setting-model-tokenizer'),
             settingAiMaxTokens: document.getElementById('setting-ai-max-tokens'),
             settingAiCooldown: document.getElementById('setting-ai-cooldown'),
@@ -320,34 +312,6 @@ export class ReaderAppearanceController {
                 this.app.toggleReaderUI(!this.app.settings.fullscreenAutohide)
             }
             this.app.dialogs.showToast(this.app.settings.fullscreenAutohide ? t('appearance.toast.fullscreenAutohideOn') : t('appearance.toast.fullscreenAutohideOff'))
-        });
-        const applyImgFilter = () => {
-            const b = this.dom.imgBrightnessSlider?.value || 100
-            const c = this.dom.imgContrastSlider?.value || 100
-            const isGray = this.dom.imgGrayscaleSwitch?.checked || false
-            const isInvert = this.dom.imgInvertSwitch?.checked || false
-            
-            if (this.dom.imgBrightnessValue) this.dom.imgBrightnessValue.innerText = `${b}%`
-            if (this.dom.imgContrastValue) this.dom.imgContrastValue.innerText = `${c}%`
-
-            let filter = `brightness(${b}%) contrast(${c}%)`
-            if (isGray) filter += ' grayscale(100%)'
-            if (isInvert) filter += ' invert(100%)'
-
-            this.app.dom.readerContentArea?.style.setProperty('--reader-img-filter', filter)
-            document.documentElement?.style.setProperty('--reader-img-filter', filter)
-        };
-        this.events.on(this.dom.imgBrightnessSlider, 'input', applyImgFilter);
-        this.events.on(this.dom.imgContrastSlider, 'input', applyImgFilter);
-        this.events.on(this.dom.imgGrayscaleSwitch, 'change', applyImgFilter);
-        this.events.on(this.dom.imgInvertSwitch, 'change', applyImgFilter);
-        this.events.on(this.dom.btnResetImgEnhance, 'click', () => {
-            if (this.dom.imgBrightnessSlider) this.dom.imgBrightnessSlider.value = 100
-            if (this.dom.imgContrastSlider) this.dom.imgContrastSlider.value = 100
-            if (this.dom.imgGrayscaleSwitch) this.dom.imgGrayscaleSwitch.checked = false
-            if (this.dom.imgInvertSwitch) this.dom.imgInvertSwitch.checked = false
-            applyImgFilter()
-            this.app.dialogs.showToast(t('appearance.toast.imgEnhanceReset'), 'info')
         });
         const writingModeSelect = document.getElementById('setting-writing-mode');
         if (writingModeSelect) {
@@ -587,6 +551,10 @@ export class ReaderAppearanceController {
         this.events.on(this.dom.btnOpenCompanionExtWizard, 'click', () => {
             this.openCompanionExtWizard()
         })
+        if (!this.desktopPopovers) {
+            this.desktopPopovers = new DesktopPopovers(this.app)
+            this.desktopPopovers.install()
+        }
         this.events.on(this.dom.btnCloseExtWizard, 'click', () => {
             this.closeCompanionExtWizard()
         })
@@ -637,7 +605,7 @@ export class ReaderAppearanceController {
             try {
                 const dir = await globalThis.__TAURI__?.core?.invoke?.('companion_open_extension_folder')
                 if (dir) {
-                    this.app.dialogs.showToast(dir, 'info')
+                    this.app.dialogs.showToast(t('companion.extFolderOpened'), 'success')
                 }
             } catch (err) {
                 this.app.dialogs.showToast(err?.message || String(err), 'warning')
@@ -725,13 +693,6 @@ export class ReaderAppearanceController {
         this.renderReaderToolbarSettingsUI()
         if (this.dom.readerToolbarOverflowMenu && !this.dom.readerToolbarOverflowMenu.hidden) {
             this.renderReaderToolbarOverflowMenu()
-        }
-        const btnTogglePalette = this.dom?.btnToggleCustomPalette || document.getElementById('btn-toggle-custom-palette')
-        const paletteEditor = this.dom?.customPaletteEditor || document.getElementById('custom-palette-editor')
-        if (btnTogglePalette && paletteEditor) {
-            btnTogglePalette.textContent = paletteEditor.style.display === 'none'
-                ? t('appearance.palette.openBtn')
-                : t('appearance.palette.closeBtn')
         }
         const hint = this.dom?.hintPresetsToggle || document.getElementById('hint-presets-toggle')
         const container = this.dom?.readingPresetsContainer || document.getElementById('reading-presets-container')
@@ -1296,6 +1257,28 @@ export class ReaderAppearanceController {
         this.updateSettingsUI()
     }
 
+    canOpenDesktopSettingsPage() {
+        return isDesktopSettingsEligible()
+    }
+
+    _getDesktopSettingsPage() {
+        if (!this.desktopSettingsPage) this.desktopSettingsPage = new DesktopSettingsPage(this.app)
+        return this.desktopSettingsPage
+    }
+
+    openDesktopSettingsPage(pageId = 'reading', options = {}) {
+        return this._getDesktopSettingsPage().open(pageId, options)
+    }
+
+    closeDesktopSettingsPage() {
+        this.desktopSettingsPage?.close()
+    }
+
+    ensureReaderDrawerSettingsFooter() {
+        if (!this.canOpenDesktopSettingsPage()) return
+        this._getDesktopSettingsPage().ensureReaderDrawerFooter()
+    }
+
     openCompanionExtWizard({ reason, onReady } = {}) {
         const modal = this.dom.modalCompanionExtWizard
         if (!modal) return
@@ -1306,6 +1289,13 @@ export class ReaderAppearanceController {
         if (reason) this.dom.wizardBridgeStatusText.textContent = t(connectionLabel(reason))
         this.dom.btnWizardDone.disabled = true
         this.dom.btnWizardDone.textContent = t(onReady ? 'companion.wizardContinueBtn' : 'companion.wizardDoneBtn')
+        if (this.canOpenDesktopSettingsPage()) {
+            this.openDesktopSettingsPage('companion', {
+                fromReader: Boolean(this.app.currentBookId),
+                hasOnReady: Boolean(onReady)
+            })
+            return
+        }
         modal.style.display = 'flex'
         requestAnimationFrame(() => {
             if (!this.companionWizardShown) return
@@ -1316,6 +1306,10 @@ export class ReaderAppearanceController {
     }
 
     closeCompanionExtWizard() {
+        if (this.desktopSettingsPage?.isOpen && this.desktopSettingsPage.activePage === 'companion') {
+            this.desktopSettingsPage.close()
+            return
+        }
         const modal = this.dom.modalCompanionExtWizard
         if (!modal) return
         this.companionWizardShown = false
@@ -1358,7 +1352,7 @@ export class ReaderAppearanceController {
             this.dom.aiSiwcWrap.style.display = activeMode === 'siwc' ? 'flex' : 'none'
         }
         if (this.dom.aiExternalWrap) {
-            this.dom.aiExternalWrap.style.display = activeMode === 'external' ? 'flex' : 'none'
+            this.dom.aiExternalWrap.dataset.companionMode = activeMode
         }
 
         if (this.dom.settingSiwcModel) {
@@ -1427,10 +1421,13 @@ export class ReaderAppearanceController {
     }
 
     async refreshCompanionBridgeStatusUI() {
+        const seq = this._bridgeStatusSeq = (this._bridgeStatusSeq || 0) + 1
         const badge = this.dom.companionBridgeStatusBadge
         const wizardBadge = this.dom.wizardBridgeStatusText
         const status = await globalThis.__TAURI__?.core?.invoke?.('companion_get_status').catch(() => null)
         const reason = companionConnectionReason(status)
+        if (seq !== this._bridgeStatusSeq) return this._bridgeStatusReason ?? reason
+        this._bridgeStatusReason = reason
         for (const el of [badge, wizardBadge]) {
             if (!el) continue
             el.textContent = t(connectionLabel(reason))
@@ -1438,12 +1435,11 @@ export class ReaderAppearanceController {
         }
         if (this.dom.btnWizardDone) this.dom.btnWizardDone.disabled = Boolean(reason)
         if (this.dom.btnCompanionLaunchNow) this.dom.btnCompanionLaunchNow.disabled = Boolean(reason)
+        this.desktopSettingsPage?.refreshCompanionStatus(!reason)
         return reason
     }
 
     initCustomPaletteUI() {
-        const btnToggle = this.dom.btnToggleCustomPalette
-        const editor = this.dom.customPaletteEditor
         const bgPrimary = this.dom.paletteBgPrimary
         const bgPrimaryHex = this.dom.paletteBgPrimaryHex
         const bgSecondary = this.dom.paletteBgSecondary
@@ -1456,14 +1452,6 @@ export class ReaderAppearanceController {
         const accentHex = this.dom.paletteAccentHex
         const btnSave = this.dom.btnSaveCustomPalette
         const btnReset = this.dom.btnResetCustomPalette
-
-        if (btnToggle && editor) {
-            btnToggle.addEventListener('click', () => {
-                const isOpen = editor.style.display !== 'none'
-                editor.style.display = isOpen ? 'none' : 'flex'
-                btnToggle.textContent = isOpen ? t('appearance.palette.openBtn') : t('appearance.palette.closeBtn')
-            })
-        }
 
         const pairs = [
             { color: document.getElementById('palette-bg-primary') || bgPrimary, hex: document.getElementById('palette-bg-primary-hex') || bgPrimaryHex, key: 'bgPrimary', defaultVal: '#ffffff' },

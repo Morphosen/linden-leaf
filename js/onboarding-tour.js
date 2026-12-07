@@ -10,7 +10,8 @@ export const ONBOARDING_STEPS = [
         get eyebrow() { return t('tour.step1.eyebrow') },
         get title() { return t('tour.step1.title') },
         get body() { return t('tour.step1.body') },
-        targetSelectors: ['#btn-import', '#btn-link-folder', '#btn-mobile-import-book'],
+        targetSelectors: ['#btn-import', '#btn-mobile-import-book'],
+        singleTarget: true,
         spotlightPad: { top: 6, right: 8, bottom: 6, left: 8 },
         requiresExpandedSidebar: false,
         placement: 'bottom'
@@ -26,31 +27,17 @@ export const ONBOARDING_STEPS = [
         placement: 'right'
     },
     {
-        id: 'reader-tools',
+        id: 'reading-and-settings',
         get eyebrow() { return t('tour.step3.eyebrow') },
         get title() { return t('tour.step3.title') },
-        get body() { return t('tour.step3.body') },
+        get body() {
+            return t(globalThis.document?.documentElement.classList.contains('is-mobile-viewport') ? 'tour.step3.mobileBody' : 'tour.step3.body')
+        },
         highlights: [
             { get label() { return t('tour.step3.feature1Label') }, get desc() { return t('tour.step3.feature1Desc') } },
-            { get label() { return t('tour.step3.feature2Label') }, get desc() { return t('tour.step3.feature2Desc') } },
-            { get label() { return t('tour.step3.feature3Label') }, get desc() { return t('tour.step3.feature3Desc') } }
+            { get label() { return t('tour.step3.feature2Label') }, get desc() { return t('tour.step3.feature2Desc') } }
         ],
-        targetSelectors: null,
-        requiresExpandedSidebar: false,
-        placement: 'center'
-    },
-    {
-        id: 'settings-and-safety',
-        get eyebrow() { return t('tour.step4.eyebrow') },
-        get title() {
-            const isMobile = typeof document !== 'undefined' && document.documentElement.classList.contains('is-mobile-viewport')
-            return isMobile ? t('tour.step4.mobileTitle') : t('tour.step4.title')
-        },
-        get body() {
-            const isMobile = typeof document !== 'undefined' && document.documentElement.classList.contains('is-mobile-viewport')
-            return isMobile ? t('tour.step4.mobileBody') : t('tour.step4.body')
-        },
-        targetSelectors: ['#sidebar-user-section', '#tab-btn-me'],
+        targetSelectors: ['#btn-sidebar-settings', '#tab-btn-me'],
         spotlightPad: { top: 4, right: 6, bottom: 4, left: 6 },
         requiresExpandedSidebar: true,
         placement: 'right-end'
@@ -366,6 +353,14 @@ export class OnboardingTourController {
             if (style.display === 'none') continue
             const inExpandingSidebar = Boolean(step?.requiresExpandedSidebar && !isMobileViewport && sidebarEl && sidebarEl.contains(el) && !bookshelfView.classList.contains('sidebar-collapsed'))
             if (!inExpandingSidebar && style.visibility === 'hidden') continue
+            let transparent = false
+            for (let node = el; node; node = node.parentElement) {
+                if (Number(getComputedStyle(node).opacity || '1') === 0) {
+                    transparent = true
+                    break
+                }
+            }
+            if (transparent) continue
             const rawRect = el.getBoundingClientRect()
             if (rawRect.width <= 0 || rawRect.height <= 0) continue
             const shiftX = inExpandingSidebar ? settledSidebarShiftX : 0
@@ -374,6 +369,7 @@ export class OnboardingTourController {
             const right = rawRect.right + shiftX
             if (right <= 0 || left >= vw || rawRect.bottom <= 0 || rawRect.top >= vh) continue
             rects.push({ left, top: rawRect.top, right, bottom: rawRect.bottom })
+            if (step?.singleTarget) break
         }
         if (!rects.length) return null
 

@@ -1998,10 +1998,13 @@ export class AiSidebarController {
             if (this.dom.aiHistoryTotalCount) {
                 this.dom.aiHistoryTotalCount.innerText = t('aiSidebar.workspaceTotalCount', { count: this._cachedWorkspaceList.length })
             }
+            if (this.dom.btnClearAllAiHistoryPage) {
+                this.dom.btnClearAllAiHistoryPage.hidden = this._cachedWorkspaceList.length === 0
+            }
 
             this.renderWorkspaceConversationsList(this._cachedWorkspaceList)
-
             this.syncMobileHistoryNavigation()
+            const detailPanel = document.getElementById('ai-history-page-detail-panel')
             if (this.isMobileHistoryWorkspace()) {
                 const inDetail = document.querySelector('.ai-history-split-pane')?.classList.contains('show-detail')
                 if (inDetail && this._cachedWorkspaceList.some(c => c.id === this._selectedWorkspaceConvId)) {
@@ -2012,23 +2015,20 @@ export class AiSidebarController {
                 return
             }
             if (this._cachedWorkspaceList.length > 0) {
+                detailPanel?.classList.remove('is-empty-state')
                 const stillExists = this._selectedWorkspaceConvId && this._cachedWorkspaceList.some(c => c.id === this._selectedWorkspaceConvId)
                 const targetId = stillExists ? this._selectedWorkspaceConvId : this._cachedWorkspaceList[0].id
                 await this.selectWorkspaceConversation(targetId)
             } else {
                 this._selectedWorkspaceConvId = null
+                detailPanel?.classList.add('is-empty-state')
                 if (this.dom.aiHistoryPageTitle) this.dom.aiHistoryPageTitle.innerText = t('aiSidebar.workspaceEmptyTitle')
                 if (this.dom.aiHistoryPageMeta) this.dom.aiHistoryPageMeta.innerText = ''
                 if (this.dom.btnHistoryPageJumpBook) this.dom.btnHistoryPageJumpBook.style.display = 'none'
                 if (this.dom.btnHistoryPageExportMd) this.dom.btnHistoryPageExportMd.style.display = 'none'
                 if (this.dom.btnHistoryPageDeleteConv) this.dom.btnHistoryPageDeleteConv.style.display = 'none'
                 if (this.dom.aiHistoryPageMessagesList) {
-                    this.dom.aiHistoryPageMessagesList.innerHTML = `
-                        <div class="ai-history-empty-placeholder">
-                            <svg class="icon icon-lg" viewBox="0 0 24 24" style="color: var(--text-muted); opacity: 0.5;"><path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/></svg>
-                            <p style="color: var(--text-muted); font-size: 0.88rem; margin-top: 10px;">${t('aiSidebar.workspaceEmptyDesc')}</p>
-                        </div>
-                    `
+                    this.dom.aiHistoryPageMessagesList.innerHTML = `<div class="ai-history-empty-placeholder"><svg class="icon icon-lg" viewBox="0 0 24 24" style="color: var(--text-muted); opacity: 0.5;"><path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/></svg><p style="color: var(--text-muted); font-size: 0.88rem; margin-top: 10px;">${t('aiSidebar.workspaceEmptyDesc')}</p></div>`
                 }
             }
         } catch (err) {
@@ -2063,84 +2063,60 @@ export class AiSidebarController {
     renderWorkspaceConversationsList(conversations) {
         const container = this.dom.aiHistoryPageConvList
         if (!container) return
-
         container.innerHTML = ''
         if (!conversations || conversations.length === 0) {
-            container.innerHTML = `<div style="font-size: 0.82rem; color: var(--text-muted); text-align: center; margin-top: 30px;">${t('aiSidebar.workspaceNoMatch')}</div>`
+            const hasAny = (this._cachedWorkspaceList?.length || 0) > 0
+            const emptyLabel = hasAny ? t('aiSidebar.workspaceNoMatch') : t('aiSidebar.workspaceEmptyTitle')
+            container.innerHTML = `<div class="ai-history-list-empty">${escapeUntrustedHtml(emptyLabel)}</div>`
             return
         }
-
         if (this.isMobileHistoryWorkspace()) {
             this.renderMobileWorkspaceConversations(conversations, container)
             return
         }
         conversations.forEach(conv => {
-            const card = document.createElement('div')
+            const card = document.createElement('button')
+            card.type = 'button'
             card.className = 'ai-history-conv-card'
-            if (conv.id === this._selectedWorkspaceConvId) {
-                card.classList.add('active')
-            }
+            if (conv.id === this._selectedWorkspaceConvId) card.classList.add('active')
             card.dataset.convId = conv.id
-
             const dateStr = new Date(conv.updatedAt || conv.createdAt || Date.now()).toLocaleDateString(getLocale())
             const liveBookTitle = this._resolveConversationBookTitle(conv)
-            card.innerHTML = `
-                <div class="ai-history-card-title">${escapeUntrustedHtml(this.formatLocalizedConversationTitle(conv))}</div>
-                <div class="ai-history-card-meta">
-                    <span class="ai-history-card-book">${escapeUntrustedHtml(this.formatLocalizedConversationBookTitle(liveBookTitle, 'aiSidebar.unspecifiedBook'))}</span>
-                    <span>${dateStr}</span>
-                </div>
-            `
-
-            card.addEventListener('click', () => {
-                this.selectWorkspaceConversation(conv.id)
-            })
-
+            card.innerHTML = `<div class="ai-history-card-title">${escapeUntrustedHtml(this.formatLocalizedConversationTitle(conv))}</div><div class="ai-history-card-meta"><span class="ai-history-card-book">${escapeUntrustedHtml(this.formatLocalizedConversationBookTitle(liveBookTitle, 'aiSidebar.unspecifiedBook'))}</span><span>${dateStr}</span></div>`
+            card.addEventListener('click', () => this.selectWorkspaceConversation(conv.id))
             container.appendChild(card)
         })
     }
 
     async selectWorkspaceConversation(convId) {
-        this._selectWorkspaceConvGeneration = (this._selectWorkspaceConvGeneration || 0) + 1
-        const generation = this._selectWorkspaceConvGeneration
-        this._selectedWorkspaceConvId = convId
-
-        const conv = await getAiConversation(convId)
-        if (generation !== this._selectWorkspaceConvGeneration) return
-        if (!conv) return
-
-        // Update active card styling
-        const cards = this.dom.aiHistoryPageConvList?.querySelectorAll('.ai-history-conv-card')
-        cards?.forEach(c => {
-            c.classList.toggle('active', c.dataset.convId === convId)
-        })
-        document.querySelector('.ai-history-split-pane')?.classList.add('show-detail')
-
-        const msgs = await getAiMessages(convId)
-        if (generation !== this._selectWorkspaceConvGeneration) return
-
-        if (this.dom.aiHistoryPageTitle) {
-            this.dom.aiHistoryPageTitle.innerText = this.formatLocalizedConversationTitle(conv)
+        const generation = this._selectWorkspaceConvGeneration = (this._selectWorkspaceConvGeneration || 0) + 1
+        const actionBtns = [this.dom.btnHistoryPageJumpBook, this.dom.btnHistoryPageExportMd, this.dom.btnHistoryPageDeleteConv]
+        actionBtns.forEach(btn => { if (btn) btn.disabled = true })
+        try {
+            const conv = await getAiConversation(convId)
+            if (generation !== this._selectWorkspaceConvGeneration || !conv) return
+            const msgs = await getAiMessages(convId)
+            if (generation !== this._selectWorkspaceConvGeneration) return
+            this._selectedWorkspaceConvId = convId
+            document.getElementById('ai-history-page-detail-panel')?.classList.remove('is-empty-state')
+            this.dom.aiHistoryPageConvList?.querySelectorAll('.ai-history-conv-card').forEach(c => c.classList.toggle('active', c.dataset.convId === convId))
+            document.querySelector('.ai-history-split-pane')?.classList.add('show-detail')
+            if (this.dom.aiHistoryPageTitle) this.dom.aiHistoryPageTitle.innerText = this.formatLocalizedConversationTitle(conv)
+            if (this.dom.aiHistoryPageMeta) {
+                const liveBookTitle = this._resolveConversationBookTitle(conv)
+                const dateStr = new Date(conv.createdAt || Date.now()).toLocaleString(getLocale())
+                this.dom.aiHistoryPageMeta.innerText = t('aiSidebar.workspaceActiveMeta', { book: this.formatLocalizedConversationBookTitle(liveBookTitle, 'aiSidebar.workspaceUnlinkedBook'), count: msgs?.length || 0, date: dateStr })
+            }
+            if (this.dom.btnHistoryPageJumpBook) this.dom.btnHistoryPageJumpBook.style.display = (conv.bookId && conv.bookId !== 'general') ? 'inline-flex' : 'none'
+            if (this.dom.btnHistoryPageExportMd) this.dom.btnHistoryPageExportMd.style.display = 'inline-flex'
+            if (this.dom.btnHistoryPageDeleteConv) this.dom.btnHistoryPageDeleteConv.style.display = 'inline-flex'
+            this.renderWorkspaceMessages(msgs, conv)
+            this.syncMobileHistoryNavigation()
+        } finally {
+            if (generation === this._selectWorkspaceConvGeneration) {
+                actionBtns.forEach(btn => { if (btn) btn.disabled = false })
+            }
         }
-        if (this.dom.aiHistoryPageMeta) {
-            const liveBookTitle = this._resolveConversationBookTitle(conv)
-            const dateStr = new Date(conv.createdAt || Date.now()).toLocaleString(getLocale())
-            this.dom.aiHistoryPageMeta.innerText = t('aiSidebar.workspaceActiveMeta', { book: this.formatLocalizedConversationBookTitle(liveBookTitle, 'aiSidebar.workspaceUnlinkedBook'), count: msgs?.length || 0, date: dateStr })
-        }
-
-        // Show/hide buttons
-        if (this.dom.btnHistoryPageJumpBook) {
-            this.dom.btnHistoryPageJumpBook.style.display = (conv.bookId && conv.bookId !== 'general') ? 'inline-flex' : 'none'
-        }
-        if (this.dom.btnHistoryPageExportMd) {
-            this.dom.btnHistoryPageExportMd.style.display = 'inline-flex'
-        }
-        if (this.dom.btnHistoryPageDeleteConv) {
-            this.dom.btnHistoryPageDeleteConv.style.display = 'inline-flex'
-        }
-
-        this.renderWorkspaceMessages(msgs, conv)
-        this.syncMobileHistoryNavigation()
     }
 
     renderWorkspaceMessages(msgs, conv) {

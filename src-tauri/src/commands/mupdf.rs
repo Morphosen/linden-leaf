@@ -117,6 +117,10 @@ pub struct ExtractedPdfAnnot {
     pub author: Option<String>,
     #[serde(rename = "quoteText")]
     pub quote_text: Option<String>,
+    #[serde(rename = "inkStrokes", skip_serializing_if = "Vec::is_empty")]
+    pub ink_strokes: Vec<Vec<[f32; 2]>>,
+    #[serde(rename = "inkWidth", skip_serializing_if = "Option::is_none")]
+    pub ink_width: Option<f32>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -124,6 +128,8 @@ pub struct ExtractedPdfAnnotsResponse {
     pub items: Vec<ExtractedPdfAnnot>,
     pub truncated: bool,
     pub limit: usize,
+    #[serde(rename = "inkTruncated")]
+    pub ink_truncated: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -141,34 +147,8 @@ struct QuickPdfIndexEntry {
     updated_at: u64,
 }
 
-static AUTHORIZED_DIRECT_PDF_PATHS: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
-> = std::sync::OnceLock::new();
-
-fn authorized_direct_pdf_store(
-) -> &'static std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>> {
-    AUTHORIZED_DIRECT_PDF_PATHS
-        .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
-}
-
-pub(crate) fn authorize_direct_pdf_path(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
-    let raw = path.to_string_lossy();
-    let abs = super::fs::validate_safe_path_syntax(&raw)?;
-    let ext = abs
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    if ext != "pdf" {
-        return Err("Direct MuPDF access requires a .pdf file".into());
-    }
-    let sym = std::fs::symlink_metadata(&abs)
-        .map_err(|e| format!("Cannot inspect PDF file: {e}"))?;
-    if sym.file_type().is_symlink() {
-        return Err("Symbolic links are not permitted for direct PDF open".into());
-    }
-    let canon = std::fs::canonicalize(&abs)
-        .map_err(|e| format!("Cannot resolve PDF path: {e}"))?;
+fn authorize_direct_pdf_path(path: &str) -> Result<std::path::PathBuf, String> {
+    let canon = super::fs::authorize_read_path(path, Some(&["pdf"]))?;
     let meta = std::fs::metadata(&canon)
         .map_err(|e| format!("Cannot stat PDF file: {e}"))?;
     if !meta.is_file() || meta.len() == 0 {
@@ -177,22 +157,7 @@ pub(crate) fn authorize_direct_pdf_path(path: &std::path::Path) -> Result<std::p
     if !file_has_pdf_header_prefix(&canon)? {
         return Err("Target file does not have a valid %PDF- header".into());
     }
-    if let Ok(mut guard) = authorized_direct_pdf_store().lock() {
-        guard.insert(canon.clone());
-    }
-    super::fs::register_authorized_read_path(&canon);
     Ok(canon)
-}
-
-#[cfg_attr(not(ll_mupdf), allow(dead_code))]
-pub(crate) fn is_authorized_direct_pdf_path(path: &std::path::Path) -> bool {
-    let Ok(canon) = std::fs::canonicalize(path) else {
-        return false;
-    };
-    authorized_direct_pdf_store()
-        .lock()
-        .map(|guard| guard.contains(&canon))
-        .unwrap_or(false)
 }
 
 fn quick_index_key(path: &std::path::Path) -> String {
@@ -232,8 +197,7 @@ pub(crate) fn read_quick_index_entry(
 #[tauri::command]
 pub async fn mupdf_authorize_direct_pdf_path(file_path: String) -> Result<bool, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let authorized = super::fs::authorize_read_path(&file_path, Some(&["pdf"]))?;
-        authorize_direct_pdf_path(&authorized)?;
+        authorize_direct_pdf_path(&file_path)?;
         Ok(true)
     })
     .await
@@ -426,12 +390,18 @@ mod imp {
         text: *mut c_char,
         author: *mut c_char,
         quote_text: *mut c_char,
+        ink_counts: *mut c_int,
+        ink_points: *mut [c_float; 2],
+        ink_stroke_count: c_int,
+        ink_point_count: c_int,
+        ink_width: c_float,
     }
 
     #[repr(C)]
     struct LlPdfAnnotList {
         items: *mut LlPdfAnnot,
         count: c_int,
+        ink_truncated: c_int,
     }
 
     #[repr(C)]
@@ -1429,7 +1399,7 @@ mod imp {
     const PDF_EXTRACT_ANNOTS_LIMIT: usize = 20_000;
 
     fn extract_annots_from_doc(doc: *mut LlDoc) -> Result<ExtractedPdfAnnotsResponse, String> {
-        let mut raw = LlPdfAnnotList { items: std::ptr::null_mut(), count: 0 };
+        let mut raw = LlPdfAnnotList { items: std::ptr::null_mut(), count: 0, ink_truncated: 0 };
         let status = unsafe { ll_extract_pdf_annots(doc, (PDF_EXTRACT_ANNOTS_LIMIT + 1) as c_int, &mut raw) };
         let result = if status != LL_OK {
             Err(native_error(doc))
@@ -1498,6 +1468,24 @@ mod imp {
                         let s = unsafe { CStr::from_ptr(item.quote_text) }.to_string_lossy().into_owned();
                         if s.trim().is_empty() { None } else { Some(s) }
                     };
+                    let mut ink_strokes = Vec::new();
+                    if item.ink_stroke_count > 0 && item.ink_point_count > 0
+                        && !item.ink_counts.is_null() && !item.ink_points.is_null()
+                    {
+                        let counts = unsafe { std::slice::from_raw_parts(item.ink_counts, item.ink_stroke_count as usize) };
+                        let points = unsafe { std::slice::from_raw_parts(item.ink_points, item.ink_point_count as usize) };
+                        let mut start = 0;
+                        for &count in counts {
+                            let end = start + count.max(0) as usize;
+                            let Some(stroke) = points.get(start..end) else { break };
+                            if !stroke.is_empty() && stroke.iter().flatten().all(|point| point.is_finite()) {
+                                ink_strokes.push(stroke.to_vec());
+                            }
+                            start = end;
+                        }
+                    }
+                    let ink_width = (!ink_strokes.is_empty() && item.ink_width.is_finite())
+                        .then(|| (800.0 * item.ink_width / bw).max(0.1));
                     out.push(ExtractedPdfAnnot {
                         page: item.page.max(0) as usize,
                         annot_type,
@@ -1510,6 +1498,8 @@ mod imp {
                         text,
                         author,
                         quote_text,
+                        ink_strokes,
+                        ink_width,
                     });
                 }
             }
@@ -1517,6 +1507,7 @@ mod imp {
                 items: out,
                 truncated,
                 limit: PDF_EXTRACT_ANNOTS_LIMIT,
+                ink_truncated: raw.ink_truncated != 0,
             })
         };
         unsafe { ll_free_pdf_annots(&mut raw) };
@@ -1568,7 +1559,7 @@ mod imp {
     pub fn prewarm_pdf_launch(app: &tauri::AppHandle, file_path: String) {
         let app_handle = app.clone();
         let _ = thread::Builder::new().name("ll-mupdf-prewarm".into()).spawn(move || {
-            let Ok(canon) = super::authorize_direct_pdf_path(Path::new(&file_path)) else {
+            let Ok(canon) = super::authorize_direct_pdf_path(&file_path) else {
                 return;
             };
             let (target_page, target_scale) = super::read_quick_index_entry(&app_handle, &canon)
@@ -1659,30 +1650,17 @@ mod imp {
         if file_path.trim().is_empty() {
             return Err("MuPDF requires a local file path".into());
         }
-        let raw_path = Path::new(&file_path);
-        if !raw_path.exists() || !raw_path.is_file() {
-            return Err("MuPDF requires an existing readable local file".into());
-        }
-        let actual_path = std::fs::canonicalize(raw_path)
-            .map_err(|e| format!("Native PDF file unavailable: {e}"))?;
-        let actual_size = std::fs::metadata(&actual_path).map_err(|e| e.to_string())?.len();
-        if actual_size == 0 {
-            return Err("Native PDF file size cannot be zero".into());
-        }
-        if is_direct {
-            if !super::is_authorized_direct_pdf_path(&actual_path) {
-                super::authorize_direct_pdf_path(&actual_path)?;
-            }
-            if let Some(sz) = expected_size.filter(|&s| s > 0) {
-                if actual_size != sz {
-                    return Err("Native PDF file size changed before open".into());
-                }
-            }
+        let actual_path = if is_direct {
+            super::authorize_direct_pdf_path(&file_path)?
         } else {
-            let size = expected_size.ok_or_else(|| "Native PDF open requires expectedSize to verify snapshot boundary".to_string())?;
-            if size == 0 {
-                return Err("Native PDF snapshot size cannot be zero".into());
+            let raw_path = super::super::fs::validate_safe_path_syntax(&file_path)?;
+            let metadata = std::fs::symlink_metadata(&raw_path)
+                .map_err(|e| format!("Native PDF file unavailable: {e}"))?;
+            if !metadata.is_file() || metadata.file_type().is_symlink() {
+                return Err("Native PDF snapshot must be a regular file".into());
             }
+            let actual_path = std::fs::canonicalize(&raw_path)
+                .map_err(|e| format!("Native PDF file unavailable: {e}"))?;
             let root = std::fs::canonicalize(native_snapshot_dir(&app)?)
                 .map_err(|e| format!("Native PDF cache unavailable: {e}"))?;
             if actual_path.parent() != Some(root.as_path()) {
@@ -1692,12 +1670,20 @@ mod imp {
             if !file_name.starts_with("snapshot-") || !file_name.ends_with(".pdf") {
                 return Err("Invalid native PDF snapshot file format".into());
             }
-            if actual_size != size {
+            if expected_size.filter(|&size| size > 0) != Some(metadata.len()) {
                 return Err("Native PDF snapshot size differs from the indexed Blob".into());
             }
-        }
-        if !file_has_pdf_header_prefix(&actual_path)? {
-            return Err("Invalid native PDF binary payload".into());
+            if !file_has_pdf_header_prefix(&actual_path)? {
+                return Err("Invalid native PDF binary payload".into());
+            }
+            actual_path
+        };
+        if is_direct {
+            if let Some(size) = expected_size.filter(|&size| size > 0) {
+                if std::fs::metadata(&actual_path).map_err(|e| e.to_string())?.len() != size {
+                    return Err("Native PDF file size changed before open".into());
+                }
+            }
         }
 
         if password.as_deref().unwrap_or("").is_empty() {
@@ -2605,6 +2591,12 @@ mod imp {
             assert_eq!(extracted.items[2].annot_type, "note");
             assert_eq!(extracted.items[3].annot_type, "strikeout");
             assert_eq!(extracted.items[4].annot_type, "ink");
+            let ink = &extracted.items[4];
+            assert!(!extracted.ink_truncated);
+            assert_eq!(ink.ink_strokes.iter().map(Vec::len).collect::<Vec<_>>(), [2, 2]);
+            assert!((ink.ink_strokes[0][0][0] - 80.0 / 600.0).abs() < 0.0001);
+            assert!((ink.ink_strokes[1][1][1] - 360.0 / 800.0).abs() < 0.0001);
+            assert!(ink.ink_width.is_some_and(|width| width > 0.0));
 
             let mut u = [0f32; 4];
             let mut o = [0f32; 4];

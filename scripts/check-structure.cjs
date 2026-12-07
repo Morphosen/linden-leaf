@@ -72,7 +72,7 @@ for (const file of pure) {
     }
 }
 
-// v1.2.0 file ceilings. Lower a ceiling when its file is reduced.
+// File size ceilings. Lower a ceiling when its file is reduced.
 const largeFileCeilings = {
     'index.html': 3738,
     'js/advanced-settings.js': 1932,

@@ -1,6 +1,6 @@
 [package]
 name = "linden-leaf"
-version = "1.2.0"
+version = "1.0.0"
 description = "Linden Leaf - 现代化全格式超轻量电子书阅读器"
 authors = ["Linden Leaf Team"]
 edition = "2021"
@@ -30,6 +30,8 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 base64 = "0.22"
 sha2 = "0.10"
 flate2 = "1"
+encoding_rs = "0.8"
+tempfile = "3"
 rayon = "1.10"
 dirs = "6.0"
 rusqlite = { version = "0.31", features = ["bundled"] }

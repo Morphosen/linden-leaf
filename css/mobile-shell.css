@@ -273,62 +273,63 @@ html.is-mobile-viewport .mobile-subview-active .leaf-content-workspace {
 }
 
 html.is-mobile-viewport .modern-shelf-screen {
-  padding: 0 var(--mobile-page-gutter) 2rem !important;
-  min-height: auto !important;
+  padding: 6px 16px 2rem;
+  min-height: auto;
 }
 
 html.is-mobile-viewport .books-grid-layout {
-  display: grid !important;
-  grid-template-columns: repeat(auto-fill, minmax(100px, 1fr)) !important;
-  gap: 1.25rem 0.85rem !important;
-  padding: 0 !important;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px 12px;
+  padding: 0;
 }
 
 html.is-mobile-viewport .leaf-book-card {
-  max-width: 100% !important;
-  margin: 0 !important;
-  border-radius: 0 !important;
-  background: transparent !important;
-  box-shadow: none !important;
-  border: none !important;
-  display: flex !important;
-  flex-direction: column !important;
-  position: relative !important;
-  content-visibility: visible !important;
-  contain-intrinsic-size: none !important;
+  max-width: 100%;
+  margin: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  border: none;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  content-visibility: visible;
+  contain-intrinsic-size: none;
 }
 
 html.is-mobile-viewport .leaf-book-card .card-cover-container,
 html.is-mobile-viewport .leaf-book-card .leaf-cover-box {
-  order: 1 !important;
-  aspect-ratio: 1 / 1.414 !important;
-  border-radius: 10px !important;
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.1) !important;
-  overflow: hidden !important;
-  position: relative !important;
+  order: 1;
+  aspect-ratio: 1 / 1.414;
+  border-radius: 7px;
+  border: 1px solid var(--mobile-card-border);
+  box-shadow: 0 2px 8px rgba(20, 20, 19, 0.08);
+  overflow: hidden;
+  position: relative;
 }
 
 html.is-mobile-viewport .leaf-book-card .card-info {
-  padding: 0.4rem 0 0 !important;
+  padding: 0.35rem 0 0;
 }
 
 html.is-mobile-viewport .leaf-book-card .card-title,
 html.is-mobile-viewport .leaf-book-card .leaf-book-title {
-  order: 2 !important;
-  font-size: 0.84rem !important;
-  font-weight: 600 !important;
-  color: var(--mobile-text-main) !important;
-  text-align: left !important;
-  display: -webkit-box !important;
-  -webkit-line-clamp: 2 !important;
-  -webkit-box-orient: vertical !important;
-  overflow: hidden !important;
-  line-height: 1.45 !important;
-  min-height: calc(2 * 1.45em + 2px) !important;
-  max-height: none !important;
-  padding-bottom: 2px !important;
-  margin-top: 6px !important;
-  word-break: break-word !important;
+  order: 2;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--mobile-text-main);
+  text-align: left;
+  display: -webkit-box;
+  -webkit-line-clamp: 1;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  line-height: 1.4;
+  min-height: 1.4em;
+  max-height: none;
+  padding-bottom: 1px;
+  margin-top: 7px;
+  word-break: break-word;
 }
 
 html.is-mobile-viewport .leaf-book-card .card-author,
@@ -3409,39 +3410,23 @@ html.is-mobile-viewport .mobile-sheet-link-btn {
 html.is-mobile-viewport .mobile-sheet-link-btn:active {
   background: var(--mobile-primary-subtle);
   transform: scale(0.985);
-}/* ==========================================================================
+} /* ==========================================================================
    20. MOBILE STATS DASHBOARD & INPUT MODAL ADAPTATIONS
    ========================================================================== *//* Fix asymmetric margins and subview sticky header clearance on mobile stats view */
-
-
-
-
 html.is-mobile-viewport #stats-dashboard-container,
 html.is-mobile-viewport .stats-dashboard-layout {
-  padding: 12px 12px calc(var(--mobile-nav-height, 56px) + var(--mobile-bottom-padding, 8px) + 24px) 12px !important;
+  padding: 6px 16px calc(var(--mobile-nav-height, 56px) + var(--mobile-bottom-padding, 8px) + 28px) 16px;
   scroll-margin-top: calc(56px + var(--safe-top, 0px));
-  max-width: 100% !important;
-  width: 100% !important;
-  margin: 0 auto !important;
-  box-sizing: border-box !important;
+  max-width: 100%;
+  width: 100%;
+  margin: 0 auto;
+  box-sizing: border-box;
 }
-html.is-mobile-viewport #ai-history-workspace-view {
-  scroll-margin-top: calc(56px + var(--safe-top, 0px));
-}
-html.is-mobile-viewport .wechat-stats-card {
-  padding: 16px 12px !important;
-}
-html.is-mobile-viewport .stats-chart-wrapper {
-  padding: 0.5rem 0.25rem 1.25rem 3.45rem !important;
-}
-html.is-mobile-viewport .stats-grid-lines {
-  left: 3.45rem !important;
-  right: 0.25rem !important;
-}
-html.is-mobile-viewport .stats-grid-line span {
-  margin-left: -3.35rem !important;
-  width: 3.15rem !important;
-}
+html.is-mobile-viewport #ai-history-workspace-view { scroll-margin-top: calc(56px + var(--safe-top, 0px)); }
+html.is-mobile-viewport .wechat-stats-card { padding: 16px; }
+html.is-mobile-viewport #stats-dashboard-container:not([data-stats-mode="month"]):not([data-stats-mode="total"]) .stats-chart-wrapper { padding: 0.5rem 0.25rem 1.25rem 3.45rem !important; }
+html.is-mobile-viewport #stats-dashboard-container:not([data-stats-mode="month"]):not([data-stats-mode="total"]) .stats-grid-lines { left: 3.45rem !important; right: 0.25rem !important; }
+html.is-mobile-viewport #stats-dashboard-container:not([data-stats-mode="month"]):not([data-stats-mode="total"]) .stats-grid-line span { margin-left: -3.35rem !important; width: 3.15rem !important; }
 
 html.is-mobile-viewport #mobile-subview-header {
   position: sticky;
@@ -3480,9 +3465,7 @@ html.is-mobile-viewport .mobile-subview-title {
   color: var(--mobile-text-main);
   text-align: center;
 }/* Ensure mobile chart columns don't compress or clip day numbers */
-
-
-html.is-mobile-viewport .stats-distribution-chart {
+html.is-mobile-viewport .stats-distribution-chart:not(.is-month-calendar):not(.is-all-years) {
   justify-content: flex-start !important;
   overflow-x: auto !important;
   overflow-y: hidden !important;
@@ -3491,9 +3474,7 @@ html.is-mobile-viewport .stats-distribution-chart {
   -webkit-overflow-scrolling: touch !important;
   scrollbar-width: none !important;
 }
-html.is-mobile-viewport .stats-distribution-chart::-webkit-scrollbar {
-  display: none !important;
-}
+html.is-mobile-viewport .stats-distribution-chart:not(.is-month-calendar):not(.is-all-years)::-webkit-scrollbar { display: none !important; }
 html.is-mobile-viewport .chart-clean-col {
   flex: 1 0 auto !important;
   min-width: 18px !important;
@@ -3555,7 +3536,7 @@ html.is-mobile-viewport.keyboard-open #global-modal-backdrop {
 }
 
 /* First-launch Onboarding Modals (Locale Gate & Welcome Nickname): centered & IME/safe-area aware */
-html.is-mobile-viewport :is(#locale-onboarding-backdrop, #welcome-modal-backdrop) {
+html.is-mobile-viewport #welcome-modal-backdrop {
   top: 0 !important;
   left: 0 !important;
   right: 0 !important;
@@ -3569,14 +3550,14 @@ html.is-mobile-viewport :is(#locale-onboarding-backdrop, #welcome-modal-backdrop
   overflow-y: auto !important;
 }
 
-html.is-mobile-viewport.keyboard-open :is(#locale-onboarding-backdrop, #welcome-modal-backdrop) {
+html.is-mobile-viewport.keyboard-open #welcome-modal-backdrop {
   height: auto !important;
   bottom: var(--ime-bottom, 0px) !important;
   padding-top: max(12px, var(--safe-top, 0px)) !important;
   padding-bottom: 12px !important;
 }
 
-html.is-mobile-viewport :is(#locale-onboarding-backdrop, #welcome-modal-backdrop) .global-modal-card {
+html.is-mobile-viewport #welcome-modal-backdrop .global-modal-card {
   width: min(440px, calc(100vw - 32px)) !important;
   max-width: 440px !important;
   max-height: 100% !important;
@@ -3587,12 +3568,6 @@ html.is-mobile-viewport :is(#locale-onboarding-backdrop, #welcome-modal-backdrop
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
   animation: globalModalFadeIn 0.2s cubic-bezier(0.16, 1, 0.3, 1) !important;
-}
-
-html.is-mobile-viewport #locale-onboarding-backdrop .locale-gate-card {
-  width: min(468px, calc(100vw - 32px)) !important;
-  max-width: 468px !important;
-  padding: 1.5rem 1.25rem 1.35rem;
 }
 
 html.is-mobile-viewport #welcome-modal-backdrop .welcome-card {

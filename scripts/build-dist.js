@@ -171,8 +171,12 @@ const readers = listFiles('foliate-js-main', file => {
     if (/^foliate-js-main\/[^/]+\.js$/.test(file)) return !/\/(?:eslint|rollup)\.config\.js$/.test(file);
     return /^foliate-js-main\/(?:ui|vendor)\/.+\.(?:js|mjs|css|wasm|bcmap|ttf|pfb|woff2|svg)$/.test(file);
 });
+const vendorOcrJs = [
+    ...listFiles('vendor/onnxruntime', file => file.endsWith('.mjs')),
+    ...listFiles('vendor/tesseract', file => file === 'vendor/tesseract/tesseract.min.js' || file === 'vendor/tesseract/worker.min.js')
+];
 const shellFiles = ['index.html', 'manifest.webmanifest', 'services/webdav.js', 'vendor/mammoth/mammoth.browser.min.js',
-    ...jsFiles, ...cssFiles, ...assets, ...readers].sort();
+    ...vendorOcrJs, ...jsFiles, ...cssFiles, ...assets, ...readers].sort();
 const shellHash = crypto.createHash('sha256');
 let shellBytes = 0;
 for (const file of [...shellFiles, 'sw.js']) {
@@ -220,31 +224,22 @@ function runGit(args) {
         try {
             return execFileSync(gitBin, args, { cwd: rootDir, stdio: ['pipe', 'pipe', 'ignore'] }).toString().trim();
         } catch (error) {
-            if (error.code !== 'ENOENT' && error.status == null) throw error;
+            if (!['ENOENT', 'EPERM', 'EACCES'].includes(error.code) && error.status == null) throw error;
         }
     }
     return null;
 }
 
 // Get git commit and dirty status
-let commitHash = 'dev-baseline';
-let isDirty = false;
-const rev = runGit(['rev-parse', '--short', 'HEAD']);
-if (rev) {
-    commitHash = rev;
-}
+const commitHash = runGit(['rev-parse', '--short', 'HEAD']) || null;
 const status = runGit(['status', '--porcelain']);
-if (status !== null && status.length > 0) {
-    isDirty = true;
-    if (!commitHash.endsWith('-dirty')) {
-        commitHash = `${commitHash}-dirty`;
-    }
-}
+const isDirty = status === null ? null : status.length > 0;
 
 const pkgVersion = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8')).version;
 
 const buildTimestamp = new Date().toISOString();
-const buildId = `ll-${pkgVersion}-${commitHash}-${Date.now().toString(36)}`;
+const revision = `${commitHash || 'unknown'}${isDirty === true ? '-dirty' : ''}`;
+const buildId = `ll-${pkgVersion}-${revision}-${Date.now().toString(36)}`;
 
 const buildInfo = {
     buildId,

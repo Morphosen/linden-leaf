@@ -243,9 +243,10 @@ export const makeBook = async (file, { txtLayoutVersion } = {}) => {
         book = await new EPUB(loader).init()
     }
     else if (!file.size) throw new NotFoundError('File not found')
-    else if (await isPDF(file) || await isDjVu(file)) {
-        const { makeUniversalPDF } = await import('./mupdf-adapter.js?v=20260909_v1')
-        book = await makeUniversalPDF(file)
+    else if (await isDjVu(file)) throw new UnsupportedTypeError('DjVu is not supported')
+    else if (await isPDF(file)) {
+        const { makePDF } = await import('./pdf.js?v=20260826_wps2')
+        book = await makePDF(file)
     }
     else if (await isZip(file)) {
         const loader = await makeZipLoader(file)

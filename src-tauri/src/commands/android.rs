@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::fs;
+#[cfg(target_os = "android")]
 use std::path::PathBuf;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -53,152 +53,27 @@ pub async fn android_resolve_content_uri(
     app_handle: tauri::AppHandle,
     content_uri: String,
 ) -> Result<AndroidContentResolveResult, String> {
-    use tauri::Manager;
-
-    // If it's a file:// URL or local path on desktop/Android sandbox:
-    let clean_path = if let Some(stripped) = content_uri.strip_prefix("file://") {
-        stripped.to_string()
-    } else {
-        content_uri.clone()
-    };
-
-    let p = PathBuf::from(&clean_path);
-    if p.exists() && p.is_file() {
-        let ext_lower = p
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_lowercase())
-            .unwrap_or_default();
-        if !crate::commands::fs::SUPPORTED_EXTENSIONS.contains(&ext_lower.as_str()) {
-            return Err(format!("Blocked staging unsupported file extension: {}", ext_lower));
-        }
-
-        let filename = p
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("book")
-            .to_string();
-
-        // Stream into private files snapshot directory to avoid holding full binary in RAM
-        let books_dir = app_handle
-            .path()
-            .app_data_dir()
-            .map(|d| d.join("books"))
-            .unwrap_or_else(|_| PathBuf::from("books"));
-
-        fs::create_dir_all(&books_dir).map_err(|e| format!("Failed to create books directory: {e}"))?;
-        let staging_dir = app_handle
-            .path()
-            .app_data_dir()
-            .map(|d| d.join("staging"))
-            .unwrap_or_else(|_| PathBuf::from("staging"));
-        fs::create_dir_all(&staging_dir).map_err(|e| format!("Failed to create staging directory: {e}"))?;
-
-        let unique_staging_name = format!(
-            "staging_{}_{}.tmp",
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis(),
-            std::process::id()
-        );
-        let staging_path = staging_dir.join(&unique_staging_name);
-
-        fs::copy(&p, &staging_path).map_err(|e| format!("Failed to stage file: {e}"))?;
-
-        let mut dest_path = books_dir.join(&filename);
-        if dest_path.exists() {
-            let src_len = fs::metadata(&staging_path).map(|m| m.len()).unwrap_or(0);
-            let dest_len = fs::metadata(&dest_path).map(|m| m.len()).unwrap_or(0);
-            if src_len != dest_len {
-                // Different content with same filename: generate unique versioned name
-                let stem = std::path::Path::new(&filename).file_stem().and_then(|s| s.to_str()).unwrap_or("book");
-                let ext = std::path::Path::new(&filename).extension().and_then(|e| e.to_str()).map(|e| format!(".{}", e)).unwrap_or_default();
-                let short_hash = format!("{:x}", src_len);
-                let unique_name = format!("{}_{}{}", stem, short_hash, ext);
-                dest_path = books_dir.join(unique_name);
-            } else {
-                // Same size: stream compare in 64KB chunks instead of loading two full books into RAM
-                let is_identical = (|| -> std::io::Result<bool> {
-                    use std::io::Read;
-                    let mut fa = fs::File::open(&staging_path)?;
-                    let mut fb = fs::File::open(&dest_path)?;
-                    let mut buf_a = [0u8; 65536];
-                    let mut buf_b = [0u8; 65536];
-                    loop {
-                        let na = fa.read(&mut buf_a)?;
-                        let nb = fb.read(&mut buf_b)?;
-                        if na != nb || buf_a[..na] != buf_b[..nb] {
-                            return Ok(false);
-                        }
-                        if na == 0 {
-                            return Ok(true);
-                        }
-                    }
-                })().unwrap_or(false);
-                if is_identical {
-                    let _ = fs::remove_file(&staging_path);
-                    let snapshot_str = dest_path.to_string_lossy().to_string();
-                    return Ok(AndroidContentResolveResult {
-                        success: true,
-                        snapshot_path: Some(snapshot_str.clone()),
-                        cache_path: Some(snapshot_str),
-                        buffer: None,
-                        filename: Some(filename),
-                        error: None,
-                    });
-                } else {
-                    let stem = std::path::Path::new(&filename).file_stem().and_then(|s| s.to_str()).unwrap_or("book");
-                    let ext = std::path::Path::new(&filename).extension().and_then(|e| e.to_str()).map(|e| format!(".{}", e)).unwrap_or_default();
-                    let unique_name = format!("{}_{}{}", stem, std::process::id(), ext);
-                    dest_path = books_dir.join(unique_name);
-                }
-            }
-        }
-
-        if let Err(_e) = fs::rename(&staging_path, &dest_path) {
-            fs::copy(&staging_path, &dest_path).map_err(|e| format!("Failed to activate book snapshot: {e}"))?;
-            let _ = fs::remove_file(&staging_path);
-        }
-
-        let snapshot_str = dest_path.to_string_lossy().to_string();
-        return Ok(AndroidContentResolveResult {
-            success: true,
-            snapshot_path: Some(snapshot_str.clone()),
-            cache_path: Some(snapshot_str),
-            buffer: None,
-            filename: Some(filename),
-            error: None,
-        });
-    }
-
     #[cfg(target_os = "android")]
     {
+        use tauri::Manager;
+        if !content_uri.starts_with("content://") {
+            return Err("Android document resolution requires a content URI".into());
+        }
         let bridge = app_handle
             .try_state::<crate::LindenMobileBridge>()
             .ok_or_else(|| "LindenMobileBridge not initialized".to_string())?;
-
-        let res = bridge
-            .0
+        bridge.0
             .run_mobile_plugin::<AndroidContentResolveResult>(
                 "resolveContentUri",
                 UriReq { uri: &content_uri },
             )
-            .map_err(|e| format!("resolveContentUri failed: {e}"))?;
-
-        Ok(res)
+            .map_err(|e| format!("resolveContentUri failed: {e}"))
     }
 
     #[cfg(not(target_os = "android"))]
     {
-        Ok(AndroidContentResolveResult {
-            success: false,
-            snapshot_path: None,
-            cache_path: None,
-            buffer: None,
-            filename: None,
-            error: Some(format!(
-                "Path or content URI does not exist on local filesystem: {}",
-                content_uri
-            )),
-        })
+        let _ = (app_handle, content_uri);
+        Err("Android document resolution is unavailable on this platform".into())
     }
 }
 
@@ -1271,6 +1146,79 @@ fn validate_tts_endpoint(endpoint: &str, locale: Option<&str>) -> Result<reqwest
 }
 
 #[tauri::command]
+pub async fn android_stage_book_export(
+    app: tauri::AppHandle,
+    upload_id: String,
+    extension: String,
+    offset: u64,
+    size: u64,
+    data: Option<String>,
+) -> Result<Option<String>, String> {
+    #[cfg(target_os = "android")]
+    {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use std::{collections::HashMap, fs, io::Write, sync::{Mutex, OnceLock}};
+        use tauri::Manager;
+        const CHUNK: u64 = 256 * 1024;
+        const MAX_BYTES: u64 = 512 * 1024 * 1024;
+        static UPLOADS: OnceLock<Mutex<HashMap<String, (tempfile::NamedTempFile, String, u64, u64)>>> = OnceLock::new();
+        static CLEANUP: OnceLock<()> = OnceLock::new();
+        if upload_id.len() != 32 || !upload_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err("Invalid ebook export upload ID".into());
+        }
+        let uploads = UPLOADS.get_or_init(|| Mutex::new(HashMap::new()));
+        tauri::async_runtime::spawn_blocking(move || {
+            let mut uploads = uploads.lock().map_err(|e| e.to_string())?;
+            let existing = uploads.remove(&upload_id);
+            let Some(data) = data else { return Ok(None); };
+            if size == 0 || size > MAX_BYTES || !crate::commands::fs::SUPPORTED_EXTENSIONS.contains(&extension.as_str()) {
+                return Err("Unsupported ebook export size or format".into());
+            }
+            let expected = size.saturating_sub(offset).min(CHUNK) as usize;
+            if expected == 0 || data.len() != expected.div_ceil(3) * 4 {
+                return Err("Invalid ebook export chunk length".into());
+            }
+            let chunk = STANDARD.decode(data).map_err(|e| e.to_string())?;
+            if chunk.len() != expected { return Err("Invalid ebook export chunk length".into()); }
+
+            let mut file = if let Some((file, original_extension, original_size, written)) = existing {
+                if original_size != size || original_extension != extension || written != offset {
+                    return Err("Ebook export chunk is out of sequence".into());
+                }
+                file
+            } else {
+                if offset != 0 || uploads.len() >= 4 { return Err("Cannot start ebook export upload".into()); }
+                let root = app.path().app_data_dir().map_err(|e| e.to_string())?.join("books").join("exports");
+                let root = crate::commands::fs::authorize_write_dir(&root.to_string_lossy())?;
+                fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+                CLEANUP.get_or_init(|| {
+                    if let Ok(entries) = fs::read_dir(&root) {
+                        for entry in entries.flatten().filter(|entry| entry.file_name().to_string_lossy().starts_with("share-")) {
+                            let _ = fs::remove_file(entry.path());
+                        }
+                    }
+                });
+                tempfile::Builder::new().prefix("share-").suffix(&format!(".{extension}"))
+                    .tempfile_in(&root).map_err(|e| e.to_string())?
+            };
+            file.write_all(&chunk).map_err(|e| e.to_string())?;
+            let written = offset + expected as u64;
+            let result = if written == size {
+                file.as_file().sync_all().map_err(|e| e.to_string())?;
+                Some(file.path().to_string_lossy().into_owned())
+            } else { None };
+            uploads.insert(upload_id, (file, extension, size, written));
+            Ok(result)
+        }).await.map_err(|e| format!("Ebook export worker failed: {e}"))?
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, upload_id, extension, offset, size, data);
+        Err("Book export staging is only available on Android".into())
+    }
+}
+
+#[tauri::command]
 pub async fn android_export_book_file(
     app_handle: tauri::AppHandle,
     file_path: String,
@@ -1287,6 +1235,8 @@ pub async fn android_export_book_file(
         if !crate::commands::fs::SUPPORTED_EXTENSIONS.contains(&ext_lower.as_str()) {
             return Err(android_export_unsupported_format_msg(en).to_string());
         }
+        let file_path = crate::commands::fs::authorize_read_path(&file_path, Some(crate::commands::fs::SUPPORTED_EXTENSIONS))?
+            .to_string_lossy().into_owned();
         let loc = crate::commands::resolve_locale(locale.as_deref()).to_string();
         let bridge = app_handle.try_state::<crate::LindenMobileBridge>()
             .ok_or("Android bridge is unavailable")?;

@@ -28,6 +28,13 @@ const page = String.raw`
     import { encodeInkBranch, InkEventWriter, iterateInkBranch, keyOfInkEvent } from '/js/sync-v3/ink.js'
     import { SyncV3Engine } from '/js/sync-v3/engine.js'
     import { PdfDrawingController } from '/js/pdf-drawing-controller.js'
+    import { AnnotationsDrawerController } from '/js/annotations-drawer-controller.js'
+    import { assembleFullBackupData, restoreFullDataBackup } from '/js/backup-service.js'
+    import { computeContentHash } from '/js/document-identity.js'
+    import { ImportQueue } from '/js/import-queue.js'
+    import { platformBridge } from '/js/platformBridge.js'
+    import { canonicalEntityKey, EMPTY_ENTITY } from '/js/sync-v3/kernel.js'
+    import { makeBookKey, makeCustomListKey, makeHighlightKey, makeListMemberKey, makePdfDrawingKey, makeTranslationKey } from '/js/sync-v3/domain.js'
 
     function check(value, message) {
         if (!value) throw new Error(message)
@@ -38,6 +45,161 @@ const page = String.raw`
             req.onsuccess = () => resolve(req.result)
             req.onerror = () => reject(req.error)
         })
+    }
+
+    async function checkRestoreAndImport(repo) {
+        const bookId = 'restore-book'
+        const noteId = 'restore-note'
+        const noteKey = canonicalEntityKey(makeHighlightKey(noteId))
+        await db.saveBook({ id: bookId, title: 'Restore book', format: 'pdf' })
+        await db.saveHighlight({ id: noteId, bookId, text: 'Quote', note: 'Cloud text', updatedAt: 100 })
+        await db.saveCustomList({ id: 'restore-list', name: 'Remove me', createdAt: 100 })
+        const readNote = async () => (await db.getHighlightsByBook(bookId)).find(note => note.id === noteId)?.note
+        const authority = async () => fieldValues((await repo.getAllEntitiesMap()).get(noteKey), 'note')[0]?.value
+        await repo.importOperationsOnce([], 'migratedFromV2')
+        await repo.importOperationsOnce([], 'importedRemoteV2')
+        const backup = await assembleFullBackupData(db)
+        backup.highlights = [{ id: noteId, bookId, text: 'Quote', note: 'Restored text', updatedAt: 200 }]
+        backup.customLists = []
+        backup.deletedRecords.push({ id: 'restore-list', type: 'custom_list', deletedAt: Date.now() + 1000 })
+        let rejected = false
+        try {
+            await restoreFullDataBackup(backup, db, () => { throw new Error('Restore settings fixture') })
+        } catch (error) {
+            rejected = error.message === 'Restore settings fixture'
+        }
+        check(rejected && await readNote() === 'Cloud text' && await authority() === 'Cloud text', 'Failed restore escaped the journal')
+        check((await db.getAllCustomLists()).some(list => list.id === 'restore-list'), 'Failed restore removed a list')
+
+        const restored = await restoreFullDataBackup(backup, db)
+        check(restored.restoredHighlights === 1 && await readNote() === 'Restored text' && await authority() === 'Restored text',
+            'Restored note was not committed to v3 authority')
+        const core = await repo.ensureMeta()
+        const unrelated = editEntity(EMPTY_ENTITY, 'restore-peer', {
+            presence: ['put', true], coreMeta: ['put', { title: 'Unrelated book', format: 'epub' }]
+        }).state
+        const wire = await encodePack({ libraryId: core.libraryId, epoch: core.epoch, lane: 'main', streamId: 'restore-peer',
+            pubSeq: 1, stateMap: new Map([[canonicalEntityKey(makeBookKey('unrelated-book')), unrelated]]) })
+        const result = await repo.receiveVerifiedPacks([await decodePack(wire.bytes)], { ...core,
+            extraStores: db.V3_PROJECTION_STORES, projectionWriter: db.applyV3ProjectionsInTx })
+        check(result.appliedPacks === 1 && await readNote() === 'Restored text', 'Unrelated sync reverted the restored note')
+        check(!(await db.getAllCustomLists()).some(list => list.id === 'restore-list'), 'Canonical tombstone left a deleted list active')
+
+        const oldEdition = new Blob(['Earlier edition'])
+        const localEdition = new Blob(['A second edition'])
+        const firstHash = await computeContentHash(oldEdition)
+        const secondHash = await computeContentHash(localEdition)
+        const survivingId = 'same-id-other-edition'
+        const deletedId = 'same-id-same-edition'
+        await db.saveBook({ id: survivingId, title: 'Second edition', format: 'txt', documentHash: secondHash, blob: localEdition })
+        await db.saveBook({ id: deletedId, title: 'First edition', format: 'txt', documentHash: firstHash, blob: oldEdition })
+        const deletedAt = Date.now() + 1000
+        await restoreFullDataBackup({ format: 'linden-leaf-full-backup', schemaVersion: 4,
+            deletedRecords: [survivingId, deletedId].map(id => ({ id, type: 'book', documentHash: firstHash, deletedAt })) }, db)
+        check((await db.getBook(survivingId))?.documentHash === secondHash && await db.hasBookFileBlob(survivingId),
+            'A deletion record for another edition removed local metadata or its file')
+        check(!await db.getBook(deletedId) && !await db.hasBookFileBlob(deletedId),
+            'A scoped backup deletion did not remove the matching file')
+        const editions = await repo.getAllEntitiesMap()
+        check(fieldValues(editions.get(canonicalEntityKey(makeBookKey(survivingId))), 'presence').length === 1,
+            'Restoring a deletion for another edition retired the surviving sync entity')
+
+        const imported = new ImportQueue({ maxConcurrent: 1 })
+        const txt = new File(['An ordinary book.'], 'audit-import.txt', { type: 'text/plain' })
+        const [recent] = await imported.enqueueAndWait([{ file: txt, filename: txt.name, isRecentOnly: true }])
+        const [shelf] = await imported.enqueueAndWait([txt])
+        check(recent.status === 'succeeded' && shelf.status === 'succeeded' && shelf.bookId === recent.bookId &&
+            !(await db.getBook(shelf.bookId)).isRecentOnly, 'Explicit import failed to promote the recent book')
+
+        let started, finishRead
+        const reading = new Promise(resolve => { started = resolve })
+        const originalRead = platformBridge.readFileBuffer
+        platformBridge.readFileBuffer = () => {
+            started()
+            return new Promise(resolve => { finishRead = resolve })
+        }
+        try {
+            const pending = imported.enqueueAndWait([{ filePath: 'audit-cancel.txt', filename: 'audit-cancel.txt' }])
+            await reading
+            imported.cancelAll()
+            finishRead(new TextEncoder().encode('Some text.').buffer)
+            const [cancelled] = await pending
+            check(cancelled.status === 'cancelled' && cancelled.phase === 'cancelled', 'Import cancellation never reached a terminal state')
+        } finally {
+            platformBridge.readFileBuffer = originalRead
+        }
+
+        const drawer = new AnnotationsDrawerController({})
+        const source = [{ page: 0, subtype: 'ink', inkStrokes: [[[0.25, 0.5], [0.6, 0.7]]], color: '#123456', opacity: 0.6, inkWidth: 3 }]
+        const first = await drawer._importPdfEmbeddedAnnotations(bookId, {}, source)
+        const repeat = await drawer._importPdfEmbeddedAnnotations(bookId, {}, source)
+        const drawing = await db.getPdfPageDrawing(bookId, 0)
+        check(first.count === 1 && repeat.count === 0 && drawing.strokes.length === 1 && drawing.strokes[0].points[1][1] === 0.7,
+            'PDF embedded ink was not imported as an idempotent stroke')
+
+        const coreMeta = await repo.ensureMeta()
+        const inkBackup = await assembleFullBackupData(db)
+        check(inkBackup.drawings.every(d => d.inkObservation === undefined && d.syncStrokes === undefined),
+            'Backup export leaked internal Sync v3 ink metadata')
+        const page0Backup = inkBackup.drawings.find(d => d.bookId === bookId && d.pageIndex === 0)
+        check(Boolean(page0Backup), 'Backup omitted PDF drawing')
+        const page0Key = canonicalEntityKey(makePdfDrawingKey(bookId, 'default', 0))
+        page0Backup.strokes = [{ tool: 'pen', color: '#ef4444', width: 3, points: [[0.2, 0.2], [0.4, 0.4]] }]
+        page0Backup.updatedAt = Date.now() + 500
+        page0Backup.inkObservation = {
+            entityKey: page0Key,
+            libraryId: coreMeta.libraryId,
+            epoch: coreMeta.epoch,
+            sourceDrawingId: page0Backup.id,
+            observedDotsByField: { branch: [['stale-actor', 99]] },
+            syncStrokes: []
+        }
+        page0Backup.syncStrokes = []
+
+        const ghostListId = 'ghost-list'
+        const ghostTransKey = makeTranslationKey(bookId, 'v-ghost', 'p1')
+        const ghostDrawingKey = makePdfDrawingKey(bookId, 'default', 2)
+        await repo.mutate([
+            { entityKey: makeCustomListKey(ghostListId), patch: { presence: ['put', true], name: ['put', 'Ghost'], description: ['put', ''], createdAt: ['put', 1] } },
+            { entityKey: makeListMemberKey(ghostListId, bookId), patch: { presence: ['put', true], order: ['put', 0] } },
+            { entityKey: ghostTransKey, patch: {
+                variantMeta: ['put', { variantKey: 'v-ghost', chapterSourceKey: 'ch-ghost', contentHash: '', sourceHash: null, parserVersion: 1, targetLanguage: 'zh', promptVersion: 1, modelPolicy: null, totalParagraphs: 1 }],
+                machine: ['put', { translation: '译文', sourceText: 'Hello', sourceHash: '', status: 'completed', model: null, updatedAt: 1 }]
+            } },
+            { entityKey: ghostDrawingKey, patch: { branch: ['put', { strokes: [{ points: [[0.1, 0.1], [0.2, 0.2]] }], cleared: false }] } }
+        ])
+        const tombstoneNow = Date.now() + 1000
+        inkBackup.deletedRecords.push(
+            { id: 'key:alias-skip-1', type: 'book', deletedAt: tombstoneNow },
+            { id: 'docHash:sha256-skip-1', type: 'book', deletedAt: tombstoneNow },
+            { id: ghostListId, type: 'custom_list', deletedAt: tombstoneNow },
+            { id: bookId + '::ch-ghost', type: 'chapter_translation', deletedAt: tombstoneNow },
+            { id: bookId + '_page_2', type: 'pdf_drawing', deletedAt: tombstoneNow }
+        )
+
+        await restoreFullDataBackup(inkBackup, db)
+        const restoredObs = await db.observePdfPageDrawing(bookId, 0)
+        check(restoredObs.record?.inkObservation?.observedDotsByField?.branch?.[0]?.[0] !== 'stale-actor',
+            'Backup restore retained stale inkObservation')
+        await db.clearPdfPageDrawing(bookId, 0, true, Date.now(), {}, restoredObs.observation)
+        const clearedPage0 = await db.getPdfPageDrawing(bookId, 0)
+        const page0Branches = fieldValues((await repo.getAllEntitiesMap()).get(page0Key), 'branch')
+        check(clearedPage0?.cleared === true && (clearedPage0?.strokes?.length || 0) === 0 && page0Branches.length === 1,
+            'Clearing restored PDF drawing left concurrent strokes un-cleared')
+
+        const postEntities = await repo.getAllEntitiesMap()
+        check(!postEntities.has(canonicalEntityKey(makeBookKey('key:alias-skip-1'))) &&
+            !postEntities.has(canonicalEntityKey(makeBookKey('docHash:sha256-skip-1'))),
+            'Alias book tombstones created spurious book entities')
+        check(fieldValues(postEntities.get(canonicalEntityKey(makeListMemberKey(ghostListId, bookId))), 'presence').length === 0 &&
+            fieldValues(postEntities.get(canonicalEntityKey(makeCustomListKey(ghostListId))), 'presence').length === 0,
+            'Absent deleted custom_list tombstone did not retire list_member authority')
+        const transEntity = postEntities.get(canonicalEntityKey(ghostTransKey))
+        check(fieldValues(transEntity, 'machine').length === 0 && fieldValues(transEntity, 'variantMeta').length === 0,
+            'Absent deleted chapter_translation tombstone did not clear translation authority')
+        const ghostDrawBranch = fieldValues(postEntities.get(canonicalEntityKey(ghostDrawingKey)), 'branch')
+        check(ghostDrawBranch.length === 1 && ghostDrawBranch[0].value?.cleared === true && ghostDrawBranch[0].value?.strokes?.length === 0,
+            'Absent deleted pdf_drawing tombstone did not clear drawing authority')
     }
 
     async function checkInk(repo, nativeDb) {
@@ -184,6 +346,7 @@ const page = String.raw`
         check((await db.getAllHighlights())[0].note === 'editor', 'Native IndexedDB failed to roll back projection')
 
         await checkInk(repo, nativeDb)
+        await checkRestoreAndImport(repo)
 
         const previous = await repo.ensureMeta()
         const encoded = await encodeAuthoritySnapshot(await repo.snapshotAuthority())
@@ -241,7 +404,7 @@ const server = createServer(async (request, response) => {
     } else if (path === '/' || path === '/peer') {
         response.setHeader('Content-Type', 'text/html')
         response.end(path === '/' ? page : peer)
-    } else if (/^\/js\/[a-z0-9_./-]+\.js$/i.test(path)) {
+    } else if (/^\/(?:js|foliate-js-main)\/[a-z0-9_./-]+\.js$/i.test(path)) {
         try {
             response.setHeader('Content-Type', 'text/javascript')
             response.end(await readFile(new URL('..' + path, import.meta.url)))
@@ -267,10 +430,10 @@ try {
     ], { stdio: 'ignore', windowsHide: true })
     child.once('error', error => finish(error.message))
     child.once('exit', code => finish('Chromium exited before completing the test: ' + code))
-    timeout = setTimeout(() => finish('Browser IndexedDB test timed out'), 25000)
+    timeout = setTimeout(() => finish('Browser IndexedDB test timed out'), 45000)
     const verdict = await result
     assert.equal(verdict, 'PASS', verdict)
-    console.log('Real IndexedDB: v14 migration, stale edits, ink closure and ACK, Canvas alpha, atomic rollback, backup, and two-window locks passed.')
+    console.log('Real IndexedDB: migration, stale edits, ink closure and ACK, rollback, backup restore, import, and two-window locks passed.')
 } finally {
     clearTimeout(timeout)
     server.closeAllConnections()

@@ -363,7 +363,7 @@
     border: none !important;
     border-bottom: 1px solid var(--drawer-hairline) !important;
     border-radius: 0 !important;
-    display: flex !important;
+    display: flex;
     gap: 24px !important;
     box-shadow: none !important;
   }
@@ -445,11 +445,13 @@
   #panel-settings #adv-group-fonts,
   #panel-settings #adv-group-palette,
   #panel-settings #adv-group-txt-rules,
+  #panel-settings #reader-toolbar-settings-section,
   #panel-settings #ai-settings-section,
   #panel-settings #adv-group-ai,
   #panel-settings #adv-group-translation,
   #panel-settings #dict-settings-section,
   #panel-settings #adv-group-dictionary,
+  #panel-settings #adv-group-ocr,
   #panel-settings #user-profile-settings-section,
   #panel-settings #goals-settings-section,
   #panel-settings #search-settings-section,
@@ -478,14 +480,16 @@
   #adv-group-fonts { order: 19; }
   #adv-group-palette { order: 20; }
   #adv-group-txt-rules { order: 21; }
+  #reader-toolbar-settings-section { order: 22; }
 
   /* Tab 2: Voice & Assistant */
-  #adv-group-tts { order: 22; }
-  #ai-settings-section { order: 23; }
-  #adv-group-ai { order: 24; }
-  #adv-group-translation { order: 25; }
-  #dict-settings-section { order: 26; }
-  #adv-group-dictionary { order: 27; }
+  #adv-group-tts { order: 23; }
+  #ai-settings-section { order: 24; }
+  #adv-group-ai { order: 25; }
+  #adv-group-translation { order: 26; }
+  #dict-settings-section { order: 27; }
+  #adv-group-dictionary { order: 28; }
+  #adv-group-ocr { order: 29; }
 
   /* Tab 3: Global & Data */
   #language-settings-section { order: 30; }

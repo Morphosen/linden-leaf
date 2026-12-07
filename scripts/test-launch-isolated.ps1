@@ -1,3 +1,5 @@
+param([string]$CandidateExe)
+
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $testDir = if ($env:LINDEN_ISOLATED_TEST_DIR) { $env:LINDEN_ISOLATED_TEST_DIR } else { Join-Path $projectRoot ".local\test-isolated-profile" }
@@ -9,9 +11,17 @@ $env:LINDEN_APP_DATA_DIR = (Join-Path $testDir "data")
 $env:LINDEN_DISABLE_AUTO_SYNC = "1"
 $env:LINDEN_SINGLE_INSTANCE_KEY = "linden-leaf-isolated-$([System.Guid]::NewGuid().ToString('N'))"
 
-$exePath = (Resolve-Path "deliveries\windows-1.0.0-mupdf\linden-leaf.exe").Path
+$version = (Get-Content -LiteralPath (Join-Path $projectRoot 'src-tauri/tauri.conf.json') -Raw | ConvertFrom-Json).version
+if (-not $CandidateExe) {
+    $deliveryRoot = if ($env:LINDEN_DELIVERY_DIR) { $env:LINDEN_DELIVERY_DIR } else { Join-Path $projectRoot 'deliveries' }
+    $CandidateExe = Join-Path $deliveryRoot "windows-$version-mupdf/linden-leaf.exe"
+}
+$exePath = (Resolve-Path -LiteralPath $CandidateExe).Path
+if ((Get-Item -LiteralPath $exePath).VersionInfo.ProductVersion -ne $version) {
+    throw "Candidate version does not match $version at $exePath"
+}
 Write-Host "Starting candidate EXE: $exePath"
-$p = Start-Process -FilePath $exePath -PassThru
+$p = Start-Process -FilePath $exePath -PassThru -WindowStyle Hidden
 Start-Sleep -Seconds 5
 
 $proc = Get-Process -Id $p.Id -ErrorAction SilentlyContinue

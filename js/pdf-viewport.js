@@ -14,6 +14,7 @@ import {
     getHighlightStrokeHex,
 } from './highlight-palette.js'
 import { resolvePdfPageFilter } from './pdf-color-filter.js'
+import { platformBridge, safeExternalUrl } from './platformBridge.js'
 
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v))
 const sleepFrame = () => new Promise(requestAnimationFrame)
@@ -2111,6 +2112,9 @@ export class PdfViewport {
         const originY = this.driver?.kind === 'pdfjs' ? 0 : (Number(size.y0) || 0)
         for (const link of links) {
             if (!link.rect) continue
+            const pageTarget = Number.isInteger(link.page) && link.page >= 0 ? link.page : null
+            const href = pageTarget == null ? safeExternalUrl(link.uri) : null
+            if (pageTarget == null && !href) continue
             const [r0, r1, r2, r3] = link.rect
             const minX = Math.min(r0, r2), maxX = Math.max(r0, r2)
             const minY = Math.min(r1, r3), maxY = Math.max(r1, r3)
@@ -2128,27 +2132,21 @@ export class PdfViewport {
             a.style.height = `${heightNorm * 100}%`
             a.style.cursor = 'pointer'
             a.style.pointerEvents = 'auto'
-            if (link.uri) {
-                a.href = link.uri
-                a.title = link.uri
-            } else if (link.page != null) {
-                a.href = `#page=${link.page + 1}`
-                a.title = t('pdf.jumpToPage', { page: link.page + 1 })
+            if (href) {
+                a.href = href
+                a.title = href
+                a.target = '_blank'
+                a.rel = 'noopener noreferrer'
+            } else {
+                a.href = `#page=${pageTarget + 1}`
+                a.title = t('pdf.jumpToPage', { page: pageTarget + 1 })
             }
             a.addEventListener('click', e => {
                 e.preventDefault()
                 e.stopPropagation()
-                if (link.page != null) {
-                    this.scrollToPage(link.page)
-                } else if (link.uri) {
-                    if (this.options.onLinkClick) {
-                        this.options.onLinkClick(link.uri)
-                    } else if (typeof platformBridge !== 'undefined' && platformBridge.openExternal) {
-                        platformBridge.openExternal(link.uri)
-                    } else {
-                        window.open(link.uri, '_blank')
-                    }
-                }
+                if (pageTarget != null) this.scrollToPage(pageTarget)
+                else if (this.options.onLinkClick) this.options.onLinkClick(href)
+                else platformBridge.openExternal(href)
             })
             linksLayer.append(a)
         }

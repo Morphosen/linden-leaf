@@ -8,6 +8,7 @@ import { batchAddTag, batchRemoveTag, normalizeTag, resolveReadingState, getAllT
 import { resolveBookTitle, splitDisplayTitleAndSubtitle } from './book-title.js'
 import { hasReadingHistory } from './book-metadata.js'
 import { coverUrlPool } from './cover-url-pool.js'
+import { renderBookshelfTable } from './bookshelf-table-view.js'
 import { uiSymbol, escapeHTML, sanitizeSafeImageUrl, formatFileSize, DEFAULT_READER_NAME, getGreetingPeriodKey, getGreetingSubtitleIndex, renderEditorialCoverHTML } from './ui-format.js'
 import { getIntlLocale, getLocale, t, tList } from './i18n.js'
 
@@ -821,7 +822,7 @@ export class BookshelfController {
             item.classList.toggle('active', isTarget)
         })
         document.querySelectorAll('.custom-list-nav-item').forEach(item => {
-            item.classList.toggle('active', item.dataset.id === cat)
+            item.classList.toggle('active', (item.dataset.listId || item.dataset.id) === cat)
         })
 
         const returningToAllBooks = cat === 'all' && Boolean(prevCategory && prevCategory !== 'all')
@@ -2717,6 +2718,8 @@ export class BookshelfController {
             let clearBtnHtml = ''
             if (activeShelfSearch) {
                 clearBtnHtml = `<button type="button" id="btn-empty-search-fulltext" class="btn-secondary-action">${escapeHTML(t('bookshelf.emptySearchFullTextBtn', { query: activeShelfSearch }))}</button>`
+            } else if (isCustomList) {
+                clearBtnHtml = `<button type="button" id="btn-grid-empty-add-list" class="leaf-empty-primary-cta"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg><span>${escapeHTML(t('bookshelf.emptyListAddBtn'))}</span></button>`
             } else if (hasActiveOverviewFilters) {
                 clearBtnHtml = `<button type="button" id="btn-grid-empty-clear" class="btn-clear-overview-filters" style="margin-top: 14px; padding: 5px 16px; font-size: 0.82rem; cursor: pointer; border-radius: 6px; border: 1px solid var(--border-color); background: var(--bg-card); color: var(--text-main);">${escapeHTML(t('bookshelf.clearFilterConditionBtn'))}</button>`
             }
@@ -2734,6 +2737,9 @@ export class BookshelfController {
                     this.app?.search?.openCrossSearchModal?.(activeShelfSearch)
                 })
             }
+            document.getElementById('btn-grid-empty-add-list')?.addEventListener('click', () => {
+                this.openBatchAddToListModal()
+            })
             document.getElementById('btn-grid-empty-clear')?.addEventListener('click', () => {
                 this.clearOverviewFilters()
             })
@@ -3028,85 +3034,7 @@ export class BookshelfController {
     }
 
     renderBooksTable(books) {
-        this.dom.booksTableBody.innerHTML = ''
-
-        if (books.length === 0) {
-            const activeShelfSearch = (this.searchQuery && this.searchQuery.trim()) ? this.searchQuery.trim() : ''
-            const isFavView = this.shelfCategory === 'favorite'
-            const isArchivedView = this.shelfCategory === 'archived'
-            const isCustomList = this.shelfCategory && this.shelfCategory.startsWith('list_')
-            const isFinishedView = this.shelfCategory === 'finished'
-            const isOverview = this.shelfCategory === 'overview'
-            let emptyMsg = activeShelfSearch
-                ? t('bookshelf.emptySearchTitle', { query: activeShelfSearch })
-                : (isFavView ? t('bookshelf.emptyTable.fav')
-                : (isArchivedView ? t('bookshelf.emptyTable.archived')
-                : (isCustomList ? t('bookshelf.emptyTable.list')
-                : (isFinishedView ? t('bookshelf.emptyTable.finished')
-                : (isOverview ? t('bookshelf.emptyTable.overview')
-                : t('bookshelf.emptyTable.all'))))))
-            const actionBtnHtml = activeShelfSearch
-                ? `<div class="leaf-empty-state-actions"><button type="button" id="btn-empty-table-search-fulltext" class="btn-secondary-action">${escapeHTML(t('bookshelf.emptySearchFullTextBtn', { query: activeShelfSearch }))}</button></div>`
-                : ''
-            this.dom.booksTableBody.innerHTML = `<tr><td colspan="7" class="leaf-table-empty-cell"><div class="leaf-empty-state leaf-empty-state--compact"><div class="leaf-empty-state-title">${escapeHTML(emptyMsg)}</div>${activeShelfSearch ? `<p class="leaf-empty-state-sub">${escapeHTML(t('bookshelf.emptySearchSub'))}</p>` : ''}${actionBtnHtml}</div></td></tr>`
-            if (activeShelfSearch) {
-                document.getElementById('btn-empty-table-search-fulltext')?.addEventListener('click', () => {
-                    this.app?.search?.openCrossSearchModal?.(activeShelfSearch)
-                })
-            }
-            return
-        }
-
-        const tableFragment = document.createDocumentFragment()
-        const unregisterTable = coverUrlPool.registerPendingRoot(tableFragment)
-        try {
-            books.forEach(book => {
-                const row = document.createElement('tr')
-                row.className = 'leaf-table-row'
-                row.dataset.id = book.id
-                if (this.isBatchMode && this.selectedBookIds.has(book.id)) {
-                    row.classList.add('selected')
-                    row.style.background = 'var(--accent-primary-subtle, rgba(218, 119, 86, 0.1))'
-                }
-
-                const fraction = resolveBookProgressFraction(book)
-                const rawPct = fraction * 100
-                const progressPct = rawPct % 1 === 0 ? rawPct.toFixed(0) : (rawPct < 1 ? rawPct.toFixed(1) : rawPct.toFixed(0))
-                const sizeStr = formatFileSize(book.size)
-                const dateStr = book.addedAt ? new Date(book.addedAt).toLocaleDateString(getIntlLocale()) : '-'
-
-                const isCloud = !!book.isCloudOnly
-                const hasBackup = !!(book.cloudBackup?.hasBackup)
-                const cloudBadge = isCloud
-                    ? `<span style="font-size: 0.72rem; padding: 2px 6px; border-radius: 5px; background: var(--accent-primary-subtle, rgba(218, 119, 86, 0.12)); color: var(--accent-primary, #da7756); margin-right: 6px; font-weight: 500; display: inline-flex; align-items: center; gap: 3px;"><svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg>${escapeHTML(t('bookshelf.cloudPendingPull'))}</span>`
-                    : (hasBackup ? `<span style="font-size: 0.72rem; padding: 2px 6px; border-radius: 5px; background: rgba(95, 148, 83, 0.12); color: #4d7c43; margin-right: 6px; font-weight: 500; display: inline-flex; align-items: center; gap: 3px;"><svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg>${escapeHTML(t('bookshelf.tableCloudBackedUp'))}</span>` : '')
-                const cloudBtnText = isCloud
-                    ? t('bookshelf.tableCloudPull')
-                    : (hasBackup ? t('bookshelf.tableCloudBackedUp') : t('bookshelf.tableCloudBackup'))
-                const cloudBtnStyle = hasBackup ? 'color: #4d7c43; border: 1px solid rgba(95,148,83,0.28); background: rgba(95,148,83,0.08);' : 'color: var(--accent-primary, #da7756); border: 1px solid rgba(218,119,86,0.28); background: rgba(218,119,86,0.07);'
-
-                row.innerHTML = `
-                    <td class="leaf-table-cell" style="width: 40px; text-align: center;">
-                        <button class="table-fav-btn ${book.isFavorite ? 'active' : ''}" title="${escapeHTML(book.isFavorite ? t('bookshelf.favRemoveTitle') : t('bookshelf.favAddTitle'))}" style="background: none; border: none; font-size: 1.1rem; cursor: pointer; color: ${book.isFavorite ? '#f59e0b' : 'var(--text-tertiary)'};"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="m12 2.8 2.8 5.7 6.3.9-4.6 4.5 1.1 6.3-5.6-3-5.6 3 1.1-6.3L2.9 9.4l6.3-.9Z"/></svg></button>
-                    </td>
-                    <td class="leaf-table-cell font-medium" style="font-weight: 600;">${cloudBadge}${escapeHTML(resolveBookTitle(book.title, book.filename))}</td>
-                    <td class="leaf-table-cell text-muted">${escapeHTML(book.author || t('book.unknownAuthor'))}</td>
-                    <td class="leaf-table-cell text-muted">${escapeHTML((book.format || 'epub').toUpperCase())} · ${sizeStr}</td>
-                    <td class="leaf-table-cell text-muted">${progressPct}%</td>
-                    <td class="leaf-table-cell text-muted">${dateStr}</td>
-                    <td class="leaf-table-cell" style="text-align: center; white-space: nowrap;">
-                        <button class="table-cloud-btn" title="${escapeHTML(t('bookshelf.tableCloudBtnTitle'))}" style="${cloudBtnStyle} padding: 3px 8px; border-radius: 4px; font-size: 0.75rem; cursor: pointer; margin-right: 4px; display: inline-flex; align-items: center; gap: 4px;"><svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg>${escapeHTML(cloudBtnText)}</button>
-                        <button class="table-list-btn" title="${escapeHTML(t('bookshelf.tableListBtnTitle'))}" style="color: var(--brand-terracotta, #da7756); border: 1px solid rgba(218, 119, 86, 0.25); background: rgba(218, 119, 86, 0.06); padding: 3px 8px; border-radius: 4px; font-size: 0.75rem; cursor: pointer; margin-right: 4px; display: inline-flex; align-items: center; gap: 4px;"><svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>${escapeHTML(t('bookshelf.tableListBtn'))}</button>
-                        <button class="table-details-btn" title="${escapeHTML(t('bookshelf.tableDetailsBtnTitle'))}" style="color: var(--accent-primary, #da7756); border: 1px solid rgba(218, 119, 86, 0.25); background: rgba(218, 119, 86, 0.06); padding: 3px 8px; border-radius: 4px; font-size: 0.75rem; cursor: pointer; margin-right: 4px; display: inline-flex; align-items: center; gap: 4px;">${escapeHTML(t('bookshelf.tableDetailsBtn'))}</button>
-                        <button class="table-delete-btn" title="${escapeHTML(t('bookshelf.tableDeleteBtnTitle'))}" style="color: #ef4444; border: 1px solid rgba(239,68,68,0.25); background: rgba(239,68,68,0.06); padding: 3px 8px; border-radius: 4px; font-size: 0.75rem; cursor: pointer; transition: all 0.2s;">${escapeHTML(t('bookshelf.tableDeleteBtn'))}</button>
-                    </td>
-                `
-                tableFragment.appendChild(row)
-            })
-            this.dom.booksTableBody.appendChild(tableFragment)
-        } finally {
-            unregisterTable()
-        }
+        renderBookshelfTable(this, books, resolveBookProgressFraction)
     }
 
     async handleDeleteBook(book) {

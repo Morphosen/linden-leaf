@@ -466,30 +466,53 @@ class MainActivity : TauriActivity() {
     }
 
     fun launchBookPicker(callback: (List<Map<String, String>>?) -> Unit) {
-        pendingPickCallback = callback
-        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = "*/*"
-            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-            val mimeTypes = arrayOf(
-                "application/epub+zip",
-                "application/pdf",
-                "application/x-mobipocket-ebook",
-                "application/vnd.amazon.ebook",
-                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                "text/plain",
-                "text/markdown",
-                "application/x-cbz",
-                "application/octet-stream"
-            )
-            putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes)
+        runOnUiThread {
+            if (pendingPickCallback != null) {
+                callback(null)
+                return@runOnUiThread
+            }
+            pendingPickCallback = callback
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                putExtra(Intent.EXTRA_MIME_TYPES, arrayOf(
+                    "application/epub+zip",
+                    "application/pdf",
+                    "application/x-mobipocket-ebook",
+                    "application/vnd.amazon.ebook",
+                    "application/vnd.amazon.mobi8-ebook",
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    "application/x-fictionbook+xml",
+                    "application/fb2+xml",
+                    "text/plain",
+                    "text/markdown",
+                    "application/x-cbz",
+                    "application/vnd.comicbook+zip",
+                    "application/zip",
+                    "application/octet-stream"
+                ))
+            }
+            try {
+                startActivityForResult(intent, REQUEST_CODE_PICK_BOOKS)
+            } catch (e: Exception) {
+                pendingPickCallback = null
+                callback(null)
+            }
         }
-        try {
-            startActivityForResult(intent, REQUEST_CODE_PICK_BOOKS)
-        } catch (e: Exception) {
-            pendingPickCallback = null
-            callback(null)
+    }
+
+    private fun openDocumentOutput(uri: Uri): java.io.OutputStream? {
+        val truncating = try {
+            contentResolver.openOutputStream(uri, "wt")
+        } catch (_: java.io.FileNotFoundException) {
+            null
+        } catch (_: IllegalArgumentException) {
+            null
+        } catch (_: UnsupportedOperationException) {
+            null
         }
+        return truncating ?: contentResolver.openOutputStream(uri, "w")
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
@@ -508,7 +531,7 @@ class MainActivity : TauriActivity() {
                 val en = LindenNativeBridge.isEnglishLocale()
                 try {
                     source.inputStream().use { input ->
-                        val output = contentResolver.openOutputStream(uri, "wt")
+                        val output = openDocumentOutput(uri)
                             ?: error(LindenNativeBridge.l10n(en, "无法写入所选位置", "Cannot write to the selected location"))
                         output.use { input.copyTo(it, 64 * 1024) }
                     }
@@ -533,7 +556,7 @@ class MainActivity : TauriActivity() {
             bookIo.execute {
                 val en = LindenNativeBridge.isEnglishLocale()
                 try {
-                    val output = contentResolver.openOutputStream(uri, "wt")
+                    val output = openDocumentOutput(uri)
                         ?: error(LindenNativeBridge.l10n(en, "无法写入所选位置", "Cannot write to the selected location"))
                     output.use { it.write(content.toByteArray(Charsets.UTF_8)) }
                     callback?.invoke(

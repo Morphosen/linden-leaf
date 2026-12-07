@@ -30,6 +30,9 @@ class LindenPlugin(private val activity: Activity) : Plugin(activity) {
     fun resolveContentUri(invoke: Invoke) {
         try {
             val uri = invoke.getArgs().getString("uri")
+            require(Uri.parse(uri).scheme == android.content.ContentResolver.SCHEME_CONTENT) {
+                "Android document resolution requires a content URI"
+            }
             val jsonString = LindenNativeBridge.resolveContentUri(activity, uri)
             invoke.resolve(JSObject(jsonString))
         } catch (e: Exception) {
@@ -578,13 +581,18 @@ class LindenPlugin(private val activity: Activity) : Plugin(activity) {
         val main = activity as? MainActivity
         val args = invoke.getArgs()
         val locale = args.optString("locale", "")
+        val filePath = args.optString("filePath", "")
         if (main == null) {
             invoke.reject(
                 LindenNativeBridge.l10n(LindenNativeBridge.isEnglishLocale(locale), "文件导出暂不可用", "File export is unavailable")
             )
             return
         }
-        main.exportBookFile(args.getString("filePath"), args.optString("filename", "book.epub"),
+        if (filePath.isBlank()) {
+            invoke.reject(LindenNativeBridge.l10n(LindenNativeBridge.isEnglishLocale(locale), "缺少图书路径", "Missing ebook path"))
+            return
+        }
+        main.exportBookFile(filePath, args.optString("filename", "book.epub"),
             args.optBoolean("share", false), locale) { result -> invoke.resolve(JSObject(result.toString())) }
     }
 
@@ -613,10 +621,13 @@ class LindenPlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun captureReaderPage(invoke: Invoke) {
         val args = invoke.getArgs()
-        val x = args.getInt("x")
-        val y = args.getInt("y")
-        val width = args.getInt("width")
-        val height = args.getInt("height")
+        val region = try {
+            intArrayOf(args.getInt("x"), args.getInt("y"), args.getInt("width"), args.getInt("height"))
+        } catch (e: org.json.JSONException) {
+            invoke.reject("Invalid reader capture region: ${e.message}")
+            return
+        }
+        val (x, y, width, height) = region
         activity.runOnUiThread {
             val view = (activity as? MainActivity)?.currentWebView
             if (view == null || !view.isShown || view.width <= 0 || view.height <= 0 || width <= 0 || height <= 0) {

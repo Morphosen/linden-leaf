@@ -383,6 +383,7 @@ export class SyncController {
                     serverInput.value = 'https://dav.jianguoyun.com/dav/'
                 }
                 updateSyncFieldPanels(preset)
+                this.syncV3Controls?.refresh(preset).catch(error => console.warn('[Sync] Could not refresh options', error))
             })
         })
 
@@ -452,7 +453,7 @@ export class SyncController {
         // Save & Enable Button
         const btnSaveEnable = this.dom.btnSyncSaveEnable || document.getElementById('btn-sync-save-enable')
         btnSaveEnable?.addEventListener('click', async () => {
-            const saved = await this.saveSyncConfig({ enabled: true })
+            const saved = await this.saveSyncConfig({ enabled: true }, { fromForm: true })
             if (!saved) {
                 this.app.dialogs.showToast(t('syncCtrl.saveFailed'), 'error')
                 return
@@ -536,7 +537,7 @@ export class SyncController {
             if (fOauth) fOauth.style.display = (activePreset === 'onedrive' || activePreset === 'google_drive') ? 'block' : 'none'
             if (fLocal) fLocal.style.display = (activePreset === 'local_folder') ? 'block' : 'none'
         }
-        this.syncV3Controls?.refresh(c.providerType).catch(error => console.warn('[Sync] Could not load settings', error))
+        this.syncV3Controls?.refresh(activePreset).catch(error => console.warn('[Sync] Could not load settings', error))
     }
 
     refreshSyncStatusUI() {
@@ -582,10 +583,11 @@ export class SyncController {
             const timeStr = new Date(c.lastSyncTime).toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit', second: '2-digit' })
             const dateStr = new Date(c.lastSyncTime).toLocaleDateString(locale)
             const isOk = c.lastSyncStatus === 'success'
-            if (dot) dot.innerHTML = `<span class="sync-indicator-dot ${isOk ? 'online' : 'offline'}"></span>`
+            const isPending = c.lastSyncStatus === 'pending'
+            if (dot) dot.innerHTML = `<span class="sync-indicator-dot ${isOk ? 'online' : (isPending ? 'pending' : 'offline')}"></span>`
             if (title) {
-                title.innerText = isOk ? t('syncCtrl.statusHealthy') : t('syncCtrl.statusError')
-                title.style.color = isOk ? '#059669' : '#dc2626'
+                title.innerText = isOk ? t('syncCtrl.statusHealthy') : (isPending ? t('syncV3.statusPending') : t('syncCtrl.statusError'))
+                title.style.color = isOk ? '#059669' : (isPending ? 'var(--accent-text)' : '#dc2626')
             }
             if (desc) desc.innerText = t('syncCtrl.lastSyncLine', { date: dateStr, time: timeStr, summary: c.lastSyncSummary || '' })
         } else {
@@ -596,6 +598,7 @@ export class SyncController {
             }
             if (desc) desc.innerText = t('syncCtrl.neverSyncedHint')
         }
+        this.app?.appearance?.desktopSettingsPage?.refreshSyncDashboard?.()
     }
 
     getSyncConfigFromUI() {
@@ -620,17 +623,17 @@ export class SyncController {
             enabled: this.syncConfig?.enabled || false,
             serverType,
             providerType,
-            folderPath: localFolderInput?.value.trim() || this.syncConfig?.folderPath || '',
-            clientId: clientIdInput?.value.trim() || this.syncConfig?.clientId || '',
+            folderPath: localFolderInput ? localFolderInput.value.trim() : (this.syncConfig?.folderPath || ''),
+            clientId: clientIdInput ? clientIdInput.value.trim() : (this.syncConfig?.clientId || ''),
             includeUserFiles: includeUserFilesInput ? includeUserFilesInput.checked : Boolean(this.syncConfig?.includeUserFiles),
             accountId: this.syncConfig?.accountId || '',
             disableAutoSync: this.syncConfig?.disableAutoSync || false,
             hasOAuthToken: this.syncConfig?.hasOAuthToken || false,
-            serverUrl: serverInput?.value.trim() || this.syncConfig?.serverUrl || 'https://dav.jianguoyun.com/dav/',
-            username: userInput?.value.trim() || this.syncConfig?.username || '',
+            serverUrl: serverInput ? (serverInput.value.trim() || 'https://dav.jianguoyun.com/dav/') : (this.syncConfig?.serverUrl || 'https://dav.jianguoyun.com/dav/'),
+            username: userInput ? userInput.value.trim() : (this.syncConfig?.username || ''),
             password: pwdInput?.value || this.syncConfig?.password || '',
             hasPassword: this.syncConfig?.hasPassword || false,
-            remoteDir: dirInput?.value.trim() || this.syncConfig?.remoteDir || 'LindenLeaf',
+            remoteDir: dirInput ? (dirInput.value.trim() || 'LindenLeaf') : (this.syncConfig?.remoteDir || 'LindenLeaf'),
             autoSyncOnStartup: true,
             autoSyncOnBookClose: true,
             lastSyncTime: this.syncConfig?.lastSyncTime || null,
@@ -643,8 +646,29 @@ export class SyncController {
         }
     }
 
-    async saveSyncConfig(overrideConfig = null) {
-        const baseCfg = this.getSyncConfigFromUI()
+    _validateSyncDraft(draft, { isManualSync = false } = {}) {
+        const cfg = draft || {}
+        const isOAuth = cfg.providerType === 'onedrive' || cfg.providerType === 'google_drive'
+        const isLocalFolder = cfg.providerType === 'local_folder'
+        if (isOAuth) {
+            if (!cfg.clientId) {
+                this.app.dialogs.showToast(t(isManualSync ? 'syncCtrl.needOAuthClientAndAuth' : 'syncCtrl.needClientId'), 'warning')
+                return false
+            }
+        } else if (isLocalFolder) {
+            if (!cfg.folderPath) {
+                this.app.dialogs.showToast(t('syncCtrl.needLocalFolder'), 'warning')
+                return false
+            }
+        } else if (!cfg.username || (!cfg.password && !cfg.hasPassword)) {
+            this.app.dialogs.showToast(t(isManualSync ? 'syncCtrl.needWebdavBeforeSync' : 'syncCtrl.needWebdavCreds'), 'warning')
+            return false
+        }
+        return true
+    }
+
+    async saveSyncConfig(overrideConfig = null, { fromForm = overrideConfig == null } = {}) {
+        const baseCfg = fromForm ? this.getSyncConfigFromUI() : this.syncConfig
         const cfg = { ...baseCfg, ...(overrideConfig || {}) }
         if (platformBridge?.saveSyncConfig) {
             try {
@@ -686,30 +710,14 @@ export class SyncController {
     }
 
     async testSyncConnection() {
-        const saved = await this.saveSyncConfig()
+        const draft = this.getSyncConfigFromUI()
+        if (!this._validateSyncDraft(draft, { isManualSync: false })) return
+        const saved = await this.saveSyncConfig(draft, { fromForm: false })
         if (!saved) {
             this.app.dialogs.showToast(t('syncCtrl.saveBeforeTestFailed'), 'error')
             return
         }
-        const config = this.syncConfig || {}
-        const isOAuth = config.providerType === 'onedrive' || config.providerType === 'google_drive'
-        const isLocalFolder = config.providerType === 'local_folder'
-        if (isOAuth) {
-            if (!config.clientId) {
-                this.app.dialogs.showToast(t('syncCtrl.needClientId'), 'warning')
-                return
-            }
-        } else if (isLocalFolder) {
-            if (!config.folderPath) {
-                this.app.dialogs.showToast(t('syncCtrl.needLocalFolder'), 'warning')
-                return
-            }
-        } else {
-            if (!config.username || (!config.password && !config.hasPassword)) {
-                this.app.dialogs.showToast(t('syncCtrl.needWebdavCreds'), 'warning')
-                return
-            }
-        }
+        const config = this.syncConfig || draft
 
         const btnTest = this.dom.btnSyncTestConn || document.getElementById('btn-sync-test-conn')
         if (btnTest) {
@@ -770,30 +778,14 @@ export class SyncController {
     }
 
     async triggerManualSync() {
-        const saved = await this.saveSyncConfig()
+        const draft = this.getSyncConfigFromUI()
+        if (!this._validateSyncDraft(draft, { isManualSync: true })) return
+        const saved = await this.saveSyncConfig(draft, { fromForm: false })
         if (!saved) {
             this.app.dialogs.showToast(t('syncCtrl.saveBeforeSyncFailed'), 'error')
             return
         }
-        const config = this.syncConfig || {}
-        const isOAuth = config.providerType === 'onedrive' || config.providerType === 'google_drive'
-        const isLocalFolder = config.providerType === 'local_folder'
-        if (isOAuth) {
-            if (!config.clientId) {
-                this.app.dialogs.showToast(t('syncCtrl.needOAuthClientAndAuth'), 'warning')
-                return
-            }
-        } else if (isLocalFolder) {
-            if (!config.folderPath) {
-                this.app.dialogs.showToast(t('syncCtrl.needLocalFolder'), 'warning')
-                return
-            }
-        } else {
-            if (!config.username || (!config.password && !config.hasPassword)) {
-                this.app.dialogs.showToast(t('syncCtrl.needWebdavBeforeSync'), 'warning')
-                return
-            }
-        }
+        const config = this.syncConfig || draft
 
         const btnTrigger = this.dom.btnSyncTriggerNow || document.getElementById('btn-sync-trigger-now')
         if (btnTrigger) {
@@ -833,7 +825,6 @@ export class SyncController {
                 this.app.dialogs.showToast(t('syncV3.busy'), 'info')
                 return
             }
-            if (res.deferred) this.app.dialogs.showToast(t('syncV3.pendingSync'), 'info')
 
             this._lastSyncedUsername = config.username
             this._lastSyncedRemoteDir = config.remoteDir
@@ -847,25 +838,33 @@ export class SyncController {
             if (stats.highlightsAdded) summaryParts.push(t('syncCtrl.statHighlights', { count: stats.highlightsAdded }))
             if (stats.sessionsAdded) summaryParts.push(t('syncCtrl.statSessions', { count: stats.sessionsAdded }))
             if (stats.listsAdded) summaryParts.push(t('syncCtrl.statLists', { count: stats.listsAdded }))
-            const summaryStr = summaryParts.length > 0 ? `(${summaryParts.join(t('syncCtrl.statComma'))})` : t('syncCtrl.statAligned')
+            const isDeferred = Boolean(res.deferred)
+            const summaryStr = isDeferred
+                ? (summaryParts.length > 0 ? `${t('syncV3.pendingSync')} (${summaryParts.join(t('syncCtrl.statComma'))})` : t('syncV3.pendingSync'))
+                : (summaryParts.length > 0 ? `(${summaryParts.join(t('syncCtrl.statComma'))})` : t('syncCtrl.statAligned'))
 
             const syncTime = Date.now()
+            const syncStatus = isDeferred ? 'pending' : 'success'
             this.syncConfig.lastSyncTime = syncTime
             this.syncConfig.lastSyncedEndpoint = endpointIdentity
-            this.syncConfig.lastSyncStatus = 'success'
+            this.syncConfig.lastSyncStatus = syncStatus
             this.syncConfig.lastSyncSummary = summaryStr
             await this.saveSyncConfig({
                 lastSyncTime: syncTime,
                 lastSyncedEndpoint: endpointIdentity,
-                lastSyncStatus: 'success',
+                lastSyncStatus: syncStatus,
                 lastSyncSummary: summaryStr
             })
             this.refreshSyncStatusUI()
 
-            const successMsg = isFirstSyncForEndpoint
-                ? t('syncCtrl.firstSyncDone', { summary: summaryStr })
-                : t('syncCtrl.syncSuccess', { summary: summaryStr })
-            this.app.dialogs.showToast(successMsg, 'cloud')
+            if (isDeferred) {
+                this.app.dialogs.showToast(t('syncV3.pendingSync'), 'info')
+            } else {
+                const successMsg = isFirstSyncForEndpoint
+                    ? t('syncCtrl.firstSyncDone', { summary: summaryStr })
+                    : t('syncCtrl.syncSuccess', { summary: summaryStr })
+                this.app.dialogs.showToast(successMsg, 'cloud')
+            }
             await this.app.bookshelf.renderCustomListsSidebar()
             await this.app.bookshelf.refreshBookshelf()
             if (this.app.bookshelf.shelfCategory === 'stats') {
@@ -949,13 +948,17 @@ export class SyncController {
             const res = await syncEngine.executeSyncLifecycle(config, { provider, hotOnly, bookGen })
             if (!res.success) return
             const syncTime = Date.now()
+            const syncStatus = res.deferred ? 'pending' : 'success'
+            const syncSummary = res.deferred ? t('syncV3.pendingSync') : this.syncConfig.lastSyncSummary
             this.syncConfig.lastSyncTime = syncTime
             this.syncConfig.lastSyncedEndpoint = endpointIdentity
-            this.syncConfig.lastSyncStatus = 'success'
+            this.syncConfig.lastSyncStatus = syncStatus
+            if (res.deferred) this.syncConfig.lastSyncSummary = syncSummary
             await this.saveSyncConfig({
                 lastSyncTime: syncTime,
                 lastSyncedEndpoint: endpointIdentity,
-                lastSyncStatus: 'success'
+                lastSyncStatus: syncStatus,
+                ...(res.deferred ? { lastSyncSummary: syncSummary } : {})
             })
             this.refreshSyncStatusUI()
             console.log('[CloudSync] Silent background sync completed successfully:', res?.stats)
@@ -1039,11 +1042,12 @@ export class SyncController {
         return { shouldProceed: true, endpointIdentity }
     }
 
-    async handleOAuthCallback(providerType, code, codeVerifier, nonce, includeUserFiles = false) {
+    async handleOAuthCallback(providerType, code, codeVerifier, nonce, includeUserFiles = false, authorization = {}) {
         const normalizedType = providerType === 'googledrive' ? 'google_drive' : providerType
         const { getStorageProvider } = await import('./storage-providers.js')
         const provider = getStorageProvider(normalizedType, {
             ...(this.syncConfig || {}),
+            ...authorization,
             providerType: normalizedType,
             accountId: ''
         })
@@ -1053,13 +1057,15 @@ export class SyncController {
                 const resolvedAccountId = res.accountId || provider.accountId
                 if (!resolvedAccountId) throw new Error(t('syncCtrl.oauthNoSubject'))
                 const updatedCfg = {
-                    ...this.syncConfig,
+                    ...authorization,
+                    serverType: normalizedType,
                     providerType: normalizedType,
+                    includeUserFiles,
                     accountId: resolvedAccountId,
                     hasOAuthToken: true
                 }
-                this.syncConfig = updatedCfg
-                await this.saveSyncConfig(updatedCfg)
+                if (!await this.saveSyncConfig(updatedCfg)) throw new Error(t('syncCtrl.saveFailed'))
+                this.renderSyncUI()
                 this.app.dialogs.showToast(t('syncCtrl.oauthSuccess'), 'cloud')
             }
             return res
@@ -1068,41 +1074,46 @@ export class SyncController {
     }
 
     async handleOAuthLogin() {
+        let pendingSession = null
         try {
             if (this._pendingOAuth) { this.app.dialogs.showToast(t('syncCtrl.oauthInProgress'), 'warning'); return }
-            const providerType = this.syncConfig?.providerType || document.querySelector('.btn-sync-preset.active')?.dataset.preset || document.getElementById('sync-provider-select')?.value
+            const activePreset = typeof document !== 'undefined'
+                ? document.querySelector('.btn-sync-preset.active')?.dataset.preset
+                : null
+            const providerType = activePreset || this.syncConfig?.providerType
             if (providerType !== 'onedrive' && providerType !== 'googledrive' && providerType !== 'google_drive') {
                 this.app.dialogs.showToast(t('syncCtrl.selectCloudProvider'))
                 return
             }
-            const clientId = this.syncConfig?.clientId || document.getElementById('sync-input-client-id')?.value?.trim()
+            const clientIdInput = typeof document !== 'undefined'
+                ? document.getElementById('sync-input-client-id')
+                : null
+            const clientId = clientIdInput
+                ? clientIdInput.value.trim()
+                : (this.syncConfig?.clientId?.trim() || '')
             if (!clientId) {
                 this.app.dialogs.showToast(t('syncCtrl.needClientId'), 'warning')
                 return
             }
-            const filesInput = document.getElementById('sync-oauth-include-user-files')
+            const filesInput = typeof document !== 'undefined'
+                ? document.getElementById('sync-oauth-include-user-files')
+                : null
             const includeUserFiles = filesInput ? filesInput.checked : Boolean(this.syncConfig?.includeUserFiles)
-            const config = {
-                ...(this.syncConfig || {}),
-                providerType,
-                clientId,
-                includeUserFiles
+            const authorization = { clientId, includeUserFiles }
+            pendingSession = {
+                createdAt: Date.now(),
+                abortController: new AbortController(),
+                consumed: false
             }
-            if (this.dom && typeof this.saveSyncConfig === 'function') {
-                await this.saveSyncConfig(config)
-            }
+            this._pendingOAuth = pendingSession
             const { getStorageProvider } = await import('./storage-providers.js')
-            const provider = getStorageProvider(providerType, this.syncConfig || config)
+            const provider = getStorageProvider(providerType, { ...authorization })
             if (typeof provider?.startOAuthLogin === 'function') {
                 const login = await provider.startOAuthLogin('http://localhost:18520/callback', { includeUserFiles })
-                const pendingSession = {
-                    providerType,
-                    ...login,
-                    createdAt: Date.now(),
-                    abortController: new AbortController(),
-                    consumed: false
+                if (pendingSession.cancelled) {
+                    this._pendingOAuth = null
+                    return
                 }
-                this._pendingOAuth = pendingSession
                 const cancelButton = document.getElementById('btn-oauth-cancel')
                 if (cancelButton) cancelButton.style.display = ''
 
@@ -1161,7 +1172,8 @@ export class SyncController {
                         if (typeof cbRes?.code === 'string' && cbRes.code.length > 0) {
                             activePending.consumed = true
                             if (cancelButton) cancelButton.style.display = 'none'
-                            return await this.handleOAuthCallback(providerType, cbRes.code, login.codeVerifier, login.nonce, includeUserFiles)
+                            return await this.handleOAuthCallback(providerType, cbRes.code, login.codeVerifier,
+                                login.nonce, includeUserFiles, authorization)
                         }
                         return { success: false, error: 'Missing OAuth authorization code' }
                     }).catch((cbErr) => {
@@ -1176,10 +1188,12 @@ export class SyncController {
                     if (cancelButton) cancelButton.style.display = 'none'
                     throw new Error(t('syncCtrl.oauthNoLocalCallback'))
                 }
-            }
+            } else this._pendingOAuth = null
         } catch (err) {
-            this._pendingOAuth?.abortController?.abort()
-            this._pendingOAuth = null
+            if (this._pendingOAuth === pendingSession) {
+                pendingSession?.abortController.abort()
+                this._pendingOAuth = null
+            }
             const cancelButton = document.getElementById('btn-oauth-cancel')
             if (cancelButton?.style) cancelButton.style.display = 'none'
             this.app.dialogs.showToast(t('syncCtrl.oauthStartFailed', { error: err.message }))

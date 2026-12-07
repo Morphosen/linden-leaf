@@ -30,6 +30,12 @@ allprojects {
     }
 }
 
+subprojects {
+    if (name == "tauri-android") {
+        layout.buildDirectory.set(rootProject.layout.buildDirectory.dir("tauri-android"))
+    }
+}
+
 tasks.register("clean").configure {
     delete("build")
 }

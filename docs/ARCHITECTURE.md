@@ -1,6 +1,6 @@
 # Linden Leaf：模块职责与验证入口
 
-当前源码版本为 1.2.0，原生目标包括 Windows x64 与 Android arm64。Windows 的 PDF 主路径使用 Tauri + MuPDF，支持可选的双页多线程渲染，PDF.js 提供备用后端。Android 可在默认 PDF.js 和 MuPDF 之间切换。流式电子书由 Foliate 打开，`app.js` 负责界面编排。
+当前源码版本为 1.0.0，原生目标包括 Windows x64 与 Android arm64。Windows 的 PDF 主路径使用 Tauri + MuPDF，支持可选的双页多线程渲染，PDF.js 提供备用后端。Android 可在默认 PDF.js 和 MuPDF 之间切换。流式电子书由 Foliate 打开，`app.js` 负责界面编排。
 
 ## 桌面搜索、书源和离线 Web
 
@@ -83,7 +83,7 @@ App 保留既有模块确实使用的公共方法转发及少量状态访问器�
 在仓库根目录执行，先做与修改相关的检查；变更数据契约或公共生命周期时再跑全量回归。
 
 ```powershell
-# 一键运行全部 17 项前端语法、结构、契约、双语、安全、OCR 版面与回归验证套件
+# 一键运行全部 24 项前端语法、结构、契约、双语、安全、OCR 版面与回归验证套件
 npm run verify
 
 # 或按需单独执行各单项脚本

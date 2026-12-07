@@ -67,11 +67,6 @@ export function isLocaleChosen() {
     return normalizeLocale(readStorage(LOCALE_STORAGE_KEY)) !== null
 }
 
-export function shouldShowPreOnboardingLocaleGate() {
-    if (isLocaleChosen()) return false
-    return readStorage(USER_INIT_STORAGE_KEY) !== 'true'
-}
-
 export function resolveInitialLocale() {
     const stored = normalizeLocale(readStorage(LOCALE_STORAGE_KEY))
     if (stored) return stored
@@ -79,6 +74,14 @@ export function resolveInitialLocale() {
         return 'zh-CN'
     }
     return detectPreferredLocale()
+}
+
+export async function initializeFirstLocale(readInstallerLocale) {
+    if (isLocaleChosen() || readStorage(USER_INIT_STORAGE_KEY) === 'true') return resolveInitialLocale()
+    let installed = null
+    try { installed = normalizeLocale(await readInstallerLocale?.()) } catch (_) {}
+    const locale = normalizeLocale(readStorage(LOCALE_STORAGE_KEY)) || installed || detectPreferredLocale()
+    return setLocale(locale, { persist: true, broadcast: false, applyDom: false })
 }
 
 let currentLocale = resolveInitialLocale()

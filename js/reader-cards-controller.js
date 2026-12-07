@@ -1,8 +1,8 @@
 import { DomEvents } from './dom-events.js'
-import { t } from './i18n.js'
+import { t, isEnglish } from './i18n.js'
 import { createReferenceSnapshot } from './ai-context.js'
 import * as db from './db.js'
-import { quoteCard, THEMES } from './quote-card.js'
+import { quoteCard, THEMES, FONT_STYLES } from './quote-card.js'
 import { performWebSearch } from './search-config.js'
 import { isAiReady, getAiConfig, getAiApiKey, requestAiCompletion, createTranslationPrompt, createExplainPrompt, createQuestionPrompt, renderSafeMarkdown, SYSTEM_PROMPTS } from './reading-ai-assistant.js'
 import { resolveExcerptSource } from './excerpt-source-resolver.js'
@@ -1007,6 +1007,7 @@ export class ReaderCardsController {
             bookTitle,
             author,
             quoteText: cleanedText,
+            noteText: customBookInfo?.noteText || '',
             chapterTitle: resolvedChapter,
             locationInfo: resolvedLocation,
             userName: this.dom.quoteUserNameInput?.value || DEFAULT_READER_NAME
@@ -1100,6 +1101,46 @@ export class ReaderCardsController {
             })
             this.dom.quoteThemePicker.appendChild(btn)
         })
+
+        const hostGroup = this.dom.quoteThemePicker.closest('.control-group')
+        if (hostGroup?.parentNode) {
+            let fontGroup = document.getElementById('quote-font-picker-group')
+            if (!fontGroup) {
+                fontGroup = document.createElement('div')
+                fontGroup.id = 'quote-font-picker-group'
+                fontGroup.className = 'control-group'
+                hostGroup.before(fontGroup)
+            }
+            const noteToggleHtml = quoteCard.noteText
+                ? `<button type="button" id="btn-quote-toggle-note" class="quote-font-pill quote-note-pill${quoteCard.includeNote ? ' active' : ''}" aria-pressed="${quoteCard.includeNote ? 'true' : 'false'}">${escapeHTML(isEnglish() ? 'Include Note' : '附带想法')}</button>`
+                : ''
+            fontGroup.innerHTML = `
+                <label class="control-label">${escapeHTML(isEnglish() ? 'Typography' : '字体风格')}</label>
+                <div class="quote-font-picker" id="quote-font-picker">
+                    ${FONT_STYLES.map(f => `<button type="button" class="quote-font-pill${f.id === quoteCard.currentFontId ? ' active' : ''}" data-quote-font="${f.id}" aria-pressed="${f.id === quoteCard.currentFontId ? 'true' : 'false'}" style="font-family:${f.family}">${escapeHTML(f.name)}</button>`).join('')}
+                    ${noteToggleHtml}
+                </div>
+            `
+            fontGroup.querySelectorAll('[data-quote-font]').forEach(btn => {
+                btn.addEventListener('click', async () => {
+                    fontGroup.querySelectorAll('[data-quote-font]').forEach(b => {
+                        b.classList.remove('active')
+                        b.setAttribute('aria-pressed', 'false')
+                    })
+                    btn.classList.add('active')
+                    btn.setAttribute('aria-pressed', 'true')
+                    quoteCard.setFont(btn.dataset.quoteFont)
+                    await this.updateQuoteCardPreview()
+                })
+            })
+            fontGroup.querySelector('#btn-quote-toggle-note')?.addEventListener('click', async (e) => {
+                const next = !quoteCard.includeNote
+                quoteCard.setIncludeNote(next)
+                e.currentTarget.classList.toggle('active', next)
+                e.currentTarget.setAttribute('aria-pressed', next ? 'true' : 'false')
+                await this.updateQuoteCardPreview()
+            })
+        }
     }
 
     async updateQuoteCardPreview(immediate = true) {

@@ -1,0 +1,541 @@
+/* Sync v3 Options, Dialogs, and Note Conflict Panel — Paper, Ink, Bookmark & Seal */
+
+#modal-webdav-sync .btn-secondary-action[hidden],
+#modal-webdav-sync .btn-primary-action[hidden],
+.btn-secondary-action[hidden],
+.btn-primary-action[hidden] {
+    display: none;
+}
+
+/* Cross-viewport Sync details (consistent on both mobile and desktop) */
+#modal-webdav-sync details.sync-help,
+#modal-webdav-sync details.sync-v3-options {
+    margin-top: 12px;
+    font-size: 12.5px;
+    color: var(--ink-muted);
+}
+
+#modal-webdav-sync details.sync-v3-options {
+    padding-top: 12px;
+    border-top: 1px solid var(--line-soft);
+}
+
+#modal-webdav-sync details.sync-help > summary,
+#modal-webdav-sync details.sync-v3-options > summary {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    list-style: none;
+    cursor: pointer;
+    color: var(--text-main);
+    font-size: 12.5px;
+    font-weight: 600;
+    user-select: none;
+}
+
+#modal-webdav-sync details.sync-help > summary::-webkit-details-marker,
+#modal-webdav-sync details.sync-v3-options > summary::-webkit-details-marker {
+    display: none;
+}
+
+#modal-webdav-sync details.sync-help > summary::before,
+#modal-webdav-sync details.sync-v3-options > summary::before {
+    content: '›';
+    display: inline-block;
+    font-size: 14px;
+    line-height: 1;
+    color: var(--ink-muted);
+    transition: transform var(--dur-fast, 120ms) ease;
+}
+
+#modal-webdav-sync details.sync-help[open] > summary::before,
+#modal-webdav-sync details.sync-v3-options[open] > summary::before {
+    transform: rotate(90deg);
+}
+
+#modal-webdav-sync details.sync-help > p {
+    margin: 6px 0 0 12px;
+    line-height: 1.6;
+}
+
+#modal-webdav-sync .sync-v3-options-body {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding-top: 10px;
+}
+
+#modal-webdav-sync .sync-v3-immediate-note {
+    margin: 0;
+    font-size: 11.5px;
+    line-height: 1.5;
+    color: var(--ink-muted);
+}
+
+#modal-webdav-sync .sync-v3-check-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+#modal-webdav-sync .sync-v3-check-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12.5px;
+    color: var(--text-main);
+    line-height: 1.45;
+    cursor: pointer;
+}
+
+#modal-webdav-sync .sync-v3-check-item input[type="checkbox"] {
+    width: 15px;
+    height: 15px;
+    flex-shrink: 0;
+    accent-color: var(--accent-primary, #da7756);
+    cursor: pointer;
+}
+
+#modal-webdav-sync .sync-v3-check-item:has(input:disabled) {
+    opacity: 0.52;
+    color: var(--ink-muted);
+    cursor: not-allowed;
+}
+
+#modal-webdav-sync .sync-v3-check-item input:disabled {
+    cursor: not-allowed;
+}
+
+#modal-webdav-sync .sync-v3-field-group {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+#modal-webdav-sync .sync-v3-select {
+    width: 100%;
+    min-height: 36px;
+    padding: 6px 30px 6px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--line-soft);
+    background-color: var(--paper-sunken);
+    background-image: linear-gradient(45deg, transparent 50%, var(--ink-muted) 50%),
+                      linear-gradient(135deg, var(--ink-muted) 50%, transparent 50%);
+    background-position: calc(100% - 15px) 50%, calc(100% - 10px) 50%;
+    background-size: 5px 5px, 5px 5px;
+    background-repeat: no-repeat;
+    color: var(--text-main);
+    font-family: var(--font-ui);
+    font-size: 12.5px;
+    line-height: 1.4;
+    -webkit-appearance: none;
+    appearance: none;
+    cursor: pointer;
+    transition: border-color var(--dur-fast, 120ms) ease, background-color var(--dur-fast, 120ms) ease, box-shadow var(--dur-fast, 120ms) ease;
+}
+
+#modal-webdav-sync .sync-v3-select:hover {
+    border-color: color-mix(in srgb, var(--line-strong) 45%, var(--line-soft));
+}
+
+#modal-webdav-sync .sync-v3-select:focus,
+#modal-webdav-sync .sync-v3-select:focus-visible {
+    outline: 1px solid transparent;
+    background-color: var(--paper-raised);
+    border-color: var(--line-strong);
+    box-shadow: var(--shadow-lift);
+}
+
+#modal-webdav-sync .sync-v3-field-help {
+    margin: 0;
+    font-size: 11.5px;
+    line-height: 1.5;
+    color: var(--ink-muted);
+}
+
+#modal-webdav-sync .sync-v3-action-groups {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding-top: 2px;
+}
+
+#modal-webdav-sync .sync-v3-action-group {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+#modal-webdav-sync .sync-v3-group-label {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--ink-muted);
+}
+
+#modal-webdav-sync .sync-v3-action-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+#modal-webdav-sync .sync-v3-action-row .btn-secondary-action {
+    min-height: 32px;
+    padding: 5px 11px;
+    font-size: 12px;
+    border-radius: 7px;
+}
+
+#modal-webdav-sync .sync-v3-file-input {
+    display: none;
+}
+
+#modal-webdav-sync .sync-v3-action-group--danger {
+    padding-top: 8px;
+    border-top: 1px dashed var(--line-soft);
+}
+
+#modal-webdav-sync .sync-v3-danger-btn {
+    background: transparent;
+    border-color: var(--line-soft);
+    color: var(--ink-muted);
+}
+
+#modal-webdav-sync .sync-v3-danger-btn:hover,
+#modal-webdav-sync .sync-v3-danger-btn:focus-visible {
+    color: var(--danger);
+    border-color: color-mix(in srgb, var(--danger) 45%, var(--line-soft));
+    background: var(--danger-soft);
+}
+
+#modal-webdav-sync .sync-v3-options :is(button, summary, input[type="checkbox"]):focus-visible {
+    outline: 2px solid var(--line-strong);
+    outline-offset: 2px;
+}
+
+/* Sync status pending indicator */
+.sync-indicator-dot.pending {
+    background: var(--accent-primary, #da7756);
+    box-shadow: 0 0 0 3px var(--accent-soft, rgba(218, 119, 86, 0.14));
+}
+
+/* Sync v3 Modal Dialogs (Conflicts & Local Backups) */
+.sync-v3-dialog {
+    box-sizing: border-box;
+    width: min(38rem, calc(100vw - 2rem));
+    max-height: min(82dvh, calc(100dvh - 2rem));
+    margin: auto;
+    padding: 0;
+    border: 1px solid var(--line-soft);
+    border-radius: 14px;
+    background: var(--paper-raised);
+    color: var(--text-main);
+    box-shadow: var(--shadow-lg);
+    font: 400 0.86rem/1.5 var(--font-ui);
+    overscroll-behavior: contain;
+}
+
+.sync-v3-dialog[open] {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}
+
+.sync-v3-dialog::backdrop {
+    background: rgb(17 17 16 / 44%);
+}
+
+.sync-v3-dialog-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 16px 20px 12px;
+    border-bottom: 1px solid var(--line-soft);
+    flex-shrink: 0;
+}
+
+.sync-v3-dialog-title {
+    margin: 0;
+    font: 600 1.12rem/1.3 var(--font-serif);
+    letter-spacing: -0.01em;
+    color: var(--text-main);
+}
+
+.sync-v3-dialog-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 14px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.sync-v3-dialog-desc {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.55;
+    color: var(--ink-muted);
+}
+
+.sync-v3-choice-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.sync-v3-choice-card {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 12px 14px;
+    border: 1px solid var(--line-soft);
+    border-radius: 10px;
+    background: var(--paper-sunken);
+    transition: border-color var(--dur-fast, 120ms) ease;
+}
+
+.sync-v3-choice-card:hover {
+    border-color: color-mix(in srgb, var(--line-strong) 45%, var(--line-soft));
+}
+
+.sync-v3-choice-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+}
+
+.sync-v3-choice-info {
+    min-width: 0;
+    flex: 1 1 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.sync-v3-choice-title {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--text-main);
+    overflow-wrap: anywhere;
+}
+
+.sync-v3-choice-meta {
+    font-size: 12px;
+    color: var(--ink-muted);
+    overflow-wrap: anywhere;
+}
+
+.sync-v3-choice-btn {
+    flex-shrink: 0;
+    min-height: 30px;
+    padding: 4px 11px;
+    font-size: 12px;
+    border-radius: 7px;
+}
+
+.sync-v3-choice-preview {
+    margin: 0;
+    padding: 9px 11px;
+    border: 1px solid var(--line-soft);
+    border-radius: 7px;
+    background: var(--paper-raised);
+    color: var(--text-main);
+    font-family: var(--font-ui);
+    font-size: 12.5px;
+    line-height: 1.55;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 9rem;
+    overflow-y: auto;
+}
+
+.sync-v3-dialog-footer {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    padding: 12px 20px 16px;
+    border-top: 1px solid var(--line-soft);
+    flex-shrink: 0;
+}
+
+.sync-v3-dialog-footer .btn-secondary-action {
+    min-height: 34px;
+    padding: 5px 14px;
+    font-size: 12.5px;
+    border-radius: 7px;
+}
+
+.sync-v3-dialog:focus {
+    outline: none;
+}
+
+.sync-v3-dialog button:focus-visible {
+    outline: 2px solid var(--line-strong);
+    outline-offset: 2px;
+}
+
+/* Note Composer Concurrent Versions (Desktop, Sidebar, and Mobile Sheet) */
+.reader-note-composer-card {
+    max-height: calc(100dvh - 36px);
+}
+
+.reader-note-composer-card .note-composer-header,
+.reader-note-composer-card .note-composer-quote-wrap,
+.reader-note-composer-card .note-composer-colors,
+.reader-note-composer-card .note-composer-footer {
+    flex-shrink: 0;
+}
+
+.note-composer-alternatives {
+    margin: 8px 12px 0;
+    border: 1px solid var(--line-soft);
+    border-radius: 8px;
+    background: var(--paper-sunken);
+    flex: 0 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}
+
+.sidebar-inline-note-composer .note-composer-alternatives {
+    margin: 0;
+}
+
+.note-composer-alternatives > summary {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 7px 10px;
+    list-style: none;
+    cursor: pointer;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-main);
+    user-select: none;
+    flex-shrink: 0;
+}
+
+.note-composer-alternatives > summary::-webkit-details-marker {
+    display: none;
+}
+
+.note-composer-alternatives > summary::before {
+    content: '›';
+    display: inline-block;
+    font-size: 13px;
+    line-height: 1;
+    color: var(--ink-muted);
+    transition: transform var(--dur-fast, 120ms) ease;
+}
+
+.note-composer-alternatives[open] > summary::before {
+    transform: rotate(90deg);
+}
+
+.note-composer-alt-restore {
+    margin-inline-start: auto;
+    padding: 2px 7px;
+    border: 1px solid var(--line-soft);
+    border-radius: 5px;
+    background: var(--paper-raised);
+    color: var(--accent-text);
+    font-family: var(--font-ui);
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+}
+
+.note-composer-alt-restore[hidden] {
+    display: none;
+}
+
+.note-composer-alt-list {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    padding: 0 10px 9px;
+    max-height: 152px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+}
+
+.note-composer-alt-item {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px 10px;
+    border: 1px solid var(--line-soft);
+    border-radius: 7px;
+    background: var(--paper-raised);
+}
+
+.note-composer-alt-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.note-composer-alt-label {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--ink-muted);
+}
+
+.note-composer-alt-use {
+    min-height: 26px;
+    padding: 3px 9px;
+    font-size: 11.5px;
+    border-radius: 6px;
+}
+
+.note-composer-alt-text {
+    margin: 0;
+    font-family: var(--font-ui);
+    font-size: 12.5px;
+    line-height: 1.5;
+    color: var(--text-main);
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 5.5rem;
+    overflow-y: auto;
+}
+
+html.is-mobile-viewport .reader-note-composer-card .note-composer-alternatives {
+    margin: 6px 16px 4px;
+}
+
+html.is-mobile-viewport .reader-note-composer-card:has(.note-composer-alternatives[open]) {
+    max-height: min(68dvh, calc(100dvh - var(--safe-top, 0px) - var(--ime-bottom, 0px) - 56px));
+}
+
+html.is-mobile-viewport .reader-note-composer-card .note-composer-alt-list {
+    max-height: 148px;
+}
+
+html.is-mobile-viewport .reader-note-composer-card:has(.note-composer-alternatives) .note-composer-textarea {
+    min-height: 64px;
+    flex: 1 1 auto;
+}
+
+@media (max-width: 520px) {
+    .sync-v3-dialog-header,
+    .sync-v3-dialog-body,
+    .sync-v3-dialog-footer {
+        padding-inline: 14px;
+    }
+
+    .sync-v3-choice-head {
+        flex-direction: column;
+        align-items: stretch;
+    }
+
+    .sync-v3-choice-btn {
+        align-self: flex-start;
+    }
+}
