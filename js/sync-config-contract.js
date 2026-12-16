@@ -28,6 +28,75 @@ export const SYNC_STORAGE_KEYS = Object.freeze({
     legacyAdvancedConfig: 'linden_advanced_settings',
 })
 
+export function getSyncStatusSummary(config = {}) {
+    const { lastSyncStatus, lastSyncTime, lastCompleteSyncAt, lastAttemptAt } = config
+    const completeAt = lastCompleteSyncAt || (lastSyncStatus === 'success' ? lastSyncTime : null)
+    const attemptAt = lastAttemptAt || lastSyncTime || null
+    let state = config.syncState
+    if (!state) {
+        if (lastSyncStatus === 'error') state = 'error'
+        else if (lastSyncStatus === 'pending' || lastSyncStatus === 'partial') state = 'partial'
+        else if (completeAt) state = 'synced'
+    }
+    return { state, completeAt, attemptAt }
+}
+
+export function computeSyncOutcomePatch(currentConfig, result, {
+    endpointIdentity = null,
+    summaryStr = '',
+    partialFallback = '',
+    now = Date.now(),
+    isError = false,
+    errorMessage = ''
+} = {}) {
+    if (isError) {
+        return {
+            syncState: 'error',
+            lastAttemptAt: now,
+            lastSyncStatus: 'error',
+            lastSyncSummary: errorMessage
+        }
+    }
+    if (result && result.cold === false) {
+        return {
+            lastAttemptAt: now,
+            ...(summaryStr ? { lastSyncSummary: summaryStr } : {})
+        }
+    }
+    const isPartial = Boolean(
+        !result ||
+        result.complete === false ||
+        result.status === 'partial' ||
+        result.deferred ||
+        (result.remainingDirty || 0) > 0 ||
+        (result.remainingPending || 0) > 0 ||
+        (result.missingAssets || 0) > 0 ||
+        (result.deferredInk || 0) > 0 ||
+        (result.pendingBookUploads || 0) > 0 ||
+        (result.failedBookUploads || 0) > 0 ||
+        (result.activeQuarantinedStreams?.length || 0) > 0
+    )
+    if (isPartial) {
+        const resolvedSummary = summaryStr || partialFallback
+        return {
+            syncState: 'partial',
+            lastAttemptAt: now,
+            lastSyncStatus: 'partial',
+            lastSyncSummary: resolvedSummary
+        }
+    }
+    const resolvedEndpoint = endpointIdentity || currentConfig?.lastSyncedEndpoint || null
+    return {
+        syncState: 'synced',
+        lastAttemptAt: now,
+        lastCompleteSyncAt: now,
+        lastSyncTime: now,
+        lastSyncedEndpoint: resolvedEndpoint,
+        lastSyncStatus: 'success',
+        lastSyncSummary: summaryStr
+    }
+}
+
 /**
  * Return a shallow clone of config/settings with all secret/local-only keys removed.
  */

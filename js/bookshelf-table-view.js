@@ -210,13 +210,14 @@ export function renderBookshelfTable(controller, books, resolveProgressFraction)
         const displayAuthor = book.author || t('book.unknownAuthor')
 
         const isCloud = !!book.isCloudOnly
+        const isCatalogOnly = isCloud && (book.availabilityState === 'catalog_only' || (!book.syncAsset?.chunks?.length && !book.cloudBackup?.hasBackup))
         const hasBackup = !!(book.cloudBackup?.hasBackup)
         const cloudBadge = isCloud
-            ? `<span class="table-cloud-pill is-pending"><svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg>${escapeHTML(t('bookshelf.cloudPendingPull'))}</span>`
+            ? `<span class="table-cloud-pill is-pending"><svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg>${escapeHTML(isCatalogOnly ? t('bookshelf.cloudCatalogOnly') : t('bookshelf.cloudPendingPull'))}</span>`
             : (hasBackup ? `<span class="table-cloud-pill is-backed-up"><svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg>${escapeHTML(t('bookshelf.tableCloudBackedUp'))}</span>` : '')
-        const cloudBtnText = isCloud
-            ? t('bookshelf.tableCloudPull')
-            : (hasBackup ? t('bookshelf.tableCloudBackedUp') : t('bookshelf.tableCloudBackup'))
+        const cloudBtnText = isCatalogOnly
+            ? t('bookshelf.cloudCatalogOnly')
+            : (isCloud ? t('bookshelf.tableCloudPull') : (hasBackup ? t('bookshelf.tableCloudBackedUp') : t('bookshelf.tableCloudBackup')))
 
         row.innerHTML = `
             <td class="leaf-table-cell leaf-table-col-fav">

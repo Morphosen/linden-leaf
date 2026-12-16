@@ -1,5 +1,5 @@
 import { migrateLegacyAiOutputLimit } from './ai-output-budget.js'
-import { DEFAULT_ADVANCED_SETTINGS, sanitizeAdvancedSettings, STORAGE_KEY_CONFIG } from './advanced-settings-schema.js'
+import { DEFAULT_ADVANCED_SETTINGS, sanitizeAdvancedSettings, resolveDefaultOcrIdlePrefetch, STORAGE_KEY_CONFIG } from './advanced-settings-schema.js'
 export { DEFAULT_ADVANCED_SETTINGS, sanitizeAdvancedSettings } from './advanced-settings-schema.js'
 import { getLocale, t } from './i18n.js'
 import * as backups from './backup-service.js'
@@ -30,7 +30,6 @@ import { runTxtRulesWorker } from './txt-toc-worker.js'
 import { dictionaryService } from './dictionary-service.js'
 import { ttsPlayer } from './tts-player.js'
 import { platformBridge } from './platformBridge.js'
-import { ocrService } from './ocr-service.js'
 import { OCR_MODEL_CATALOG, ocrModelManager } from './ocr-model-manager.js'
 
 const TXT_RULE_TEMPLATES = Object.freeze({
@@ -66,6 +65,7 @@ export class AdvancedSettingsManager {
                 const parsed = JSON.parse(saved)
                 delete parsed.ttsApiKey
                 this.config = sanitizeAdvancedSettings(parsed)
+                if (!Object.hasOwn(parsed, 'ocrIdlePrefetch')) this.config.ocrIdlePrefetch = resolveDefaultOcrIdlePrefetch()
 
                 // Enforce budget bounds [0, 10000] (0 is a valid budget that disables extra context)
                 const rawBudget = Number(this.config.aiContextTokenBudget)
@@ -74,9 +74,11 @@ export class AdvancedSettingsManager {
                 const rawCd = Number(this.config.aiCooldownSeconds)
                 this.config.aiCooldownSeconds = Number.isFinite(rawCd) ? Math.max(0, Math.min(3600, rawCd)) : 10
                 this.config.aiDailyLimit = Math.max(0, Number(this.config.aiDailyLimit) || 0)
+            } else {
+                this.config = { ...DEFAULT_ADVANCED_SETTINGS, ocrIdlePrefetch: resolveDefaultOcrIdlePrefetch() }
             }
         } catch (e) {
-            this.config = { ...DEFAULT_ADVANCED_SETTINGS }
+            this.config = { ...DEFAULT_ADVANCED_SETTINGS, ocrIdlePrefetch: resolveDefaultOcrIdlePrefetch() }
         }
 
         this.applyRuntimeConfig()
@@ -129,11 +131,9 @@ export class AdvancedSettingsManager {
         try { localStorage.setItem('linden_sync_chapter_translations', String(!!this.config.webdavSyncTranslations)) } catch (_) {}
         if (typeof ttsPlayer !== 'undefined') ttsPlayer.loadSettings?.(this.config)
         try {
-            ocrService?.configure?.({
-                engine: this.config.ocrEngine,
-                backend: this.config.ocrBackend,
-                direction: this.config.ocrDirection
-            })
+            const ocrCfg = { engine: this.config.ocrEngine, backend: this.config.ocrBackend, direction: this.config.ocrDirection }
+            globalThis.__LINDEN_OCR_CONFIG__ = ocrCfg
+            globalThis.__LINDEN_OCR_CONFIGURE__?.(ocrCfg)
         } catch (_) {}
         try {
             // 1. Reduced motion
@@ -820,7 +820,7 @@ export class AdvancedSettingsManager {
             if (label) label.innerText = `${Math.round(val * 100)}%`
             this.applyRuntimeConfig()
             this.save()
-            this.app?.applySettingsToReader?.()
+            this.app?.repaintAnnotations?.()
         })
 
         document.getElementById('setting-underline-width')?.addEventListener('change', (e) => {
@@ -828,7 +828,7 @@ export class AdvancedSettingsManager {
             this.config.underlineWidth = val
             this.applyRuntimeConfig()
             this.save()
-            this.app?.applySettingsToReader?.()
+            this.app?.repaintAnnotations?.()
         })
 
         document.getElementById('setting-pdf-pen-width')?.addEventListener('input', (e) => {

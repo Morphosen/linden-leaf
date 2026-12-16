@@ -56,8 +56,6 @@ const page = String.raw`
         await db.saveCustomList({ id: 'restore-list', name: 'Remove me', createdAt: 100 })
         const readNote = async () => (await db.getHighlightsByBook(bookId)).find(note => note.id === noteId)?.note
         const authority = async () => fieldValues((await repo.getAllEntitiesMap()).get(noteKey), 'note')[0]?.value
-        await repo.importOperationsOnce([], 'migratedFromV2')
-        await repo.importOperationsOnce([], 'importedRemoteV2')
         const backup = await assembleFullBackupData(db)
         backup.highlights = [{ id: noteId, bookId, text: 'Quote', note: 'Restored text', updatedAt: 200 }]
         backup.customLists = []
@@ -78,7 +76,7 @@ const page = String.raw`
         const unrelated = editEntity(EMPTY_ENTITY, 'restore-peer', {
             presence: ['put', true], coreMeta: ['put', { title: 'Unrelated book', format: 'epub' }]
         }).state
-        const wire = await encodePack({ libraryId: core.libraryId, epoch: core.epoch, lane: 'main', streamId: 'restore-peer',
+        const wire = await encodePack({ libraryId: core.libraryId, lane: 'main', streamId: 'restore-peer',
             pubSeq: 1, stateMap: new Map([[canonicalEntityKey(makeBookKey('unrelated-book')), unrelated]]) })
         const result = await repo.receiveVerifiedPacks([await decodePack(wire.bytes)], { ...core,
             extraStores: db.V3_PROJECTION_STORES, projectionWriter: db.applyV3ProjectionsInTx })
@@ -149,7 +147,6 @@ const page = String.raw`
         page0Backup.inkObservation = {
             entityKey: page0Key,
             libraryId: coreMeta.libraryId,
-            epoch: coreMeta.epoch,
             sourceDrawingId: page0Backup.id,
             observedDotsByField: { branch: [['stale-actor', 99]] },
             syncStrokes: []
@@ -250,7 +247,7 @@ const page = String.raw`
         const third = peer.create(pageKey, marker)
         const value = encodeInkBranch([...iterateInkBranch(two.observation.branch), third.eventId])
         const progressed = editEntity(first.stateMap.get(pageKey), 'foreign-artist', { branch: ['put', value] }).state
-        const header = { libraryId: 'linden', epoch: 1, lane: 'ink', streamId: 'foreign', schemaMinor: 1 }
+        const header = { libraryId: 'linden', lane: 'ink', streamId: 'foreign', schemaMinor: 1 }
         const thin = await encodePack({ ...header, pubSeq: 1, stateMap: new Map([[pageKey, progressed]]),
             ink: { I: new Map([[keyOfInkEvent(third), third]]), G: new Map() } })
         const addRemote = packed => objects.set(packed.fileName, { lane: 'ink', name: packed.fileName, id: packed.fileName, bytes: packed.bytes })
@@ -311,12 +308,21 @@ const page = String.raw`
         v13.close()
 
         const nativeDb = await db.openDB()
-        check(nativeDb.version === 14 && nativeDb.objectStoreNames.contains('sync_events'), 'v13 ink store upgrade failed')
+        const pendingStore = nativeDb.transaction('sync_pending').objectStore('sync_pending')
+        const uploadStore = nativeDb.transaction('sync_upload_queue').objectStore('sync_upload_queue')
+        check(nativeDb.version === 18 && nativeDb.objectStoreNames.contains('sync_events') &&
+            nativeDb.objectStoreNames.contains('local_book_visibility') && nativeDb.objectStoreNames.contains('sync_recovery_state') &&
+            nativeDb.objectStoreNames.contains('sync_dep_dirty') && nativeDb.objectStoreNames.contains('sync_block_receipts') &&
+            nativeDb.objectStoreNames.contains('sync_recovery_blobs') &&
+            pendingStore.indexNames.contains('byScopeLane') && pendingStore.indexNames.contains('byScopeLaneStatus') &&
+            uploadStore.indexNames.contains('byScope') && uploadStore.indexNames.contains('byScopeNextAttempt'),
+            'v18 store upgrade failed')
         const tombstones = nativeDb.transaction('deleted_records').objectStore('deleted_records')
         const migrated = await request(tombstones.get(['highlight', 'old-highlight']))
         check(migrated?.type === 'highlight', 'v12 tombstone was not migrated')
 
         const repo = db.getSyncRepository()
+        await repo.ensureMeta({ libraryId: 'linden' })
         await repo.setActorMode('strict')
         const original = { id: 'h1', bookId: 'b1', text: 'Example', note: 'first' }
         await db.saveHighlightsBatch([original, { ...original, note: 'second' }])
@@ -351,11 +357,12 @@ const page = String.raw`
         const previous = await repo.ensureMeta()
         const encoded = await encodeAuthoritySnapshot(await repo.snapshotAuthority())
         const snapshot = await decodeAuthoritySnapshot(encoded.bytes)
-        const updated = await repo.advanceEpoch(2, snapshot, { initialize: true, backupName: 'verified-browser-fixture' })
-        check(updated.epoch === 2 && updated.installActor !== previous.installActor, 'Epoch rotation must assign a new writer')
-        const archived = await request(nativeDb.transaction('sync_meta').objectStore('sync_meta').getAll())
-        check(archived.some(row => row.key.startsWith('epoch_archive:') && row.entities.length), 'The previous epoch was not retained')
-        check((await actual()).join(',') === 'editor,peer', 'Epoch rotation discarded active conflict candidates')
+        const restoredLib = await repo.restoreAuthority(snapshot, {
+            projectionStores: db.V3_PROJECTION_STORES, projectionWriter: db.applyV3ProjectionsInTx
+        })
+        check(restoredLib.libraryId !== previous.libraryId && restoredLib.installActor !== previous.installActor,
+            'Restoring authority backup must allocate a fresh library identity and writer')
+        check((await actual()).join(',') === 'editor,peer', 'Authority backup restore discarded active conflict candidates')
 
         const frame = document.createElement('iframe')
         const ready = new Promise(resolve => frame.addEventListener('load', resolve, { once: true }))
@@ -424,7 +431,7 @@ try {
         server.listen(0, '127.0.0.1', resolve)
     })
     child = spawn(browser, [
-        '--headless=new', '--no-first-run', '--disable-background-networking',
+        '--edge-skip-compat-layer-relaunch', '--headless=new', '--no-first-run', '--disable-background-networking',
         '--disable-extensions', '--disable-gpu', '--user-data-dir=' + profile,
         'http://127.0.0.1:' + server.address().port
     ], { stdio: 'ignore', windowsHide: true })

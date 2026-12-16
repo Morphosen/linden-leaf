@@ -10,9 +10,27 @@ import { SYNC_STORAGE_KEYS, stripSensitiveConfigFields } from './sync-config-con
 import { getLocale, t } from './i18n.js'
 import { platformBridge } from './platformBridge.js'
 import { SyncV3Engine } from './sync-v3/engine.js'
-import { parsePackObjectName, sha256Hex } from './sync-v3/codec.js'
-import { migrateLegacyData } from './sync-v3/migration.js'
+import { prepareBookAsset, prepareBookAssetToRepo } from './sync-v3/assets.js'
+import {
+    assertBookUploadTarget, enqueueBookUpload, getBookUploadSummary, matchesActiveScope, processBookUploadQueue
+} from './sync-v3/upload-queue.js'
+import { createSyncScheduler } from './sync-v3/scheduler.js'
+import { sha256Hex } from './sync-v3/codec.js'
 import { acquireSyncLock } from './sync-v3/locks.js'
+import { isEmptyReplica, stageRemoteLibrary } from './sync-v3/library-import.js'
+import { generateCsprngId128 } from './sync-v3/repository.js'
+import { clearPendingSettingsMirrorInDb, processSnapshotCleanupQueue, readPendingSettingsMirrorWithScopeInDb } from './sync-v3/local-state.js'
+import {
+    computeCredentialFingerprint,
+    computeEndpointIdentity,
+    normalizeProviderType,
+} from './sync-v3/endpoint.js'
+import {
+    activateLibraryBinding,
+    createScopeChangedError,
+    isActiveBinding,
+    openSyncSession
+} from './sync-v3/binding.js'
 
 // Persistence and transport for multi-device sync. Pure merge rules live in sync-model.js.
 export const exportSyncPayload = async (options = {}) => {
@@ -823,133 +841,411 @@ export function parseAndValidateSyncPayload(
     return parsed
 }
 
-export const previewSyncPayload = async (config, provider) => {
-    let remoteData = null
-    if (provider) {
-        const res = await provider.readFile('linden_sync_data.json')
-        if (!res || res.error || res.authError || res.offline || res.invalid || res.status === 'invalid' || res.status === 'offline' || res.status === 'auth-error' || res.status === 401 || res.status === 403) throw new Error(res?.error || t('syncEngine.error.remoteReadFailed'))
-        if (!(res.missing || res.status === 'missing')) {
-            if (res.content == null) throw new Error(t('syncEngine.error.remoteEmpty'))
-            remoteData = parseAndValidateSyncPayload(res.content, {
-                emptyErrorKey: 'syncEngine.error.remoteEmpty',
-                parseErrorKey: 'syncEngine.error.remoteCorrupt',
-                includeParseDetail: false,
-            })
-        }
-    } else {
-        const bridge = typeof window !== 'undefined' ? window.platformBridge : null
-        if (!bridge?.syncFetchRemote) throw new Error(t('syncEngine.error.noCloudRead'))
-        const res = await bridge.syncFetchRemote(config)
-        if (!res || res.error) throw new Error(res?.error || t('syncEngine.error.remoteReadFailed'))
-        if (res.exists && res.data != null) {
-            remoteData = parseAndValidateSyncPayload(res.data)
-        }
-    }
-    let remoteV3Packs = 0
-    if (config && (config.providerType || provider)) {
-        try {
-            const { getSyncObjectStore } = await import('./storage-providers.js')
-            const store = getSyncObjectStore(config, { provider, libraryId: 'linden' })
-            const [mainRefs, hotRefs] = await Promise.all([store.list('main'), store.list('hot')])
-            remoteV3Packs = [...mainRefs, ...hotRefs].filter(ref => parsePackObjectName(ref.name)).length
-        } catch (error) {
-            console.warn('[Sync] Could not inspect remote v3 packs for preview', error)
-        }
-    }
-    const localData = await exportSyncPayload()
-    const summarize = data => ({ books: data?.booksMeta?.length || 0, highlights: data?.highlights?.length || 0, bookmarks: data?.bookmarks?.length || 0, sessions: data?.readingSessions?.length || 0 })
-    return {
-        local: summarize(localData),
-        remote: summarize(remoteData),
-        remoteExists: remoteData !== null || remoteV3Packs > 0,
-        remoteV3Packs
-    }
+export async function activeEndpointMatches(endpointIdentity) {
+    const core = await db.getSyncRepository().ensureMeta()
+    const endpoint = 'ep_' + await sha256Hex(new TextEncoder().encode(endpointIdentity))
+    return !core.pendingBinding && core.endpointGeneration === endpoint
 }
 
 export function syncEndpointIdentity(config = {}) {
-    const folder = String(config.folderPath || '').trim().replace(/\\/g, '/').replace(/\/+$/, '')
-    return [config.providerType || 'webdav', config.serverUrl || '', config.username || config.accountId || '',
-        config.remoteDir || '', folder].join('::')
+    return computeEndpointIdentity(config)
 }
 
 let activeV3 = null
+const syncScheduler = createSyncScheduler({ acquireLock: acquireSyncLock })
 
-export async function getV3SyncEngine(config, { provider = null, endpointIdentity = syncEndpointIdentity(config) } = {}) {
+export function resetActiveV3SyncEngine(reason = 'reset') {
+    if (activeV3?.abortController) {
+        try { activeV3.abortController.abort(new Error(`Sync engine reset: ${reason}`)) } catch (err) {
+            console.debug('[Sync] Abort on engine reset ignored:', err?.message || err)
+        }
+    }
+    if (activeV3?.engine?.cache) {
+        activeV3.engine.cache.clear()
+    }
+    activeV3 = null
+}
+
+export async function bindSyncEndpoint(config, {
+    provider = null,
+    endpointIdentity = null,
+    selectedLibraryUid = null,
+    mode = 'foreign_merge',
+    ticket = null,
+    prepareImport = null
+} = {}) {
     const { getStorageProvider, getSyncObjectStore } = await import('./storage-providers.js')
+    const cfg = config || {}
+    const normType = normalizeProviderType(cfg.providerType || cfg.serverType)
+    const cloud = provider || getStorageProvider(normType, cfg)
+    const effectiveConfig = {
+        ...cfg,
+        providerType: normType,
+        ...(cloud?.accountId ? { accountId: cloud.accountId } : {})
+    }
+    const rawIdentity = syncEndpointIdentity(effectiveConfig)
+    if (endpointIdentity && endpointIdentity !== rawIdentity) throw createScopeChangedError()
+    const endpoint = 'ep_' + await sha256Hex(new TextEncoder().encode(rawIdentity))
+    const repo = db.getSyncRepository()
+    const storeFactory = libId => getSyncObjectStore(effectiveConfig, { provider: cloud, libraryId: libId })
+
+    const empty = !selectedLibraryUid && await isEmptyReplica(await db.openDB())
+    const activated = await activateLibraryBinding({
+        repo,
+        storeFactory,
+        endpointGeneration: endpoint,
+        selectedLibraryUid,
+        mode,
+        ticket,
+        prepareImport,
+        stageRemoteLibrary: (store, endpoint) => stageRemoteLibrary(store, endpoint, db)
+    })
+    if (activated.switched && (activated.mode === 'foreign_merge' || activated.mode === 'replace_library')) {
+        await applySyncSettingsMirror(await db.openDB())
+        db.invalidateReadingStatsCache()
+    }
+    resetActiveV3SyncEngine('binding_change')
+    return {
+        ...activated,
+        empty,
+        endpointIdentity: rawIdentity,
+        endpointGeneration: endpoint
+    }
+}
+
+export async function getV3SyncEngine(config, {
+    provider = null,
+    endpointIdentity = null,
+    abortSignal = null
+} = {}) {
+    const { getStorageProvider, getSyncObjectStore } = await import('./storage-providers.js')
+    const cfg = config || {}
+    const normType = normalizeProviderType(cfg.providerType || cfg.serverType)
+    const cloud = provider || getStorageProvider(normType, cfg)
+    const effectiveConfig = {
+        ...cfg,
+        providerType: normType,
+        ...(cloud?.accountId ? { accountId: cloud.accountId } : {})
+    }
+    const rawIdentity = syncEndpointIdentity(effectiveConfig)
+    if (endpointIdentity && endpointIdentity !== rawIdentity) throw createScopeChangedError()
     const repo = db.getSyncRepository()
     const active = await repo.ensureMeta()
-    const endpoint = 'ep_' + await sha256Hex(new TextEncoder().encode(endpointIdentity))
-    if (active.endpointGeneration !== endpoint || active.libraryId !== 'linden') {
-        const switched = await acquireSyncLock(active.libraryId, async () => {
-            await repo.switchEndpoint(endpoint, { targetLibraryId: 'linden' })
-        }, { ifAvailable: false })
-        if (!switched.acquired) throw new Error(t('syncV3.busy'))
-    }
-    if (activeV3?.endpoint === endpoint && activeV3?.password === (config.password || '')) return activeV3.engine
+    const endpoint = 'ep_' + await sha256Hex(new TextEncoder().encode(rawIdentity))
+    const credFp = computeCredentialFingerprint(effectiveConfig, cloud)
+    const activeBindingRev = active.bindingRevision || 1
 
-    const cloud = provider || getStorageProvider(config.providerType || 'webdav', config)
-    const store = getSyncObjectStore(config, { provider: cloud, libraryId: 'linden' })
-    const initialize = async () => await migrateLegacyData(repo, () => exportSyncPayload({ includeAllTranslations: true }), async () => {
-        const legacy = await cloud.readFile('linden_sync_data.json')
-        if (legacy?.missing || legacy?.status === 'missing') return null
-        if (!legacy || legacy.error || typeof legacy.content !== 'string') throw new Error(legacy?.error || 'Invalid legacy synchronization response')
-        return legacy.content.trim() ? parseAndValidateSyncPayload(legacy.content) : null
-    }, db.prepareLegacySyncOperations)
+    const needsEndpointSwitch = active.endpointGeneration !== endpoint
+    if (needsEndpointSwitch || active.pendingBinding) {
+        throw createScopeChangedError('Synchronization endpoint changed before queued run started')
+    }
+
+    if (!needsEndpointSwitch && !abortSignal && activeV3?.endpoint === endpoint && activeV3?.credFp === credFp &&
+        activeV3?.libraryId === active.libraryId && activeV3?.bindingRevision === activeBindingRev &&
+        (!provider || activeV3.provider === cloud)) {
+        return activeV3.engine
+    }
+
+    if (!abortSignal) resetActiveV3SyncEngine('credential_change')
+
+    const updatedMeta = await repo.ensureMeta()
+    if (updatedMeta.pendingBinding || !isActiveBinding(updatedMeta, active)) {
+        throw createScopeChangedError('Synchronization endpoint changed during setup')
+    }
+    const targetLibraryId = updatedMeta.libraryId
+    const targetBindingRev = updatedMeta.bindingRevision || 1
+    const store = getSyncObjectStore(effectiveConfig, { provider: cloud, libraryId: targetLibraryId })
     const engine = new SyncV3Engine({
-        repo, store, initialize,
+        repo,
+        store,
+        endpointGeneration: endpoint,
+        bindingRevision: targetBindingRev,
+        abortSignal,
         projectionStores: db.V3_PROJECTION_STORES,
         projectionWriter: db.applyV3ProjectionsInTx,
         nativeCodec: platformBridge.isTauri ? platformBridge.transformSyncPack.bind(platformBridge) : null,
         mobile: platformBridge.isAndroid || /Android|iPhone|iPad/i.test(globalThis.navigator?.userAgent || '')
     })
-    activeV3 = { endpoint, engine, password: config.password || '' }
+    if (!abortSignal) {
+        activeV3 = { endpoint, credFp, libraryId: targetLibraryId, bindingRevision: targetBindingRev, provider: cloud, store, engine }
+    }
     return engine
 }
 
-export const executeSyncLifecycle = async (config, { onProgress = () => {}, provider = null, hotOnly = false, bookGen = null, force = false } = {}) => {
-    onProgress(t('syncEngine.progress.exporting'), 'export')
+async function readActiveEngineScope(engine, expected = null) {
+    const core = await engine.repo.ensureMeta()
+    if (core.libraryId !== engine.store.libraryId || core.endpointGeneration !== engine.endpointGeneration ||
+        (engine.bindingRevision != null && (core.bindingRevision || 1) !== engine.bindingRevision) ||
+        (expected && !matchesActiveScope(core, expected))) {
+        throw createScopeChangedError('Synchronization endpoint or epoch changed')
+    }
+    return core
+}
+
+export const uploadBookAssetResumable = async (config, bookId, blob, expected = null, { provider = null, onProgress = null } = {}) => {
     const engine = await getV3SyncEngine(config, { provider })
-    const result = await engine.sync({ hotOnly, bookGen, force })
-    if (!result.success) return result
-    const projection = result.projection
-    if (result.appliedEntities) db.invalidateReadingStatsCache()
-    if (projection && typeof localStorage !== 'undefined') {
-        try {
-            for (const entry of projection.settingsEntries || []) {
-                if (entry.scope === 'advanced') {
-                    const current = JSON.parse(localStorage.getItem(SYNC_STORAGE_KEYS.advancedConfig) || '{}')
-                    localStorage.setItem(SYNC_STORAGE_KEYS.advancedConfig, JSON.stringify({ ...current, ...entry.data }))
-                    globalThis.window?.advancedSettings?.load?.()
-                } else if (entry.scope === 'shelf') {
-                    if (typeof entry.data.userName === 'string') localStorage.setItem(SYNC_STORAGE_KEYS.userName, entry.data.userName)
-                    if (entry.data.customPalette) localStorage.setItem(SYNC_STORAGE_KEYS.customPalette, JSON.stringify(entry.data.customPalette))
-                }
-            }
-            localStorage.setItem(SYNC_STORAGE_KEYS.readingPresets, JSON.stringify(projection.readingPresets || []))
-            for (const [bookId, preferences] of Object.entries(projection.bookSettingsOverrides || {})) {
-                const key = SYNC_STORAGE_KEYS.bookSettingsPrefix + bookId
-                if (preferences === null) localStorage.removeItem(key)
-                else localStorage.setItem(key, JSON.stringify(preferences))
-            }
-            const { readingPresetsManager } = await import('./reading-presets.js')
-            readingPresetsManager.load()
-        } catch (error) {
-            console.warn('[Sync] Could not refresh the local settings mirror', error)
+    const core = await readActiveEngineScope(engine)
+    const store = engine.store
+    const book = await db.getBook(bookId)
+    assertBookUploadTarget(book, null, expected)
+    const { manifest } = await prepareBookAssetToRepo(blob, engine.repo)
+    const database = await db.openDB()
+    await enqueueBookUpload(database, core, { bookId, manifest, expected: expected || book })
+    const queueRes = await syncScheduler.drainUploads(`${core.libraryId}::${core.endpointGeneration}`, async lock => {
+        return await processBookUploadQueue(database, engine.repo, store, core, {
+            signal: lock.signal,
+            assertHeld: lock.assertHeld,
+            onProgress,
+            commitBookAsset: db.setSyncBookAsset
+        })
+    }, { rescan: true })
+    if (queueRes.paused || queueRes.remaining > 0 || queueRes.busy || queueRes.failed > 0 || (queueRes.failedCount || 0) > 0) {
+        return {
+            success: !(queueRes.failed > 0),
+            paused: Boolean(queueRes.paused || queueRes.remaining > 0 || queueRes.busy),
+            deferred: queueRes.remaining,
+            pendingBookUploads: queueRes.remaining,
+            failedBookUploads: queueRes.failedCount || 0,
+            failedBookUploadJobs: queueRes.failedJobs || []
         }
     }
-    const books = new Map((projection?.booksMeta || []).map(book => [book.id, book]))
-    const progressDivergences = (projection?.progressDivergences || []).flatMap(entry => {
-        const [winner, alternate] = entry.candidates
-        if (!alternate) return []
-        return [{ ...entry, title: books.get(entry.bookId)?.title, winnerFraction: winner.value.fraction,
-            alternateFraction: alternate.value.fraction, alternateProgress: alternate.value,
-            alternatePositionDot: { actor: alternate.actor, seq: alternate.seq } }]
-    })
-    onProgress(t('syncEngine.progress.done'), 'done')
-    return {
-        ...result, stats: { appliedPacks: result.appliedPacks, published: result.published, removed: result.removed },
-        deletedBookIds: projection?.retiredBookIds || [], progressDivergences, timestamp: Date.now()
+    return await executeSyncLifecycle(config, { force: true, onProgress, upload: { engine, core } })
+}
+
+export async function applySyncSettingsMirror(database) {
+    if (typeof localStorage !== 'undefined') {
+        await acquireSyncLock('settings_mirror', async () => {
+            for (let pass = 0; pass < 4; pass++) {
+                const { core: mirrorCore, mirror } = await readPendingSettingsMirrorWithScopeInDb(database)
+                if (!mirror) break
+                const scopeMismatch = Boolean(
+                    (mirror.libraryId && mirrorCore?.libraryId && mirror.libraryId !== mirrorCore.libraryId) ||
+                    (mirror.endpointGeneration && mirrorCore?.endpointGeneration && mirror.endpointGeneration !== mirrorCore.endpointGeneration)
+                )
+                if (scopeMismatch) {
+                    await clearPendingSettingsMirrorInDb(database, mirror.version)
+                    continue
+                }
+                const hasWork = Boolean(
+                    mirror.scope === 'full' ||
+                    mirror.settingsEntries?.length ||
+                    mirror.readingPresets?.length ||
+                    mirror.retiredReadingPresetIds?.length ||
+                    Object.keys(mirror.bookSettingsOverrides || {}).length
+                )
+                if (!hasWork) {
+                    if (await clearPendingSettingsMirrorInDb(database, mirror.version)) break
+                    continue
+                }
+                if (globalThis.window) globalThis.window.__lindenApplyingSyncMirror = true
+                let touchedPalette = mirror.scope === 'full'
+                try {
+                    const seenScopes = new Set()
+                    let sawUserName = false
+                    let sawPalette = false
+                    for (const entry of mirror.settingsEntries || []) {
+                        if (entry?.scope) seenScopes.add(entry.scope)
+                        if (entry.scope === 'advanced') {
+                            const current = mirror.scope === 'full' && mirror.resetMissing
+                                ? {}
+                                : JSON.parse(localStorage.getItem(SYNC_STORAGE_KEYS.advancedConfig) || '{}')
+                            localStorage.setItem(SYNC_STORAGE_KEYS.advancedConfig, JSON.stringify({ ...current, ...entry.data }))
+                            globalThis.window?.advancedSettings?.load?.()
+                        } else if (entry.scope === 'shelf') {
+                            if (Object.hasOwn(entry.data, 'userName')) {
+                                sawUserName = true
+                                if (typeof entry.data.userName === 'string' && entry.data.userName.length > 0) {
+                                    localStorage.setItem(SYNC_STORAGE_KEYS.userName, entry.data.userName)
+                                } else {
+                                    localStorage.removeItem(SYNC_STORAGE_KEYS.userName)
+                                }
+                            }
+                            if (Object.hasOwn(entry.data, 'customPalette')) {
+                                sawPalette = true
+                                if (entry.data.customPalette === null) {
+                                    localStorage.removeItem(SYNC_STORAGE_KEYS.customPalette)
+                                } else if (entry.data.customPalette) {
+                                    localStorage.setItem(SYNC_STORAGE_KEYS.customPalette, JSON.stringify(entry.data.customPalette))
+                                }
+                                touchedPalette = true
+                            }
+                        }
+                    }
+                    if (mirror.scope === 'full' && mirror.resetMissing) {
+                        if (!sawUserName) localStorage.removeItem(SYNC_STORAGE_KEYS.userName)
+                        if (!sawPalette) {
+                            localStorage.removeItem(SYNC_STORAGE_KEYS.customPalette)
+                            touchedPalette = true
+                        }
+                        if (!seenScopes.has('advanced')) {
+                            localStorage.removeItem(SYNC_STORAGE_KEYS.advancedConfig)
+                            globalThis.window?.advancedSettings?.load?.()
+                        }
+                        const keepOverrideKeys = new Set(
+                            Object.keys(mirror.bookSettingsOverrides || {}).map(bid => SYNC_STORAGE_KEYS.bookSettingsPrefix + bid)
+                        )
+                        for (let idx = localStorage.length - 1; idx >= 0; idx--) {
+                            const k = localStorage.key(idx)
+                            if (k && k.startsWith(SYNC_STORAGE_KEYS.bookSettingsPrefix) && !keepOverrideKeys.has(k)) {
+                                localStorage.removeItem(k)
+                            }
+                        }
+                    }
+                    if (touchedPalette) {
+                        const { themeCustomizer } = await import('./theme-customizer.js')
+                        themeCustomizer?.load?.()
+                    }
+                    const retiredPresetSet = new Set(mirror.retiredReadingPresetIds || [])
+                    if (mirror.scope === 'full') {
+                        const nextPresets = (mirror.readingPresets || []).filter(p => p && !retiredPresetSet.has(p.id))
+                        localStorage.setItem(SYNC_STORAGE_KEYS.readingPresets, JSON.stringify(nextPresets))
+                    } else {
+                        let existingPresets = []
+                        try {
+                            existingPresets = JSON.parse(localStorage.getItem(SYNC_STORAGE_KEYS.readingPresets) || '[]')
+                        } catch (parseErr) {
+                            console.warn('[Sync] Resetting invalid cached presets:', parseErr?.message || parseErr)
+                        }
+                        if (!Array.isArray(existingPresets)) existingPresets = []
+                        const byId = new Map(existingPresets.filter(p => p && p.id != null).map(p => [p.id, p]))
+                        for (const p of mirror.readingPresets || []) {
+                            if (p && p.id != null) byId.set(p.id, p)
+                        }
+                        for (const rid of retiredPresetSet) byId.delete(rid)
+                        localStorage.setItem(SYNC_STORAGE_KEYS.readingPresets, JSON.stringify([...byId.values()]))
+                    }
+                    for (const [bookId, preferences] of Object.entries(mirror.bookSettingsOverrides || {})) {
+                        const key = SYNC_STORAGE_KEYS.bookSettingsPrefix + bookId
+                        if (preferences === null) localStorage.removeItem(key)
+                        else localStorage.setItem(key, JSON.stringify(preferences))
+                    }
+                    const { readingPresetsManager } = await import('./reading-presets.js')
+                    readingPresetsManager.load()
+                    if (await clearPendingSettingsMirrorInDb(database, mirror.version)) break
+                } catch (error) {
+                    console.warn('[Sync] Could not refresh the local settings mirror', error)
+                    break
+                } finally {
+                    if (globalThis.window) globalThis.window.__lindenApplyingSyncMirror = false
+                }
+            }
+        }, { ifAvailable: false })
     }
+}
+
+export const executeSyncLifecycle = async (config, {
+    onProgress = () => {}, provider = null, hotOnly = false, bookGen = null, force = false, upload = null,
+} = {}) => {
+    const initialEngine = upload?.engine || await getV3SyncEngine(config, {
+        provider
+    })
+    const initialCore = await readActiveEngineScope(initialEngine, upload?.core)
+    const scopeKey = `${initialCore.libraryId}::${initialCore.endpointGeneration}::${initialCore.bindingRevision || 1}`
+    const constraintKey = upload?.core
+        ? `binding:${upload.core.bindingRevision || 1}:epoch:${upload.core.epoch}`
+        : `binding:${initialCore.bindingRevision || 1}`
+    return await syncScheduler.scheduleSync(scopeKey, async runOpts => {
+        const stepProgress = typeof runOpts.onProgress === 'function' ? runOpts.onProgress : onProgress
+        stepProgress(t('syncEngine.progress.exporting'), 'export')
+        const expectedScope = upload?.core || {
+            libraryId: initialCore.libraryId,
+            libraryUid: initialCore.libraryUid || null,
+            endpointGeneration: initialCore.endpointGeneration,
+            bindingRevision: initialCore.bindingRevision || 1
+        }
+        const liveCore = await db.getSyncRepository().ensureMeta()
+        if (!matchesActiveScope(liveCore, expectedScope)) {
+            throw createScopeChangedError('Synchronization endpoint or epoch changed')
+        }
+        const rawEngine = upload?.engine || await getV3SyncEngine(config, { provider: runOpts.provider ?? provider })
+        const curCore = await readActiveEngineScope(rawEngine, expectedScope)
+        const session = await openSyncSession({
+            repo: rawEngine.repo,
+            expectedBinding: expectedScope,
+            provider: rawEngine.store?.provider || provider,
+            store: rawEngine.store
+        })
+        const curEngine = upload?.engine
+            ? rawEngine
+            : new SyncV3Engine({
+                repo: rawEngine.repo,
+                store: rawEngine.store,
+                initialize: rawEngine.initialize,
+                endpointGeneration: rawEngine.endpointGeneration,
+                bindingRevision: session.bindingRevision,
+                abortSignal: session.signal,
+                projectionStores: rawEngine.projectionStores,
+                projectionWriter: rawEngine.projectionWriter,
+                nativeCodec: rawEngine.nativeCodec,
+                mobile: rawEngine.mobile
+            })
+        try {
+            const uploadLockKey = `${curCore.libraryId}::${curCore.endpointGeneration}`
+            const database = await db.openDB()
+            const drainQueueNow = async () => {
+                try {
+                    return await syncScheduler.drainUploads(uploadLockKey, async lock => {
+                        return await processBookUploadQueue(database, curEngine.repo, curEngine.store, curCore, {
+                            signal: lock.signal,
+                            assertHeld: lock.assertHeld,
+                            commitBookAsset: db.setSyncBookAsset
+                        })
+                    })
+                } catch (err) {
+                    if (err?.code === 'SYNC_SCOPE_CHANGED') throw err
+                    console.warn('[Sync] Deferred resumable book upload queue:', err?.message || err)
+                    return { remaining: 1, completed: 0, failed: 1, failedCount: 0, failedJobs: [] }
+                }
+            }
+            let uploadQueueRes = { remaining: 0, completed: 0, failed: 0, failedCount: 0, failedJobs: [] }
+            if (!runOpts.hotOnly) {
+                uploadQueueRes = await drainQueueNow()
+            }
+            let result = await curEngine.sync({ hotOnly: runOpts.hotOnly, bookGen: runOpts.bookGen, force: runOpts.force })
+            if (!result.success) return result
+            const uploadSummary = (runOpts.hotOnly && !result.cold)
+                ? { activeCount: 0, failedCount: 0, failedJobs: [] }
+                : await getBookUploadSummary(database, curCore)
+            const extraPartialReasons = [...(result.partialReasons || [])]
+            if (result.cold && uploadSummary.activeCount > 0 && !extraPartialReasons.includes('book_upload_pending')) {
+                extraPartialReasons.push('book_upload_pending')
+            }
+            if (result.cold && (uploadSummary.failedCount > 0 || uploadQueueRes.failed > 0) && !extraPartialReasons.includes('book_upload_failed')) {
+                extraPartialReasons.push('book_upload_failed')
+            }
+            if (result.cold && (uploadSummary.activeCount > 0 || uploadSummary.failedCount > 0 || uploadQueueRes.failed > 0)) {
+                result = { ...result, complete: false, status: 'partial', partialReasons: extraPartialReasons }
+            }
+            if (result.cold && db.reclaimUnusedBookSnapshot) {
+                await processSnapshotCleanupQueue(database, db.reclaimUnusedBookSnapshot)
+            }
+            session.assertActive(await rawEngine.repo.ensureMeta())
+            const projection = result.projection
+            if (result.appliedEntities) db.invalidateReadingStatsCache()
+            await applySyncSettingsMirror(database)
+            const books = new Map((projection?.booksMeta || []).map(book => [book.id, book]))
+            const progressDivergences = (projection?.progressDivergences || []).flatMap(entry => {
+                const [winner, alternate] = entry.candidates
+                if (!alternate) return []
+                return [{ ...entry, title: books.get(entry.bookId)?.title, winnerFraction: winner.value.fraction,
+                    alternateFraction: alternate.value.fraction, alternateProgress: alternate.value,
+                    alternatePositionDot: { actor: alternate.actor, seq: alternate.seq } }]
+            })
+            session.assertActive(await rawEngine.repo.ensureMeta())
+            stepProgress(t('syncEngine.progress.done'), 'done')
+            return {
+                ...result,
+                bindingRevision: session.bindingRevision,
+                pendingBookUploads: uploadSummary.activeCount,
+                failedBookUploads: uploadSummary.failedCount,
+                failedBookUploadJobs: uploadSummary.failedJobs,
+                stats: { appliedPacks: result.appliedPacks, published: result.published, removed: result.removed },
+                deletedBookIds: projection?.retiredBookIds || [], progressDivergences, timestamp: Date.now()
+            }
+        } finally {
+            session.close()
+        }
+    }, { onProgress, provider, hotOnly, bookGen, force, constraintKey })
 }
 
 /**
@@ -1149,6 +1445,7 @@ if (typeof window !== 'undefined') {
         exportSyncPayload,
         mergeSyncData,
         applyMergedPayload,
+        uploadBookAssetResumable,
         executeSyncLifecycle,
         generateReadingSummaryMarkdown
     }

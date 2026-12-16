@@ -31,10 +31,10 @@ export function computeCurlMetrics(W, H) {
     const cornerZone = Math.min(safeW * 0.065, safeH * 0.035)
     const z0 = cornerZone * 0.6
     const z1 = cornerZone * 1.65
-    const baseR = clamp(safeW * 0.012, 4, 14)
-    const spanR = clamp(safeW * 0.038, 12, 36)
+    const baseR = clamp(safeW * 0.030, 10, 22)
+    const spanR = clamp(safeW * 0.070, 20, 42)
     const minRadius = Math.max(0.025, safeW * 1e-4)
-    const zScale = Math.max(200, safeW * 0.95)
+    const zScale = Math.max(220, safeW * 1.05)
     const areaEps = Math.max(1e-9, safeW * safeH * 1e-12)
     return { W: safeW, H: safeH, cornerZone, z0, z1, baseR, spanR, minRadius, zScale, areaEps }
 }
@@ -54,19 +54,14 @@ export function computeSmoothAnchorY(rawY, W, H) {
     return inputY
 }
 
-/**
- * Spine-safe vertical steering limit. Grows O(inward^2 / edgeDistance) near inward -> 0
- * so small touches near a corner cannot instantaneously flip the opposite corner across H,
- * while giving middle-edge grabs smooth diagonal responsiveness up to inward * (W / edgeDistance).
- */
-function computeMaxDY(inward, edgeDistance, W, cY, H) {
-    if (edgeDistance <= 1e-8) return Infinity
+// A one-pixel wobble at the grab point must not pull a distant corner
+// across the page. Bound the angle, not the time response of the finger.
+function steerVertical(inward, dy, W, y, H) {
     if (inward <= 0) return 0
-    const spineLimit = inward * (W / edgeDistance)
-    const midWeight = Math.sin(PI * clamp(cY / Math.max(1, H), 0, 1))
-    const gain = 1 + 3.0 * midWeight * smoothstep(0, W * 0.22, inward)
-    const wedgeSafeLimit = (gain * inward * inward) / edgeDistance
-    return Math.min(spineLimit, wedgeSafeLimit)
+    const lever = Math.max(y, H - y)
+    const softness = W * 0.085
+    const desired = dy * inward ** 2 / (inward ** 2 + softness ** 2)
+    return desired / Math.hypot(1, desired * lever / (inward ** 2))
 }
 
 /**
@@ -132,7 +127,8 @@ export function geometry(p, W, H) {
         }
     }
 
-    const reflected = p.dir === 'prev'
+    const prevUnroll = Boolean(p.dir === 'prev' && p.prevUnroll)
+    const reflected = p.dir === 'prev' && !prevUnroll
     const toCanonical = (q) => ({ x: reflected ? safeW - q.x : q.x, y: q.y })
     const inputY = clamp(p.c.y, 0, safeH)
     const anchorY = computeSmoothAnchorY(inputY, safeW, safeH)
@@ -151,7 +147,8 @@ export function geometry(p, W, H) {
             n: { x: 1, y: 0 },
             o: { x: safeW, y: 0 },
             dir: p.dir,
-            progress: 0,
+            prevUnroll,
+            progress: prevUnroll ? 1 : 0,
             crossedOrigin: raw.x > safeW,
             grab: { ...c },
             c,
@@ -160,9 +157,7 @@ export function geometry(p, W, H) {
 
     const inward = safeW - raw.x
     const rawDY = c.y - raw.y
-    const edgeDistance = rawDY >= 0 ? safeH - c.y : c.y
-    const maxDY = computeMaxDY(inward, edgeDistance, safeW, c.y, safeH)
-    const effectiveDY = maxDY > 0 ? rawDY / Math.hypot(1, rawDY / maxDY) : 0
+    const effectiveDY = steerVertical(inward, rawDY, safeW, c.y, safeH)
     const steered = { x: raw.x, y: c.y - effectiveDY }
     const reachable = projectGrab(steered, c, safeW, safeH)
     const dx = c.x - reachable.x
@@ -189,10 +184,12 @@ export function geometry(p, W, H) {
 
     const n = { x: dx / requestedDistance, y: dy / requestedDistance }
     const maxS = Math.max(0, Math.min(safeW * n.x + c.y * n.y, safeW * n.x + (c.y - safeH) * n.y))
-    const progress = clamp((safeW - reachable.x) / (1.45 * safeW), 0, 1)
-    let R = (metrics.baseR + metrics.spanR * Math.sqrt(clamp(requestedDistance / safeW, 0, 1))) *
-        (1 - smoothstep(0.87, 1, progress))
-    if (R < metrics.minRadius) R = 0
+    const rawProgress = clamp((safeW - reachable.x) / (2 * safeW), 0, 1)
+    const progress = prevUnroll ? clamp(1 - rawProgress, 0, 1) : rawProgress
+    const tFlat = clamp(requestedDistance / (0.30 * safeW), 0, 1)
+    const tSpine = 1 - smoothstep(0.84, 1, clamp(requestedDistance / (2 * safeW), 0, 1))
+    let R = (metrics.baseR + metrics.spanR * Math.sqrt(tFlat)) * tSpine
+    if (p.planar || R < metrics.minRadius) R = 0
 
     const D = Math.min(requestedDistance, Math.max(0, grabDistance(maxS, R)))
     const grab = { x: c.x - D * n.x, y: c.y - D * n.y }
@@ -209,6 +206,7 @@ export function geometry(p, W, H) {
         n,
         o,
         dir: p.dir,
+        prevUnroll,
         progress,
         crossedOrigin: false,
         grab,
@@ -222,84 +220,13 @@ export function geometry(p, W, H) {
     }
 }
 
-/**
- * Generalized control-point rebaser for BOTH corner and middle grabs.
- * Removes unreachable pointer overshoot while preserving the exact drawn sheet pose.
- */
-export function rebaseControlPoint(p, g) {
-    if (!p || !g || g.flat || !g.projected) return null
-    const inward = g.W - g.reachable.x
-    if (inward <= 1e-8) return null
-
-    const effectiveDY = g.c.y - g.reachable.y
-    const edgeDistance = effectiveDY >= 0 ? g.H - g.c.y : g.c.y
-    let rawDY = effectiveDY
-    if (edgeDistance > 1e-8) {
-        const maxDY = computeMaxDY(inward, edgeDistance, g.W, g.c.y, g.H)
-        if (!(maxDY > 1e-12)) return null
-        const ratio = Math.abs(effectiveDY) / maxDY
-        if (!Number.isFinite(ratio) || ratio >= 1 - 1e-10) return null
-        rawDY = effectiveDY / Math.sqrt(1 - ratio * ratio)
-    }
-
-    const inputY = clamp(p.c.y, 0, g.H)
-    return {
-        x: p.dir === 'prev' ? g.W - g.reachable.x : g.reachable.x,
-        y: inputY - rawDY,
-    }
-}
-
-// Keep alias so shared test harnesses work with both names cleanly.
-export const rebaseCornerControl = rebaseControlPoint
-
-/**
- * Advance a live drag control pose smoothly, supporting mid-drag next <-> prev reversal
- * and middle-edge overshoot rebasing without stale offset deadlock.
- */
-export function advanceDragControl(state, dx, dy, { W, H, canTurnNext = true, canTurnPrev = true } = {}) {
-    const safeW = Math.max(1, Number(W) || 420)
-    const safeH = Math.max(1, Number(H) || 940)
-    const startY = clamp(state.startY ?? safeH * 0.5, 0, safeH)
-    const scaledDx = dx * 1.25
-    let dir = state.dir
-    let c = state.c ? { ...state.c } : { x: dir === 'next' ? safeW : 0, y: startY }
-    let baseD = state.baseD ? { ...state.baseD } : { x: c.x, y: c.y }
-    let d = { x: baseD.x + scaledDx, y: baseD.y + dy }
-
-    // Switch seamlessly across flat edge when user sweeps past start origin.
-    if (dir === 'next' && d.x > safeW) {
-        const overshoot = d.x - safeW
-        if (canTurnPrev && overshoot > 0) {
-            dir = 'prev'
-            c = { x: 0, y: startY }
-            d = { x: overshoot, y: startY + dy }
-            baseD = { x: d.x - scaledDx, y: d.y - dy }
-        } else {
-            d = { x: safeW, y: c.y }
-        }
-    } else if (dir === 'prev' && d.x < 0) {
-        const overshoot = -d.x
-        if (canTurnNext && overshoot > 0) {
-            dir = 'next'
-            c = { x: safeW, y: startY }
-            d = { x: safeW - overshoot, y: startY + dy }
-            baseD = { x: d.x - scaledDx, y: d.y - dy }
-        } else {
-            d = { x: 0, y: c.y }
-        }
-    }
-
-    let pose = { dir, c, d }
-    let g = geometry(pose, safeW, safeH)
-    const rebased = rebaseControlPoint(pose, g)
-    if (rebased) {
-        d = rebased
-        baseD = { x: rebased.x - scaledDx, y: rebased.y - dy }
-        pose = { dir, c, d }
-        g = geometry(pose, safeW, safeH)
-    }
-
-    return { dir, startY, c, d, baseD, pose, geometry: g }
+// The controller swaps sheets at the origin. Constrain only the rendered
+// paper, never feed a projected point into the next absolute touch sample.
+export function dragPose({ dir, c, baseD, W, prevUnroll }, dx, dy) {
+    const travel = clamp(prevUnroll ? dx : -dx, 0, W)
+    const gain = prevUnroll ? 2 : 1 + smoothstep(0, W, travel)
+    const x = baseD.x + (prevUnroll ? 1 : -1) * travel * gain
+    return { dir, c, prevUnroll, d: { x, y: baseD.y + dy } }
 }
 
 /**
@@ -309,19 +236,26 @@ export function createSettlePlan(pose, velocity, commit, W, H, options = {}) {
     const safeW = Math.max(1, Number(W) || 420)
     const safeH = Math.max(1, Number(H) || 940)
     const dir = pose?.dir === 'prev' ? 'prev' : 'next'
-    const c = pose?.c ? { x: pose.c.x, y: clamp(pose.c.y, 0, safeH) } : { x: dir === 'next' ? safeW : 0, y: safeH * 0.5 }
-    const from = pose?.d ? { x: pose.d.x, y: pose.d.y } : { ...c }
-    const to = commit
-        ? { x: dir === 'next' ? -safeW : 2 * safeW, y: c.y }
-        : { x: dir === 'next' ? safeW : 0, y: c.y }
+    const prevUnroll = Boolean(dir === 'prev' && pose?.prevUnroll)
+    const c = pose?.c ? { x: pose.c.x, y: clamp(pose.c.y, 0, safeH) } : { x: (dir === 'next' || prevUnroll) ? safeW : 0, y: safeH * 0.5 }
+    const from = pose?.d ? { x: pose.d.x, y: pose.d.y } : { x: prevUnroll ? -safeW : c.x, y: c.y }
+    const to = prevUnroll
+        ? (commit ? { x: safeW, y: c.y } : { x: -safeW, y: c.y })
+        : (commit
+            ? { x: dir === 'next' ? -safeW : 2 * safeW, y: c.y }
+            : { x: dir === 'next' ? safeW : 0, y: c.y })
+
+    const rawVx = clamp(Number(velocity?.vx ?? velocity?.x ?? 0) || 0, -2.2, 2.2)
+    const vx = prevUnroll ? rawVx * 2.0 : rawVx
+    const vy = clamp(Number(velocity?.vy ?? velocity?.y ?? 0) || 0, -1.8, 1.8)
 
     const dist = Math.hypot(from.x - to.x, from.y - to.y)
+    const speedBoost = clamp(Math.abs(rawVx) * 72, 0, 110)
+    const remaining = clamp(dist / (2 * safeW), 0, 1)
+    const naturalDuration = clamp(105 + remaining * 235 - speedBoost, 100, 340)
     const duration = Number.isFinite(options.duration)
         ? Math.max(0, options.duration)
-        : Math.min(options.maxDuration ?? 280, clamp((dist / safeW) * 145 + 110, 140, 280))
-
-    const vx = clamp(Number(velocity?.vx ?? velocity?.x ?? 0) || 0, -1.5, 1.5)
-    const vy = clamp(Number(velocity?.vy ?? velocity?.y ?? 0) || 0, -1.5, 1.5)
+        : Math.min(options.maxDuration ?? 390, naturalDuration)
 
     // PCHIP-style tangent clamp keeps X monotonic inside valid bounds (never pops flat mid-snapback).
     const dx = to.x - from.x
@@ -340,7 +274,7 @@ export function createSettlePlan(pose, velocity, commit, W, H, options = {}) {
     const maxMy = 1.8 * Math.max(Math.abs(dy), 0.15 * safeH)
     const my = clamp(vy * duration, -maxMy, maxMy)
 
-    return { dir, c, from, to, m: { x: mx, y: my }, commit: Boolean(commit), duration, W: safeW, H: safeH }
+    return { dir, prevUnroll, c, from, to, m: { x: mx, y: my }, commit: Boolean(commit), duration, W: safeW, H: safeH }
 }
 
 /**
@@ -362,6 +296,10 @@ export function evaluateSettlePose(plan, progress) {
     if (p >= 1) {
         x = plan.to.x
         y = plan.to.y
+    } else if (plan.prevUnroll) {
+        const minX = Math.min(plan.from.x, plan.to.x, -safeW)
+        const maxX = plan.commit ? safeW : safeW - 1e-3
+        x = clamp(x, minX, maxX)
     } else if (plan.dir === 'next') {
         const minX = Math.min(plan.from.x, plan.to.x, -safeW)
         const maxX = plan.commit ? safeW : safeW - 1e-3
@@ -373,12 +311,12 @@ export function evaluateSettlePose(plan, progress) {
     }
     y = clamp(y, -0.25 * safeH, 1.25 * safeH)
 
-    return { dir: plan.dir, c: { ...plan.c }, d: { x, y } }
+    return { dir: plan.dir, prevUnroll: Boolean(plan.prevUnroll), c: { ...plan.c }, d: { x, y } }
 }
 
 export function deform(p, g) {
     if (g.flat) return { x: p.x, y: p.y, z: 0, nx: 0, ny: 0, nz: 1 }
-    const reflected = g.dir === 'prev'
+    const reflected = g.dir === 'prev' && !g.prevUnroll
     const x = reflected ? g.W - p.x : p.x
     const s = (x - g.o.x) * g.n.x + (p.y - g.o.y) * g.n.y
     const q = (x - g.o.x) * -g.n.y + (p.y - g.o.y) * g.n.x
@@ -412,7 +350,8 @@ export function deform(p, g) {
 
 export function clip(poly, g, threshold, greater) {
     if (!poly.length) return []
-    const value = (pt) => ((g.dir === 'prev' ? g.W - pt.x : pt.x) - g.o.x) * g.n.x + (pt.y - g.o.y) * g.n.y - threshold
+    const reflected = g.dir === 'prev' && !g.prevUnroll
+    const value = (pt) => ((reflected ? g.W - pt.x : pt.x) - g.o.x) * g.n.x + (pt.y - g.o.y) * g.n.y - threshold
     const out = []
     let a = poly[poly.length - 1]
     let av = value(a)
@@ -444,7 +383,7 @@ function appendTriangles(poly, out, g) {
     }
 }
 
-export function meshes(g) {
+export function meshes(g, steps = 48) {
     const rect = [{ x: 0, y: 0 }, { x: g.W, y: 0 }, { x: g.W, y: g.H }, { x: 0, y: g.H }]
     const flat = []
     const bend = []
@@ -453,7 +392,6 @@ export function meshes(g) {
     } else {
         appendTriangles(clip(rect, g, 0, false), flat, g)
         if (g.R) {
-            const steps = 48
             for (let i = 0; i < steps; i++) {
                 const strip = clip(clip(rect, g, (PI * g.R * i) / steps, true), g, (PI * g.R * (i + 1)) / steps, false)
                 appendTriangles(strip, bend, g)
@@ -462,4 +400,18 @@ export function meshes(g) {
         appendTriangles(clip(rect, g, PI * g.R, true), bend, g)
     }
     return { flat: new Float32Array(flat), bend: new Float32Array(bend) }
+}
+
+// Match the display grid first. On memory-constrained devices spend the
+// existing cache budget on the active pair before prefetching a third page.
+export function curlRaster(width, height, density = globalThis.devicePixelRatio || 1) {
+    const memory = globalThis.navigator?.deviceMemory
+    const small = memory > 0 && memory <= 2
+    const limit = small ? 3 * 1024 * 1024 : 6_000_000
+    const dpr = Math.min(Math.max(1, density), Math.sqrt(limit / Math.max(1, width * height)))
+    const pixelWidth = Math.max(1, Math.round(width * dpr))
+    const pixelHeight = Math.max(1, Math.round(height * dpr))
+    const cacheBudget = small ? 6 * 1024 * 1024 : 16_000_000
+    const pages = clamp(Math.floor(cacheBudget / (pixelWidth * pixelHeight)), 2, small ? 3 : 4)
+    return { pixelWidth, pixelHeight, dpr, pages }
 }

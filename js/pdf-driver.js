@@ -1,9 +1,6 @@
 import { identityAliases } from './document-identity.js'
 import { t } from './i18n.js'
-// PDF backend abstraction.
-// PDF.js is fallback; native Rust PDF engine is default acceleration in Tauri
-// path for local files. Both expose the same viewport-facing surface.
-
+import { resolvePdfFallbackPolicy } from './memory-profile.js'
 import { platformBridge } from './platformBridge.js'
 
 const abortError = () => new DOMException('Render cancelled', 'AbortError')
@@ -711,10 +708,11 @@ export class MuPdfTauriDriver {
         if (this._destroyed) throw new Error('Driver is destroyed')
         const nativePath = source?.nativePath || source?.path
         if (!nativePath) throw new Error('Native MuPDF requires a local file path')
+        const budget = platformBridge.getPdfRenderBudget?.() || null
         const savedStoreMb = typeof localStorage !== 'undefined' ? Number(localStorage.getItem('linden_pdf_store_mb')) : null
         const maxStoreMb = platformBridge.isAndroid
-            ? (globalThis.navigator?.deviceMemory > 4 ? 64 : 48)
-            : ((savedStoreMb && savedStoreMb >= 32 && savedStoreMb <= 1024) ? savedStoreMb : (source?.maxStoreMb ?? null))
+            ? (budget?.mupdfStoreMb || (globalThis.navigator?.deviceMemory > 4 ? 64 : 32))
+            : ((savedStoreMb && savedStoreMb >= 8 && savedStoreMb <= 1024) ? savedStoreMb : (source?.maxStoreMb ?? budget?.mupdfStoreMb ?? null))
         const windowLabel = platformBridge.getCurrentWindowLabel ? platformBridge.getCurrentWindowLabel() : null
         const meta = await platformBridge._invokeTauri('mupdf_open_document', {
             filePath: nativePath,
@@ -867,11 +865,10 @@ export class MuPdfTauriDriver {
 
     async planMobileRender(pageIndex, scale, { visiblePageRect = null, quality = 1, rotation = 0, memoryMb = null } = {}) {
         if (!this.docId) throw new Error('Document not loaded')
+        const profileRam = Number(platformBridge.getMemoryProfile?.()?.totalRamMb) || 0
         const resolvedMemoryMb = Number.isFinite(memoryMb) && memoryMb >= 0
             ? Math.round(memoryMb)
-            : (typeof globalThis.navigator?.deviceMemory === 'number' && globalThis.navigator.deviceMemory > 0
-                ? Math.round(globalThis.navigator.deviceMemory * 1024)
-                : 0)
+            : (profileRam > 0 ? Math.round(profileRam) : (typeof globalThis.navigator?.deviceMemory === 'number' && globalThis.navigator.deviceMemory > 0 ? Math.round(globalThis.navigator.deviceMemory * 1024) : 0))
         return platformBridge._invokeTauri('mupdf_plan_mobile_render', {
             docId: this.docId,
             pageIndex,
@@ -1198,11 +1195,17 @@ export class MuPdfTauriDriver {
 
     destroy() {
         this._destroyed = true
-        if (this.docId) platformBridge._invokeTauri('mupdf_close_document', { docId: this.docId }).catch(() => {})
+        const docId = this.docId
         this.docId = null
-        this.geometryCache.clear()
-        this._imageRectCache.clear()
+        this.geometryCache.clear(); this._imageRectCache.clear(); this._plainTextCache?.clear?.()
+        if (docId && !this._closePromise) {
+            this._closePromise = Promise.resolve(platformBridge._invokeTauri('mupdf_close_document', { docId }))
+                .then(res => (res && typeof res === 'object') ? { closed: Boolean(res.closed), status: res.status || (res.closed ? 'closed' : 'not_found'), timedOut: res.status === 'timeout' } : { closed: Boolean(res), status: res ? 'closed' : 'not_found', timedOut: false })
+                .catch(err => { console.warn('[PDF] mupdf_close_document warning:', err); return { closed: false, status: 'error', timedOut: false } })
+        }
+        return this._closePromise || Promise.resolve({ closed: true, status: 'not_found', timedOut: false })
     }
+    async destroyAsync() { return await this.destroy() }
 }
 
 const savedPdfPreparations = new Map()
@@ -1234,6 +1237,16 @@ async function prepareSavedPdfNativeSnapshot(snapshot) {
     try { return await task } finally { if (savedPdfPreparations.get(key) === task) savedPdfPreparations.delete(key) }
 }
 
+// Reopening a linked PDF from IndexedDB gives us a lazy blob and its source
+// descriptor. Only the initial file-open request carries directReadOnly.
+function directPdfPath(source, snapshot) {
+    if (source?.directReadOnly && (source.nativePath || source.path)) return source.nativePath || source.path
+    if (snapshot?.directReadOnly) return snapshot.nativeSnapshotPath || snapshot.nativePath || snapshot.path
+    if (!snapshot?.blob?.isLazySnapshot || snapshot.nativeSnapshotPath) return null
+    if (snapshot.sourceDescriptor?.kind !== 'linked-file') return null
+    return snapshot.nativePath || snapshot.sourceDescriptor.path
+}
+
 export class AdaptivePdfDriver {
     constructor({ nativePath = null, snapshot = null } = {}) {
         this.nativePath = nativePath
@@ -1247,9 +1260,7 @@ export class AdaptivePdfDriver {
         const password = source?.password || null
         let snap = this.snapshot
         const useNative = await MuPdfTauriDriver.isAvailable()
-        const directPath = (source?.directReadOnly && (source?.nativePath || source?.path))
-            || (snap?.directReadOnly && (snap?.nativeSnapshotPath || snap?.path))
-            || null
+        const directPath = directPdfPath(source, snap)
         if (directPath && useNative) {
             const native = new MuPdfTauriDriver()
             this.backend = native
@@ -1311,6 +1322,16 @@ export class AdaptivePdfDriver {
                 console.warn('[PDF] Native snapshot open failed; using PDF.js:', err)
             }
         }
+        const pdfBudget = platformBridge.getPdfRenderBudget?.()
+        const policy = resolvePdfFallbackPolicy({
+            isTauri: Boolean(platformBridge.isTauri), isAndroid: Boolean(platformBridge.isAndroid),
+            preferNativePdfOnly: Boolean(pdfBudget?.preferNativePdfOnly),
+            explicitEnginePreference: platformBridge.getExplicitAndroidPdfEnginePreference?.() ?? null,
+            nativeAvailable: useNative, failureKind: 'unavailable',
+        })
+        if (!policy.allowPdfJsFallback) {
+            throw Object.assign(new Error(t('pdf.error.lowMemoryNativeRequired')), { code: policy.reason })
+        }
         let blobToOpen = this.snapshot?.blob || source?.blob || source?.file || source
         if ((!blobToOpen || blobToOpen.size === 0 ||
             (blobToOpen.nativeSnapshotOnly && !blobToOpen.isLazySnapshot && !blobToOpen.materialize)) &&
@@ -1362,9 +1383,11 @@ export class AdaptivePdfDriver {
     getPageImageRects(...args) { return this.backend?.getPageImageRects?.(...args) || Promise.resolve([]) }
     destroy() {
         this._destroyed = true
-        this.backend?.destroy?.()
-        this.backend = null
+        const b = this.backend; this.backend = null
+        if (b && !this._closePromise) this._closePromise = Promise.resolve(b.destroy?.())
+        return this._closePromise || Promise.resolve({ closed: true, status: 'not_found', timedOut: false })
     }
+    async destroyAsync() { return await this.destroy() }
 }
 
 export class AdaptivePdfDriverLease {
@@ -1464,18 +1487,12 @@ export class AdaptivePdfDriverLease {
 }
 
 export function setMuPdfStoreLimit(maxMb) {
-    const val = Math.max(32, Math.min(1024, Number(maxMb) || 256))
-    if (typeof localStorage !== 'undefined') {
-        localStorage.setItem('linden_pdf_store_mb', String(val))
-    }
+    const val = Math.max(8, Math.min(1024, Number(maxMb) || 256))
+    if (typeof localStorage !== 'undefined') localStorage.setItem('linden_pdf_store_mb', String(val))
     platformBridge?._invokeTauri?.('mupdf_set_store_limit', { maxMb: val }).catch(() => {})
     return val
 }
-
 export function getMuPdfStoreLimit() {
-    if (typeof localStorage !== 'undefined') {
-        const v = Number(localStorage.getItem('linden_pdf_store_mb'))
-        if (v && v >= 32 && v <= 1024) return v
-    }
-    return 256
+    const v = typeof localStorage !== 'undefined' ? Number(localStorage.getItem('linden_pdf_store_mb')) : 0
+    return (v && v >= 8 && v <= 1024) ? v : 256
 }

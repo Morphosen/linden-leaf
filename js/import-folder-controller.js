@@ -73,10 +73,12 @@ export class ImportFolderController {
             }
         });
         this.events.on(this.dom.btnLinkFolder, 'click', () => this.linkLocalFolder());
-            this.initImportCenter();
+        this.initImportCenter()
     }
 
     dispose() {
+        clearTimeout(this._dismissTimer)
+        this._readerObserver?.disconnect()
         this.events.dispose()
         clearTimeout(this._linkedRescanTimer)
         this._importCenterInitialized = false
@@ -94,12 +96,6 @@ export class ImportFolderController {
     async importFiles(files) {
         if (!files || files.length === 0) return
         this.app.importQueue.enqueue(files)
-        const isReaderOpen = this.app.dom.readerView && this.app.dom.readerView.style.display !== 'none'
-        if (!isReaderOpen) {
-            this.showImportPanel()
-        } else {
-            this.minimizeImportPanel()
-        }
     }
 
     initImportCenter() {
@@ -107,7 +103,22 @@ export class ImportFolderController {
         this._importCenterInitialized = true
         this.app.importQueue.onBookSaved = () => this.app.bookshelf.refreshBookshelf()
 
-        this.importCenterMinimized = false
+        this.app.importQueue.onBatchStart = count => {
+            this.importCenterMinimized = count === 1
+            // Retained retryable failures may have kept the previous list visible.
+            if (this.dom.importTaskPanel.style.display === 'flex') this.renderImportTaskList()
+        }
+        // Reader visibility also changes on Android back, failed opens and window restore.
+        const reader = this.app.dom.readerView
+        if (reader) {
+            let display = reader.style.display
+            this._readerObserver = new MutationObserver(() => {
+                if (reader.style.display === display) return
+                display = reader.style.display
+                this.updateImportCenterUI()
+            })
+            this._readerObserver.observe(reader, { attributes: true, attributeFilter: ['style'] })
+        }
 
         this.events.on(this.dom.importDockBadge, 'click', () => {
             this.showImportPanel()
@@ -128,7 +139,7 @@ export class ImportFolderController {
 
         this.events.on(this.dom.btnImportRetryFailed, 'click', () => {
             for (const job of this.app.importQueue.jobs.values()) {
-                if (job.status === 'failed') {
+                if (this.app.importQueue.canRetry(job)) {
                     this.app.importQueue.retry(job.id)
                 }
             }
@@ -136,22 +147,12 @@ export class ImportFolderController {
         })
 
         this.events.on(this.dom.btnImportClearDone, 'click', () => {
-            for (const [id, job] of this.app.importQueue.jobs.entries()) {
-                if (job.status === 'succeeded' || job.status === 'cancelled') {
-                    this.app.importQueue.jobs.delete(id)
-                }
-            }
+            this.app.importQueue.clearCompleted()
             this.renderImportTaskList()
-            const summary = this.app.importQueue.getSummary()
-            this.updateImportCenterUI(summary)
-            if (summary.total === 0) {
-                this.closeImportPanel()
-            }
         })
 
         this.app.importQueue.onJobChange = (job) => {
-            this.renderImportTaskItem(job)
-            this.updateImportCenterUI(this.app.importQueue.getSummary())
+            if (this.dom.importTaskPanel.style.display === 'flex') this.renderImportTaskItem(job)
         }
 
         this.app.importQueue.onProgress = (summary) => {
@@ -164,51 +165,65 @@ export class ImportFolderController {
         }
     }
 
+    _hasActiveJobs(summary) {
+        return summary.queued > 0 || summary.running > 0 || summary.cancelling > 0
+    }
+
     showImportPanel() {
-        if (!this.dom.importTaskPanel) return
         this.importCenterMinimized = false
-        this.dom.importTaskPanel.style.display = 'flex'
-        if (this.dom.importDockBadge) this.dom.importDockBadge.style.display = 'none'
-        this.renderImportTaskList()
+        this.updateImportCenterUI()
     }
 
     minimizeImportPanel() {
-        if (!this.dom.importTaskPanel) return
         this.importCenterMinimized = true
-        this.dom.importTaskPanel.style.display = 'none'
-        const summary = this.app.importQueue.getSummary()
-        if (this.dom.importDockBadge && summary.total > 0) {
-            this.dom.importDockBadge.style.display = 'flex'
-        }
+        this.updateImportCenterUI()
     }
 
     closeImportPanel() {
-        if (!this.dom.importTaskPanel) return
-        this.dom.importTaskPanel.style.display = 'none'
-        const summary = this.app.importQueue.getSummary()
-        if (summary.running > 0 || summary.queued > 0) {
-            this.minimizeImportPanel()
-        } else {
-            this.importBatchDismissed = true
-            const currentBatchId = this.app.importQueue._batchId || 1
-            try {
-                localStorage.setItem('linden_import_dismissed_batch', String(currentBatchId))
-            } catch (e) {}
-            if (typeof this.app.importQueue.clearCompleted === 'function') {
-                this.app.importQueue.clearCompleted()
-            }
-            if (this.dom.importDockBadge) this.dom.importDockBadge.style.display = 'none'
-        }
+        const queue = this.app.importQueue
+        if (this._hasActiveJobs(queue.getSummary())) return this.minimizeImportPanel()
+        queue.clearCompleted({ includeFailed: true })
+        this.dom.importTaskList?.replaceChildren()
     }
 
-    updateImportCenterUI(summary) {
-        if (!summary) summary = this.app.importQueue.getSummary()
+    _syncImportPresentation(summary, active) {
+        const { importTaskPanel: panel, importDockBadge: dock } = this.dom
+        if (!panel || !dock) return
+        const reader = this.app.dom.readerView
+        const reading = reader && reader.style.display !== 'none'
+        const visible = summary.total > 0 && !reading
+        const expanded = visible && !this.importCenterMinimized
+        if (expanded && panel.style.display !== 'flex') this.renderImportTaskList()
+        panel.style.display = expanded ? 'flex' : 'none'
+        dock.style.display = visible && !expanded ? 'flex' : 'none'
 
-        const dismissedBatch = localStorage.getItem('linden_import_dismissed_batch')
-        const currentBatchId = this.app.importQueue._batchId || 0
-        if (dismissedBatch && String(currentBatchId) === String(dismissedBatch)) {
-            this.importBatchDismissed = true
+        if (active || !summary.total || summary.failed) {
+            clearTimeout(this._dismissTimer)
+            this._dismissTimer = null
+            return
         }
+        if (this._dismissTimer) return
+        // Only dismiss a settled, successful batch. Never take focus from
+        // someone inspecting the task list or touch a later import.
+        this._dismissTimer = setTimeout(() => {
+            this._dismissTimer = null
+            const latest = this.app.importQueue.getSummary()
+            if (this._hasActiveJobs(latest) || latest.failed) return
+            if (panel.querySelector(':focus-visible') || dock.matches(':focus-visible')) this.updateImportCenterUI(latest)
+            else this.closeImportPanel()
+        }, 1800)
+    }
+
+    refreshLocale() {
+        if (!this._importCenterInitialized) return
+        this.updateImportCenterUI()
+        if (this.dom.importTaskPanel.style.display === 'flex') this.renderImportTaskList()
+    }
+
+    updateImportCenterUI(summary = this.app.importQueue.getSummary()) {
+        const active = this._hasActiveJobs(summary)
+        this._syncImportPresentation(summary, active)
+        if (!summary.total) return
 
         if (this.dom.importPanelSummaryBadge) {
             this.dom.importPanelSummaryBadge.textContent = t('import.summary.totalBadge', { count: summary.total })
@@ -217,7 +232,7 @@ export class ImportFolderController {
         if (this.dom.importPanelStats) {
             if (summary.total === 0) {
                 this.dom.importPanelStats.textContent = t('import.summary.empty')
-            } else if (summary.running > 0 || summary.queued > 0) {
+            } else if (active) {
                 this.dom.importPanelStats.textContent = t('import.summary.inProgress', {
                     running: summary.running,
                     queued: summary.queued,
@@ -229,42 +244,14 @@ export class ImportFolderController {
             }
         }
 
-        if (this.dom.btnImportRetryFailed) {
-            this.dom.btnImportRetryFailed.style.display = summary.failed > 0 ? 'inline-block' : 'none'
-        }
-
-        const isReaderOpen = this.app.dom.readerView && this.app.dom.readerView.style.display !== 'none'
-
-        if (summary.running > 0 || summary.queued > 0) {
-            this.importBatchDismissed = false
-        }
-
-        if (summary.total > 0 && !this.importBatchDismissed) {
-            if (isReaderOpen) {
-                if (this.dom.importTaskPanel) this.dom.importTaskPanel.style.display = 'none'
-                if (summary.running > 0 || summary.queued > 0) {
-                    if (this.dom.importDockBadge) this.dom.importDockBadge.style.display = 'flex'
-                } else {
-                    if (this.dom.importDockBadge) this.dom.importDockBadge.style.display = 'none'
-                }
-            } else if (!this.importCenterMinimized) {
-                if (this.dom.importTaskPanel?.style.display !== 'flex') {
-                    this.showImportPanel()
-                }
-            } else if (this.importCenterMinimized && this.dom.importDockBadge) {
-                if (summary.running > 0 || summary.queued > 0) {
-                    this.dom.importDockBadge.style.display = 'flex'
-                } else {
-                    this.dom.importDockBadge.style.display = 'none'
-                }
-            }
-        } else {
-            if (this.dom.importDockBadge) this.dom.importDockBadge.style.display = 'none'
-            if (this.dom.importTaskPanel) this.dom.importTaskPanel.style.display = 'none'
-        }
+        const { btnImportRetryFailed, btnImportCancelAll, btnImportClearDone, importPanelStats } = this.dom
+        if (btnImportRetryFailed) btnImportRetryFailed.hidden = !(summary.retryable > 1)
+        if (btnImportCancelAll) btnImportCancelAll.hidden = summary.queued + summary.running < 2
+        if (btnImportClearDone) btnImportClearDone.hidden = !active || !summary.succeeded
+        if (importPanelStats) importPanelStats.parentElement.hidden = summary.total <= 1
 
         if (this.dom.importDockSpinner) {
-            if (summary.running > 0 || summary.queued > 0) {
+            if (active) {
                 this.dom.importDockSpinner.classList.add('active')
             } else {
                 this.dom.importDockSpinner.classList.remove('active')
@@ -272,11 +259,15 @@ export class ImportFolderController {
         }
 
         if (this.dom.importDockText) {
-            if (summary.running > 0 || summary.queued > 0) {
+            if (active) {
                 this.dom.importDockText.textContent = t('import.dock.running', {
-                    done: summary.succeeded + summary.failed,
+                    done: summary.succeeded + summary.failed + summary.cancelled,
                     total: summary.total
                 })
+            } else if (summary.cancelled === summary.total) {
+                this.dom.importDockText.textContent = t('import.status.cancelled')
+            } else if (summary.failed) {
+                this.dom.importDockText.textContent = t('import.dock.failed', { count: summary.failed })
             } else {
                 this.dom.importDockText.textContent = t('import.dock.done', {
                     succeeded: summary.succeeded,
@@ -313,7 +304,7 @@ export class ImportFolderController {
             this.dom.importTaskList.appendChild(itemEl)
         }
 
-        const sizeStr = job.fileSize ? ` · ${(job.fileSize / (1024 * 1024)).toFixed(1)} MB` : ''
+        const sizeStr = job.fileSize >= 0.1 * 1024 * 1024 ? ` · ${(job.fileSize / (1024 * 1024)).toFixed(1)} MB` : ''
         const statusMap = {
             queued: { label: t('import.status.queued'), cls: 'queued' },
             running: { label: job.progressText || t('import.status.running'), cls: 'running' },
@@ -323,12 +314,15 @@ export class ImportFolderController {
             cancelled: { label: t('import.status.cancelled'), cls: 'cancelled' }
         }
         const st = statusMap[job.status] || { label: job.status, cls: 'queued' }
-        const errHint = job.error ? `<div style="color: #ef4444; font-size: 0.7rem; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${escapeHTML(job.error)}">${escapeHTML(job.error)}</div>` : ''
+        const retryable = this.app.importQueue.canRetry(job)
+        const reselect = job.status === 'failed' && !retryable && job.errorType !== 'format'
+        const reason = [job.error, reselect && t('importQueue.progress.sourceLost')].filter(Boolean).join(' ')
+        const errHint = reason ? '<div class="import-task-error">' + escapeHTML(reason) + '</div>' : ''
 
         let actionBtn = ''
         if (job.status === 'queued' || job.status === 'running') {
             actionBtn = `<button class="import-task-btn" data-action="cancel" data-id="${job.id}">${escapeHTML(t('import.btn.cancel'))}</button>`
-        } else if (job.status === 'failed') {
+        } else if (retryable) {
             actionBtn = `<button class="import-task-btn" data-action="retry" data-id="${job.id}">${escapeHTML(t('import.btn.retry'))}</button>`
         }
 
@@ -380,10 +374,13 @@ export class ImportFolderController {
         try {
             const { makeBook } = await import('../foliate-js-main/view.js')
             const tempBook = await makeBook(fileBlob)
-            if (typeof tempBook.getCover === 'function') {
-                coverBlob = await tempBook.getCover()
+            try {
+                if (typeof tempBook.getCover === 'function') {
+                    coverBlob = await tempBook.getCover()
+                }
+            } finally {
+                tempBook.destroy?.()
             }
-            tempBook.destroy?.()
         } catch (e) {
             console.warn('tryExtractAndSaveCover foliate error:', e)
         }
@@ -391,14 +388,14 @@ export class ImportFolderController {
         // Secondary robust fallback for EPUB / CBZ files
         if (!coverBlob && (book.format === 'epub' || book.format === 'cbz' || fileBlob?.type?.includes('zip') || fileBlob?.type?.includes('epub') || book.title?.endsWith('.epub') || book.title?.endsWith('.cbz'))) {
             try {
-                const { makeZipLoader } = await import('../foliate-js-main/view.js')
-                const loader = await makeZipLoader(fileBlob)
-                const imgEntries = loader.entries.filter(e => /\.(jpe?g|png|webp)$/i.test(e.filename))
-                const coverEntry = imgEntries.find(e => /cover/i.test(e.filename)) || imgEntries[0]
-                if (coverEntry) {
+                const { withZipLoader } = await import('../foliate-js-main/view.js')
+                coverBlob = await withZipLoader(fileBlob, async (loader) => {
+                    const imgEntries = loader.entries.filter(e => /\.(jpe?g|png|webp)$/i.test(e.filename))
+                    const coverEntry = imgEntries.find(e => /cover/i.test(e.filename)) || imgEntries[0]
+                    if (!coverEntry) return null
                     const mime = coverEntry.filename.endsWith('.png') ? 'image/png' : 'image/jpeg'
-                    coverBlob = await loader.loadBlob(coverEntry.filename, mime)
-                }
+                    return await loader.loadBlob(coverEntry.filename, mime)
+                })
             } catch (e) {
                 console.warn('Fallback zip cover auto-heal error:', e)
             }
@@ -641,7 +638,7 @@ export class ImportFolderController {
                 }
             }
 
-            const inferredMime = format === 'pdf' ? 'application/pdf' : (format === 'txt' ? 'text/plain' : (format === 'epub' ? 'application/epub+zip' : `application/${format}`))
+            const inferredMime = format === 'pdf' ? 'application/pdf' : (format === 'md' ? 'text/markdown' : (format === 'txt' ? 'text/plain' : (format === 'epub' ? 'application/epub+zip' : `application/${format}`)))
 
             if (matchedBook) {
                 matchedExistingIds.add(matchedBook.id)

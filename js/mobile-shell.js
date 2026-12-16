@@ -23,7 +23,9 @@ import { resolveReadingState, setReadingStatus, updateBookTags } from './tags-ma
 import { escapeHTML, sanitizeSafeImageUrl, DEFAULT_READER_NAME, getGreetingPeriodKey, renderEditorialCoverHTML, mapHighlightDisplayColor } from './ui-format.js'
 import { getDefaultReaderSettings, resolveEffectiveReaderLayout } from './reader-style-builder.js'
 import { FEATURE_CURL_PAGE_TURN_ENABLED } from './page-turn-controller.js'
+import { installReaderSeek } from './mobile-reader-seek.js'
 import { renderMobileHomeTab } from './mobile-home-view.js'
+import { installMobileSelectSheetInterceptor, closeMobileSelectSheet } from './mobile-select-sheet.js'
 
 const LEGACY_DEFAULT_READER_NAMES = new Set(['Linden 读者', '我的书架', '读者'])
 
@@ -257,6 +259,7 @@ export class MobileShellController {
             handleViewportChange()
         }
         this.handleResize()
+        installMobileSelectSheetInterceptor()
 
         // 4. Hook TTS Player State Changes
         ttsPlayer.onStateChange((state) => {
@@ -381,7 +384,7 @@ export class MobileShellController {
                 'color: var(--text-muted, var(--mobile-text-muted, #6b7280))'
             ].join('; ')
             overlay.innerHTML = `
-                <div class="mobile-reader-loading-title" style="font-size: 15px; font-weight: 600; color: var(--text-primary, var(--mobile-text, inherit)); max-width: 80vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;"></div>
+                <div class="mobile-reader-loading-title" style="font-size: 15px; font-weight: 600; color: var(--text-primary, var(--mobile-text-main, inherit)); max-width: 80vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;"></div>
                 <div class="mobile-reader-loading-label" style="font-size: 13px; opacity: 0.78;"></div>
             `
             host.appendChild(overlay)
@@ -401,6 +404,7 @@ export class MobileShellController {
 
     beginReaderSessionLoading(bookTitle = '') {
         this._isReaderSessionLoading = true
+        this.readerSeek?.clear()
         this._pdfScrubbing = false
         this._pdfScrubBook = null
         this.hasReaderChapter = false
@@ -463,7 +467,9 @@ export class MobileShellController {
             this.setReaderToolsVisible(false)
             this.syncPdfControls()
             this.updateMiniPlayerState(ttsPlayer.state)
+            platformBridge.setImmersiveStatusBar?.(true)
         } else {
+            platformBridge.setImmersiveStatusBar?.(false)
             this._homeOpeningBookId = null
             this.finishReaderSessionLoading()
             document.body.classList.remove('mobile-pdf-reading', 'mobile-pdf-tools-visible')
@@ -2252,6 +2258,9 @@ export class MobileShellController {
         if (!this.readerToolsVisible) {
             this.closeAllSheets()
         }
+        if (this.isInReader) {
+            platformBridge.setImmersiveStatusBar?.(!this.readerToolsVisible)
+        }
         this.syncPdfControls()
     }
 
@@ -2260,6 +2269,7 @@ export class MobileShellController {
     }
 
     updateReaderProgress(pctDisplay, chName) {
+        this.readerSeek?.refresh(pctDisplay)
         const progressEl = document.getElementById('mobile-reader-progress-pct')
         const chapterEl = document.getElementById('mobile-reader-chapter-name')
         if (progressEl) progressEl.innerText = `${pctDisplay}%`
@@ -2267,7 +2277,30 @@ export class MobileShellController {
             this.hasReaderChapter = true
             chapterEl.innerText = chName
         }
+        this._syncReflowRunningChrome(pctDisplay, chName)
         this.syncPdfControls()
+    }
+
+    _syncReflowRunningChrome(pctDisplay, chName) {
+        if (!this.isMobileViewport() || !this.isInReader) return
+        const renderer = window.app?.foliateView?.renderer
+        if (!renderer || renderer.scrolled) return
+        const resolvedChapter = (chName && String(chName).trim())
+            || (this.hasReaderChapter ? document.getElementById('mobile-reader-chapter-name')?.innerText?.trim() : '')
+            || document.getElementById('mobile-reader-title')?.innerText?.trim()
+            || ''
+        if (Array.isArray(renderer.heads) && renderer.heads[0]) {
+            renderer.heads[0].textContent = resolvedChapter
+        }
+        if (Array.isArray(renderer.feet) && renderer.feet[0]) {
+            const pages = Number(renderer.pages) || 0
+            const textPages = pages > 2 ? pages - 2 : 0
+            const curPage = textPages > 0 ? Math.max(1, Math.min(textPages, Number(renderer.page) || 1)) : 0
+            const pctText = pctDisplay != null && pctDisplay !== '' ? `${pctDisplay}%` : ''
+            renderer.feet[0].textContent = textPages > 1
+                ? (pctText ? `${curPage} / ${textPages} · ${pctText}` : `${curPage} / ${textPages}`)
+                : pctText
+        }
     }
 
     updateUserProfileDisplay(displayName) {
@@ -2292,6 +2325,7 @@ export class MobileShellController {
         })
         document.getElementById('btn-mobile-pdf-page')?.addEventListener('click', () => this.openSheet('pdf-page'))
         const pageSlider = document.getElementById('mobile-pdf-page-slider')
+        this.readerSeek = installReaderSeek(document.getElementById('mobile-reader-bottom-bar'), pageSlider)
         pageSlider?.addEventListener('pointerdown', () => {
             this._pdfScrubBook = window.app?.currentBookId
             this._pdfScrubbing = true
@@ -2812,6 +2846,7 @@ export class MobileShellController {
     }
 
     handleBackPress() {
+        if (closeMobileSelectSheet()) return true
         const historyDialog = document.getElementById('mobile-history-actions-dialog')
         if (historyDialog?.open) { historyDialog.close(); return true }
         // 1. Now Playing full sheet open?

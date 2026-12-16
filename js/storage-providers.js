@@ -518,17 +518,17 @@ export class OneDriveStorageProvider extends StorageProvider {
         return this.authenticate();
     }
 
-    async authenticate() {
+    async authenticate({ forceRefresh = false } = {}) {
         if (!this.clientId) {
             return { success: false, error: t('provider.onedrive.missingClientId') };
         }
         if (!this.accessToken) {
             await this.loadToken();
         }
-        if (!this.accessToken) {
+        if (!this.accessToken && !this.refreshToken) {
             return { success: false, error: t('provider.onedrive.missingToken') };
         }
-        if (this.expiresAt && Date.now() >= this.expiresAt) {
+        if (forceRefresh || !this.accessToken || (this.expiresAt && Date.now() >= this.expiresAt)) {
             if (this.refreshToken) {
                 const refreshed = await this.refreshAccessToken();
                 if (!refreshed) {
@@ -542,34 +542,39 @@ export class OneDriveStorageProvider extends StorageProvider {
     }
 
     async refreshAccessToken() {
-        // Controlled token renewal implementation (RFC 6749)
+        // Single-flight controlled token renewal implementation (RFC 6749)
         if (!this.refreshToken || !this.clientId) return false;
-        try {
-            const resp = await fetch('https://login.microsoftonline.com/common/oauth2/v2.0/token', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-                body: new URLSearchParams({
-                    client_id: this.clientId,
-                    grant_type: 'refresh_token',
-                    refresh_token: this.refreshToken,
-                    scope: (this.grantedScopes?.length ? this.grantedScopes.join(' ') : 'Files.ReadWrite.AppFolder offline_access')
-                })
-            });
-            if (resp.ok) {
-                const data = await resp.json();
-                const scopes = data.scope ? String(data.scope).split(/\s+/).map(x => x.toLowerCase()) : this.grantedScopes;
-                if (!data.access_token || (Array.isArray(scopes) && scopes.length && !scopes.includes('files.readwrite.appfolder'))) return false;
-                if (Array.isArray(scopes)) this.grantedScopes = scopes;
-                this.accessToken = data.access_token;
-                if (data.refresh_token) this.refreshToken = data.refresh_token;
-                this.expiresAt = Date.now() + (data.expires_in || 3600) * 1000;
-                await this.saveToken();
-                return true;
+        if (this._refreshPromise) return await this._refreshPromise;
+        const run = (async () => {
+            try {
+                const resp = await fetch('https://login.microsoftonline.com/common/oauth2/v2.0/token', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                    body: new URLSearchParams({
+                        client_id: this.clientId,
+                        grant_type: 'refresh_token',
+                        refresh_token: this.refreshToken,
+                        scope: (this.grantedScopes?.length ? this.grantedScopes.join(' ') : 'Files.ReadWrite.AppFolder offline_access')
+                    })
+                });
+                if (resp.ok) {
+                    const data = await resp.json();
+                    const scopes = data.scope ? String(data.scope).split(/\s+/).map(x => x.toLowerCase()) : this.grantedScopes;
+                    if (!data.access_token || (Array.isArray(scopes) && scopes.length && !scopes.includes('files.readwrite.appfolder'))) return false;
+                    if (Array.isArray(scopes)) this.grantedScopes = scopes;
+                    this.accessToken = data.access_token;
+                    if (data.refresh_token) this.refreshToken = data.refresh_token;
+                    this.expiresAt = Date.now() + (data.expires_in || 3600) * 1000;
+                    await this.saveToken();
+                    return true;
+                }
+            } catch (e) {
+                console.warn('[OneDriveStorageProvider] Token refresh failed:', e);
             }
-        } catch (e) {
-            console.warn('[OneDriveStorageProvider] Token refresh failed:', e);
-        }
-        return false;
+            return false;
+        })();
+        this._refreshPromise = run;
+        try { return await run; } finally { if (this._refreshPromise === run) this._refreshPromise = null; }
     }
 
     async readFile(fileName = 'linden_sync_data.json') {
@@ -784,10 +789,16 @@ export class OneDriveStorageProvider extends StorageProvider {
         return { success: true, accessToken: this.accessToken, accountId: this.accountId };
     }
 
+    async logout() {
+        return await this.revokeToken();
+    }
+
     async revokeToken() {
+        this._refreshPromise = null;
         this.accessToken = '';
         this.refreshToken = '';
         this.expiresAt = 0;
+        this.accountId = '';
         try {
             const key = this.getCredentialKey();
             const bridge = (typeof window !== 'undefined' ? window.platformBridge : null) || defaultBridge;
@@ -798,8 +809,10 @@ export class OneDriveStorageProvider extends StorageProvider {
             }
             if (typeof sessionStorage !== 'undefined') sessionStorage.removeItem(key);
             if (typeof localStorage !== 'undefined') localStorage.removeItem(key);
-        } catch (_) {}
-        return true;
+        } catch (err) {
+            console.warn('[OneDriveStorageProvider] Local credential cleanup warning:', err?.message || err);
+        }
+        return { localCleared: true, remoteRevoked: true };
     }
 
     async saveToken() {
@@ -919,17 +932,17 @@ export class GoogleDriveStorageProvider extends StorageProvider {
         return this.authenticate();
     }
 
-    async authenticate() {
+    async authenticate({ forceRefresh = false } = {}) {
         if (!this.clientId) {
             return { success: false, error: t('provider.gdrive.missingClientId') };
         }
         if (!this.accessToken) {
             await this.loadToken();
         }
-        if (!this.accessToken) {
+        if (!this.accessToken && !this.refreshToken) {
             return { success: false, error: t('provider.gdrive.missingToken') };
         }
-        if (this.expiresAt && Date.now() >= this.expiresAt) {
+        if (forceRefresh || !this.accessToken || (this.expiresAt && Date.now() >= this.expiresAt)) {
             if (this.refreshToken) {
                 const refreshed = await this.refreshAccessToken();
                 if (!refreshed) {
@@ -944,31 +957,36 @@ export class GoogleDriveStorageProvider extends StorageProvider {
 
     async refreshAccessToken() {
         if (!this.refreshToken || !this.clientId) return false;
-        try {
-            const resp = await fetch('https://oauth2.googleapis.com/token', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-                body: new URLSearchParams({
-                    client_id: this.clientId,
-                    grant_type: 'refresh_token',
-                    refresh_token: this.refreshToken
-                })
-            });
-            if (resp.ok) {
-                const data = await resp.json();
-                const scopes = data.scope ? String(data.scope).split(/\s+/).map(x => x.toLowerCase()) : this.grantedScopes;
-                if (!data.access_token || (Array.isArray(scopes) && scopes.length && !scopes.includes('https://www.googleapis.com/auth/drive.appdata'))) return false;
-                if (Array.isArray(scopes)) this.grantedScopes = scopes;
-                this.accessToken = data.access_token;
-                if (data.refresh_token) this.refreshToken = data.refresh_token;
-                this.expiresAt = Date.now() + (data.expires_in || 3600) * 1000;
-                await this.saveToken();
-                return true;
+        if (this._refreshPromise) return await this._refreshPromise;
+        const run = (async () => {
+            try {
+                const resp = await fetch('https://oauth2.googleapis.com/token', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                    body: new URLSearchParams({
+                        client_id: this.clientId,
+                        grant_type: 'refresh_token',
+                        refresh_token: this.refreshToken
+                    })
+                });
+                if (resp.ok) {
+                    const data = await resp.json();
+                    const scopes = data.scope ? String(data.scope).split(/\s+/).map(x => x.toLowerCase()) : this.grantedScopes;
+                    if (!data.access_token || (Array.isArray(scopes) && scopes.length && !scopes.includes('https://www.googleapis.com/auth/drive.appdata'))) return false;
+                    if (Array.isArray(scopes)) this.grantedScopes = scopes;
+                    this.accessToken = data.access_token;
+                    if (data.refresh_token) this.refreshToken = data.refresh_token;
+                    this.expiresAt = Date.now() + (data.expires_in || 3600) * 1000;
+                    await this.saveToken();
+                    return true;
+                }
+            } catch (e) {
+                console.warn('[GoogleDriveStorageProvider] Token refresh failed:', e);
             }
-        } catch (e) {
-            console.warn('[GoogleDriveStorageProvider] Token refresh failed:', e);
-        }
-        return false;
+            return false;
+        })();
+        this._refreshPromise = run;
+        try { return await run; } finally { if (this._refreshPromise === run) this._refreshPromise = null; }
     }
 
     async findAppFile(fileName = 'linden_sync_data.json') {
@@ -1206,15 +1224,30 @@ export class GoogleDriveStorageProvider extends StorageProvider {
         return { success: true, accessToken: this.accessToken, accountId: this.accountId };
     }
 
+    async logout() {
+        return await this.revokeToken();
+    }
+
     async revokeToken() {
+        this._refreshPromise = null;
+        let remoteRevoked = true;
+        let remoteError = null;
         if (this.accessToken) {
             try {
-                await fetch(`https://oauth2.googleapis.com/revoke?token=${encodeURIComponent(this.accessToken)}`, { method: 'POST' });
-            } catch (_) {}
+                const resp = await fetch(`https://oauth2.googleapis.com/revoke?token=${encodeURIComponent(this.accessToken)}`, { method: 'POST' });
+                if (!resp.ok) {
+                    remoteRevoked = false;
+                    remoteError = `HTTP ${resp.status}`;
+                }
+            } catch (err) {
+                remoteRevoked = false;
+                remoteError = err?.message || String(err);
+            }
         }
         this.accessToken = '';
         this.refreshToken = '';
         this.expiresAt = 0;
+        this.accountId = '';
         try {
             const key = this.getCredentialKey();
             const bridge = (typeof window !== 'undefined' ? window.platformBridge : null) || defaultBridge;
@@ -1225,8 +1258,10 @@ export class GoogleDriveStorageProvider extends StorageProvider {
             }
             if (typeof sessionStorage !== 'undefined') sessionStorage.removeItem(key);
             if (typeof localStorage !== 'undefined') localStorage.removeItem(key);
-        } catch (_) {}
-        return true;
+        } catch (err) {
+            console.warn('[GoogleDriveStorageProvider] Local credential cleanup warning:', err?.message || err);
+        }
+        return { localCleared: true, remoteRevoked, remoteError };
     }
 
     async saveToken() {

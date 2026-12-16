@@ -978,6 +978,65 @@ pub fn android_get_system_insets(app_handle: tauri::AppHandle) -> Result<SystemI
     }
 }
 
+#[tauri::command]
+pub fn android_set_immersive_status_bar(app_handle: tauri::AppHandle, hidden: bool) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        use tauri::Manager;
+        #[derive(Serialize)] struct Args { hidden: bool }
+        let bridge = app_handle.try_state::<crate::LindenMobileBridge>().ok_or_else(|| "LindenMobileBridge not initialized".to_string())?;
+        bridge.0.run_mobile_plugin::<serde_json::Value>("setImmersiveStatusBar", Args { hidden }).map(|_| ()).map_err(|e| format!("setImmersiveStatusBar failed: {e}"))
+    }
+    #[cfg(not(target_os = "android"))] { let _ = (app_handle, hidden); Ok(()) }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AndroidMemoryProfile {
+    #[serde(default)]
+    pub total_ram_mb: i32,
+    #[serde(default)]
+    pub avail_ram_mb: i32,
+    #[serde(default)]
+    pub low_memory: bool,
+    #[serde(default)]
+    pub is_low_ram_device: bool,
+    #[serde(default)]
+    pub memory_class_mb: i32,
+    #[serde(default)]
+    pub large_memory_class_mb: i32,
+    #[serde(default)]
+    pub sdk_int: i32,
+    #[serde(default)]
+    pub webview_major_version: i32,
+    #[serde(default)]
+    pub webview_package: String,
+    #[serde(default)]
+    pub tier: String,
+}
+
+#[tauri::command]
+pub fn android_get_memory_profile(app_handle: tauri::AppHandle) -> Result<AndroidMemoryProfile, String> {
+    #[cfg(target_os = "android")]
+    {
+        use tauri::Manager;
+        let bridge = app_handle
+            .try_state::<crate::LindenMobileBridge>()
+            .ok_or_else(|| "LindenMobileBridge not initialized".to_string())?;
+        #[derive(Serialize)]
+        struct EmptyArgs {}
+        bridge
+            .0
+            .run_mobile_plugin::<AndroidMemoryProfile>("getMemoryProfile", EmptyArgs {})
+            .map_err(|e| format!("getMemoryProfile failed: {e}"))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app_handle;
+        Ok(AndroidMemoryProfile::default())
+    }
+}
+
 #[derive(Serialize)]
 #[allow(dead_code)]
 struct SetSleepTimerReq {
@@ -1424,5 +1483,13 @@ mod tests {
             parsed_export.uri.as_deref(),
             Some("content://com.android.externalstorage.documents/document/notes.md")
         );
+
+        let parsed_mem: AndroidMemoryProfile = serde_json::from_str(
+            r#"{"totalRamMb":2048,"availRamMb":512,"lowMemory":true,"isLowRamDevice":true,"memoryClassMb":128,"largeMemoryClassMb":256,"sdkInt":30,"webviewMajorVersion":124,"webviewPackage":"com.google.android.webview","tier":"ultra_low"}"#
+        ).unwrap();
+        assert_eq!(parsed_mem.total_ram_mb, 2048);
+        assert!(parsed_mem.is_low_ram_device);
+        assert_eq!(parsed_mem.webview_major_version, 124);
+        assert_eq!(parsed_mem.tier, "ultra_low");
     }
 }

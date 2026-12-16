@@ -2,6 +2,7 @@ pub mod dialog;
 pub mod fs;
 pub mod window;
 pub mod sync;
+pub(crate) mod sync_webdav;
 pub mod mupdf;
 pub mod ai;
 pub mod ai_companion;

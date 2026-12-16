@@ -229,6 +229,12 @@ const browserPage = String.raw`<!doctype html><body><script type="module">
         const { View } = await import('/reader/foliate-js-main/view.js')
         const { EPUB } = await import('/reader/foliate-js-main/epub.js')
         const { Overlayer } = await import('/reader/foliate-js-main/overlayer.js')
+        const rects = [20, 46].map(top => new DOMRect(8, top, 125, 21))
+        const marker = Overlayer.highlight(rects, { color: '#e87a94', opacity: .35 })
+        check(marker.children.length === 2 && marker.querySelectorAll('path').length > 2, 'Missing per-line pigment')
+        check(!marker.querySelector('filter') && marker.style.mixBlendMode === 'multiply', 'Light marker paint')
+        const plain = Overlayer.highlight(rects, { realisticPen: false, isDark: true })
+        check(plain.querySelectorAll('rect').length === 2 && plain.style.mixBlendMode === 'screen', 'Plain marker fallback')
         const { EpubRangeEditor, validateEditedHighlightRange } = await import('/reader/js/epub-range-editor.js')
         const passage = 'Alpha beta gamma delta epsilon zeta. The next sentence follows.'
         const files = {
@@ -431,6 +437,9 @@ const browserPage = String.raw`<!doctype html><body><script type="module">
         const txt = new web.File([text], 'progress-fixture.txt', { type: 'text/plain' })
         const fixture = (await web.app.importFilesAndWait([txt])).find(job => job.status === 'succeeded')
         check(fixture?.bookId, 'Progress fixture import failed')
+        const importPanel = web.document.getElementById('import-task-panel')
+        const dock = web.document.getElementById('import-dock-badge')
+        check(!importPanel.offsetWidth && dock.offsetWidth > 0, 'Single import should only show its compact receipt')
         const errors = []
         const originalError = web.console.error
         web.console.error = (...args) => { errors.push(args.map(arg => arg?.message || String(arg)).join(' ')) }
@@ -439,6 +448,7 @@ const browserPage = String.raw`<!doctype html><body><script type="module">
         } finally {
             web.console.error = originalError
         }
+        check(!importPanel.offsetWidth && !dock.offsetWidth, 'Import UI crossed into the reader')
         const reader = web.app.foliateView
         check(reader?.book.sections.length, 'Progress fixture did not open in the reader: ' + errors.join(' | '))
         await reader.goToFraction(0.7)
@@ -513,6 +523,10 @@ const browserPage = String.raw`<!doctype html><body><script type="module">
         const txt = new web.File(['Chapter 1\nThe local test book works without a server.'], 'offline-fixture.txt', { type: 'text/plain' })
         const jobs = await web.app.importFilesAndWait([txt])
         check(jobs.some(job => job.status === 'succeeded'), 'Offline local file import failed')
+        await new Promise(resolve => setTimeout(resolve, 2100))
+        check(!web.document.querySelector('#import-dock-badge').offsetWidth &&
+            !web.document.querySelector('#import-task-panel').offsetWidth, 'Completed import still visible')
+        check(web.app.importQueue.getSummary().total === 0 && jobs[0].bookId, 'Receipt cleanup lost the returned job')
         await fetch('/verdict', { method: 'POST', body: 'PASS' })
     } catch (error) {
         await fetch('/verdict', { method: 'POST', body: error.stack || String(error) })
@@ -577,7 +591,7 @@ test('Edge renders OPDS, safely edits EPUB/TXT ranges, inserts companion drafts,
     let timeout
     try {
         await new Promise((ready, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', ready) })
-        child = spawn(browser, ['--headless=new', '--no-first-run', '--disable-background-networking', '--disable-extensions',
+        child = spawn(browser, ['--edge-skip-compat-layer-relaunch', '--headless=new', '--no-first-run', '--disable-background-networking', '--disable-extensions',
             '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1', '--disable-gpu', '--user-data-dir=' + profile,
             'http://127.0.0.1:' + server.address().port], { stdio: 'ignore', windowsHide: true })
         child.once('error', error => finish(error.message))

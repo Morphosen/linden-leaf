@@ -74,9 +74,9 @@ import {
 
 import { acquireSyncLock } from '../js/sync-v3/locks.js'
 import { SyncRepository, V3_STORE_NAMES } from '../js/sync-v3/repository.js'
-import { EpochRecoveryRequired, SyncV3Engine } from '../js/sync-v3/engine.js'
+import { SyncV3Engine } from '../js/sync-v3/engine.js'
 import { NO_AUTO_DELETE, VERIFIED_DELETE, createObjectStore } from '../js/sync-v3/transport.js'
-import { decodeAuthoritySnapshot, encodeAuthoritySnapshot, recoverNewEpoch, rotateEpoch } from '../js/sync-v3/migration.js'
+import { decodeAuthoritySnapshot, encodeAuthoritySnapshot } from '../js/sync-v3/migration.js'
 import { prepareBookAsset, readBookAsset } from '../js/sync-v3/assets.js'
 
 test('C1 provider adapters use isolated paginated discovery and immutable provider IDs', async () => {
@@ -102,11 +102,11 @@ test('C1 provider adapters use isolated paginated discovery and immutable provid
         if (url.searchParams.get('alt') === 'media') return new Response(bytes)
         assert.equal(url.searchParams.get('spaces'), 'appDataFolder')
         return url.searchParams.has('pageToken')
-            ? Response.json({ files: [{ id: 'second', name: 'll3-linden-e1-main-two.pack' }] })
-            : Response.json({ nextPageToken: 'page2', files: [{ id: 'first', name: 'll3-linden-e1-main-one.pack' }] })
+            ? Response.json({ files: [{ id: 'second', name: 'll4-linden-main-two.pack' }] })
+            : Response.json({ nextPageToken: 'page2', files: [{ id: 'first', name: 'll4-linden-main-one.pack' }] })
     } })
     assert.deepEqual((await google.list('main')).map(row => row.id), ['first', 'second'])
-    const name = 'll3-linden-e1-main-one.pack'
+    const name = 'll4-linden-main-one.pack'
     const id = await google.reserve('main', name)
     assert.equal((await google.put('main', name, bytes, { id })).id, 'reserved')
     await google.remove('main', { name, id })
@@ -125,13 +125,13 @@ test('C1 provider adapters use isolated paginated discovery and immutable provid
         if (url.pathname.endsWith('/delta')) {
             deltaStarts++
             return Response.json({
-                value: [{ id: 'A', name: 'll3-linden-e1-hot-a.pack', file: {}, parentReference: { id: 'hot-folder' } }],
+                value: [{ id: 'A', name: 'll4-linden-hot-a.pack', file: {}, parentReference: { id: 'hot-folder' } }],
                 '@odata.nextLink': endpoint + '/fixture?next=2'
             })
         }
         assert.equal(url.searchParams.get('next'), '2')
         return Response.json({
-            value: [{ id: 'B', name: 'll3-linden-e1-hot-b.pack', file: {}, parentReference: { id: 'hot-folder' } }],
+            value: [{ id: 'B', name: 'll4-linden-hot-b.pack', file: {}, parentReference: { id: 'hot-folder' } }],
             '@odata.deltaLink': endpoint + '/fixture?delta=expired'
         })
     } })
@@ -148,7 +148,7 @@ test('C1 provider adapters use isolated paginated discovery and immutable provid
         },
         webdavDeletePath: async (_config, path, etag) => { webdavCalls.push({ path, etag }); return true },
         localWriteSyncBytes: async (path, _bytes, options) => {
-            assert.match(path, /ll3\/linden\/main\//)
+            assert.match(path, /ll4\/linden\/main\//)
             assert.equal(options.createOnly, true)
             return { success: true }
         }
@@ -157,8 +157,8 @@ test('C1 provider adapters use isolated paginated discovery and immutable provid
     const ref = await webdav.put('main', name, bytes)
     await webdav.remove('main', ref)
     assert.deepEqual(webdavCalls, [
-        { path: 'll3/linden/main/' + name, options: { ifNoneMatch: true } },
-        { path: 'll3/linden/main/' + name, etag: '"fixture"' }
+        { path: 'll4/linden/main/' + name, options: { ifNoneMatch: true } },
+        { path: 'll4/linden/main/' + name, etag: '"fixture"' }
     ])
     await assert.rejects(webdav.remove('main', { ...ref, id: 'different-object' }), /identity/)
     const local = createObjectStore('local_folder', { folderPath: 'C:/mock' }, {}, bridge, { libraryId: 'linden' })
@@ -198,6 +198,7 @@ async function runtimeReplica() {
         const db = await import('../js/db.js?v3runtime=' + ++testDatabases)
         await db.openDB()
         const repo = db.getSyncRepository()
+        await repo.ensureMeta({ libraryId: 'linden' })
         await repo.setActorMode('strict')
         return { db, repo }
     } finally {
@@ -290,7 +291,7 @@ test('Reader progress persists with a reading-session token and advances only th
     assert.equal(await db.updateBookProgress('reading-book', next, { progressToken: session.token }), true)
     assert.equal(await db.updateBookProgress('reading-book', position, { progressToken: session }), false)
     await assert.rejects(db.updateBookProgress('reading-book', { ...next, updatedAt: 120 }, {
-        progressToken: { ...session, token: { ...session.token, epoch: session.token.epoch + 1 } }
+        progressToken: { ...session, token: { ...session.token, libraryId: 'other-lib' } }
     }), /Observation token entity, library, or epoch mismatch/)
     assert.deepEqual((await db.getBook('reading-book')).progress, next)
     const entity = (await repo.getAllEntitiesMap()).get(session.token.entityKey)
@@ -366,7 +367,7 @@ test('SyncV3Engine compacts several hot books and checks grace, provider, and th
     for (let index = 0; index < 24; index++) {
         const key = canonicalEntityKey(makeProgressKey('book-' + index, 'r1'))
         const state = editEntity(EMPTY_ENTITY, 'reader', { position: ['put', { fraction: 0.5, page: index + 1 }] }).state
-        const pack = await encodePack({ libraryId: 'linden', epoch: 1, lane: 'hot', streamId: 'old-reader',
+        const pack = await encodePack({ libraryId: 'linden', lane: 'hot', streamId: 'old-reader',
             pubSeq: index + 1, stateMap: new Map([[key, state]]) })
         sourceRows.push(store.seed('hot', pack.fileName, pack.bytes))
     }
@@ -403,20 +404,7 @@ test('SyncV3Engine compacts several hot books and checks grace, provider, and th
     assert.ok(store.rows.has(asset.id))
 })
 
-test('SyncV3Engine detects a sealed future epoch in main before looking at hot', async () => {
-    const now = () => 700000000
-    const store = new TestObjectStore(now)
-    const replica = await runtimeReplica()
-    const engine = runtimeEngine(replica, store, now)
-    const seal = await encodePack({ libraryId: 'linden', epoch: 2, lane: 'main', streamId: 'new-epoch',
-        pubSeq: 1, height: 1, extraMeta: { epochSeal: { previousEpoch: 1 } }, stateMap: new Map() })
-    store.seed('main', seal.fileName, seal.bytes)
-    await assert.rejects(engine.sync(), error => error instanceof EpochRecoveryRequired && error.remoteEpoch === 2)
-    assert.deepEqual(store.listed, ['main'])
-    assert.equal(store.counts.packWritten, 0)
-})
-
-test('Cloud book assets stay lazy during peer metadata edits and remain readable across epoch rotation', async () => {
+test('Cloud book assets stay lazy during peer metadata edits and remain downloadable on demand', async () => {
     let tick = 500000000
     const now = () => tick
     const cloud = new TestObjectStore(now)
@@ -427,7 +415,7 @@ test('Cloud book assets stay lazy during peer metadata edits and remain readable
 
     const bookBytes = new Uint8Array(64 * 1024)
     for (let i = 0; i < bookBytes.length; i++) bookBytes[i] = (i * 31 + 7) & 0xff
-    const longNote = Array.from({ length: 2000 }, (_, i) => 'epoch-note-' + i.toString(16) + ';').join('')
+    const longNote = Array.from({ length: 2000 }, (_, i) => 'll4-note-' + i.toString(16) + ';').join('')
     await uploader.db.saveBook({ id: 'book-cloud', title: 'Cloud Book', format: 'epub' })
     const prepared = await prepareBookAsset(new Blob([bookBytes], { type: 'application/epub+zip' }))
     await uploader.db.setSyncBookAsset('book-cloud', prepared.manifest, prepared.blocks)
@@ -451,20 +439,13 @@ test('Cloud book assets stay lazy during peer metadata edits and remain readable
     assert.equal(cloud.counts.assetReads, readsBeforeRename, 'Editing metadata on a cloud-only book must not GET book chunks')
     assert.equal(cloud.counts.assetWritten, assetsAfterUpload)
 
-    // Peer rotates epoch 1 -> 2 without holding local copies of cloud-only book chunks.
-    const memoryBackup = async (bytes, digest) => ({ name: 'mem-' + digest.slice(0, 8) + '.llbackup', size: bytes.byteLength })
-    const rotated = await rotateEpoch(peer.repo, options => peerSync.sync(options), memoryBackup)
-    assert.equal(rotated.epoch, 2)
-    assert.equal(rotated.sealed, true)
-    assert.equal(cloud.counts.assetWritten, assetsAfterUpload, 'Rotating epochs must not duplicate content-addressed assets')
-
-    // On-demand book download in epoch 2 must still resolve the epoch-1 canonical asset block.
+    // On-demand book download resolves the canonical asset block without touching extra assets.
     const downloadedBlob = await readBookAsset(peer.repo, cloud, await peer.repo.ensureMeta(), peerBooks[0].syncAsset)
-    assert.ok(downloadedBlob, 'Book asset must remain downloadable after epoch rotation')
+    assert.ok(downloadedBlob, 'Book asset must remain downloadable on demand')
     assert.deepEqual(new Uint8Array(await downloadedBlob.arrayBuffer()), bookBytes)
 })
 
-test('recoverNewEpoch prunes pre-rotation deleted projections while preserving unpublished offline notes', async () => {
+test('Concurrent offline delete and offline highlight converge in ll4 without zombie projections', async () => {
     let tick = 600000000
     const now = () => tick
     const cloud = new TestObjectStore(now)
@@ -481,29 +462,19 @@ test('recoverNewEpoch prunes pre-rotation deleted projections while preserving u
     assert.equal((await offlineSync.sync()).success, true)
     assert.deepEqual((await offline.db.getAllBooks()).map(b => b.id).sort(), ['gone-book', 'keep-book'])
 
-    // Primary deletes gone-book & gone-hl, then rotates to epoch 2 (dropping epoch 1 tombstones).
+    // Primary deletes gone-book & gone-hl while offline edits keep-book.
     await primary.db.deleteHighlight('gone-hl')
     await primary.db.deleteBook('gone-book')
     assert.equal((await primarySync.sync()).success, true)
-    const memoryBackup = async (bytes, digest) => ({ name: 'mem-' + digest.slice(0, 8) + '.llbackup', size: bytes.byteLength })
-    const rotated = await rotateEpoch(primary.repo, options => primarySync.sync(options), memoryBackup)
-    assert.equal(rotated.epoch, 2)
-    assert.equal(rotated.sealed, true)
 
-    // Offline peer writes a new unpublished note on keep-book before discovering epoch 2.
     await offline.db.saveHighlight({ id: 'offline-new-hl', bookId: 'keep-book', text: 'c', note: 'offline rescue' })
-    await assert.rejects(offlineSync.sync(), error => error instanceof EpochRecoveryRequired && error.remoteEpoch === 2)
-
-    const recovered = await recoverNewEpoch(offline.repo, 2, options => offlineSync.sync(options), memoryBackup, {
-        projectionStores: offline.db.V3_PROJECTION_STORES,
-        projectionWriter: offline.db.applyV3ProjectionsInTx
-    })
-    assert.equal(recovered.restored, true)
-    assert.deepEqual((await offline.db.getAllBooks()).map(b => b.id), ['keep-book'], 'Deleted pre-rotation book must not remain a local zombie')
+    assert.equal((await offlineSync.sync()).success, true)
+    assert.equal((await primarySync.sync()).success, true)
+    assert.deepEqual((await offline.db.getAllBooks()).map(b => b.id), ['keep-book'], 'Deleted book must not remain a local zombie')
     assert.deepEqual(
-        (await offline.db.getAllHighlights()).map(h => h.id).sort(),
+        (await primary.db.getAllHighlights()).map(h => h.id).sort(),
         ['keep-hl', 'offline-new-hl'],
-        'Deleted pre-rotation highlight must be pruned while unpublished offline highlight survives'
+        'Deleted highlight must converge while concurrent offline highlight survives'
     )
 })
 
@@ -520,7 +491,7 @@ test('SyncV3Engine compacts single-book hot divergence roots and caches fresh wi
             position: ['put', { fraction: (index + 1) / 30, page: index + 1 }]
         }).state
         const pack = await encodePack({
-            libraryId: 'linden', epoch: 1, lane: 'hot', streamId: 'stream-' + index,
+            libraryId: 'linden', lane: 'hot', streamId: 'stream-' + index,
             pubSeq: 1, stateMap: new Map([[key, state]])
         })
         store.seed('hot', pack.fileName, pack.bytes)
@@ -531,46 +502,147 @@ test('SyncV3Engine compacts single-book hot divergence roots and caches fresh wi
     assert.ok(checkpoint)
 
     tick += 24 * hour
+    await replica.repo.setSyncOptions({ lastColdSyncAt: tick })
+    const remove = store.remove
+    let deletes = 0
+    store.remove = async () => { deletes++; throw new Error('Injected timeout') }
+    const progressOnly = await engine.sync({ hotOnly: true, bookGen: 'other' })
+    assert.equal(progressOnly.cold, false)
+    assert.equal(deletes, 0)
+    tick += hour
+    const due = await engine.sync({ hotOnly: true, bookGen: 'other' })
+    assert.equal(due.coldDue, true)
+    assert.equal(due.cold, false)
+    assert.equal(deletes, 0)
+    const withCleanupError = await engine.sync()
+    assert.equal(withCleanupError.complete, true)
+    assert.equal(withCleanupError.maintenanceErrors[0].lane, 'hot')
+    store.remove = remove
     store.getById.clear()
     const swept = await engine.sync()
     assert.equal(swept.removed, 8)
     assert.equal(store.getById.get(checkpoint.id), 1, 'Sweep pass should fetch and verify a shared witness pack once, not once per candidate')
 })
 
-test('previewSyncPayload detects pure-v3 remote packs when legacy linden_sync_data.json is absent', async () => {
-    const prevIdb = globalThis.indexedDB
-    const prevFetch = globalThis.fetch
-    globalThis.indexedDB = makeFakeIndexedDB()
-    const samplePack = await encodePack({
-        libraryId: 'linden', epoch: 1, lane: 'main', streamId: 'peer1',
-        pubSeq: 1, stateMap: new Map()
+test('LL4 mobile compacts 96 roots even when the start threshold exceeds the batch cap', async () => {
+    const { compactionThreshold } = await import('../js/sync-v3/compactor.js')
+    const now = () => 1000000000
+    const roots = []
+    for (let i = 0; i < 96; i++) {
+        const state = editEntity(EMPTY_ENTITY, 'author', {
+            presence: ['put', true], coreMeta: ['put', { title: 'Demo ' + i }]
+        }).state
+        roots.push(await encodePack({
+            libraryId: 'linden', lane: 'main', streamId: 'demo', pubSeq: i + 1,
+            stateMap: new Map([[canonicalEntityKey(makeBookKey('bk' + i)), state]])
+        }))
+    }
+    for (const threshold of [64, 65, 96]) {
+        const replica = await runtimeReplica()
+        const store = new TestObjectStore(now)
+        const engine = runtimeEngine(replica, store, now)
+        engine.mobile = true
+        const stream = Array.from({ length: 500 }, (_, i) => 's' + i)
+            .find(id => compactionThreshold(id, true) === threshold)
+        assert.ok(stream)
+        Object.defineProperty(replica.repo, 'streamId', { get: () => stream })
+        for (const pack of roots) store.seed('main', pack.fileName, pack.bytes)
+        assert.equal((await engine.sync()).compacted, 1)
+        assert.equal((await engine.sync()).compacted, 0)
+    }
+})
+
+test('LL4 discovery reads the last page without legacy preview or object downloads', async () => {
+    const { discoverRemoteLibraries } = await import('../js/sync-v3/binding.js')
+    const provider = { endpoint: 'https://www.googleapis.com/drive/v3', accessToken: 'test',
+        authenticate: async () => ({ success: true }) }
+    let requests = 0
+    const storeFactory = libraryId => createObjectStore('google_drive', {}, provider, {}, {
+        libraryId, fetchFn: async input => {
+            requests++
+            const url = new URL(input)
+            if (url.pathname.endsWith('/identity')) return Response.json({ libraryId: 'remote' })
+            assert.match(url.searchParams.get('q'), /library_identity/)
+            return Response.json(url.searchParams.has('pageToken')
+                ? { files: [{ id: 'identity', name: 'll4-lib-remote.json' }] }
+                : { files: [], nextPageToken: 'last' })
+        }
     })
-    globalThis.fetch = async input => {
-        const url = new URL(input)
-        const query = url.searchParams.get('q') || ''
-        if (query.includes("value='main'")) {
-            return Response.json({ files: [{ id: 'f1', name: samplePack.fileName }] })
-        }
-        return Response.json({ files: [] })
-    }
-    try {
-        const syncEngine = await import('../js/syncEngine.js?v3preview=' + ++testDatabases)
-        const provider = {
-            id: 'google_drive',
-            endpoint: 'https://www.googleapis.com/drive/v3',
-            accessToken: 'simulated',
-            authenticate: async () => ({ success: true }),
-            readFile: async () => ({ missing: true, status: 'missing' })
-        }
-        const preview = await syncEngine.previewSyncPayload({ providerType: 'google_drive' }, provider)
-        assert.equal(preview.remoteExists, true)
-        assert.equal(preview.remoteV3Packs, 1)
-    } finally {
-        if (prevIdb === undefined) delete globalThis.indexedDB
-        else globalThis.indexedDB = prevIdb
-        if (prevFetch === undefined) delete globalThis.fetch
-        else globalThis.fetch = prevFetch
-    }
+    const result = await discoverRemoteLibraries({ storeFactory, preferredLibraryId: 'local' })
+    assert.equal(result.libraries[0].libraryId, 'remote')
+    assert.equal(requests, 3)
+})
+
+test('LL4 binding commits only after preparation and verified identity', async () => {
+    const { activateLibraryBinding } = await import('../js/sync-v3/binding.js')
+    const { db, repo } = await runtimeReplica()
+    const before = await repo.ensureMeta()
+    let writes = 0
+    let remote = null
+    const run = options => activateLibraryBinding({
+        repo, endpointGeneration: 'dest',
+        storeFactory: () => ({
+            readLibraryIdentity: async () => remote,
+            writeLibraryIdentity: async doc => {
+                writes++
+                remote = JSON.stringify(doc)
+                throw new Error('lost response')
+            }
+        }), ...options
+    })
+    await assert.rejects(run({
+        selectedLibraryUid: 'foreign',
+        prepareImport: async () => { throw new Error('backup rejected') }
+    }), /backup rejected/)
+    assert.equal(writes, 0)
+    await assert.rejects(run({ selectedLibraryUid: '__new__' }), /lost response/)
+    const pending = await repo.ensureMeta()
+    assert.equal(pending.endpointGeneration, before.endpointGeneration)
+    assert.ok(!pending.pendingBinding)
+    await run({ selectedLibraryUid: '__new__' })
+    assert.equal(writes, 1)
+    assert.equal((await repo.ensureMeta()).installActor, before.installActor)
+    remote = JSON.stringify({ libraryId: 'foreign' })
+    await assert.rejects(run({
+        selectedLibraryUid: 'foreign',
+        prepareImport: () => db.saveBook({ id: 'edited-during-backup', title: 'Keep', format: 'epub' })
+    }), { code: 'SYNC_SCOPE_CHANGED' })
+    assert.equal((await repo.ensureMeta()).libraryId, before.libraryId)
+    assert.equal((await db.getBook('edited-during-backup')).title, 'Keep')
+    const expectedSource = await repo.ensureMeta()
+    const snapshot = await repo.snapshotAuthority()
+    await db.saveBook({ id: 'late', title: 'After confirmation', format: 'epub' })
+    await assert.rejects(repo.restoreAuthority(snapshot, { expectedSource }), /Library changed during restore/)
+    assert.equal((await db.getBook('late')).title, 'After confirmation')
+})
+
+test('LL4 two coordinators cannot reactivate a stale library or auto-import', async () => {
+    const { activateLibraryBinding, BindingCoordinator } = await import('../js/sync-v3/binding.js')
+    const { db, repo } = await runtimeReplica()
+    const { matchesActiveScope } = await import('../js/sync-v3/upload-queue.js')
+    const storeFactory = libraryId => ({
+        listLibraries: async () => [{ libraryId: 'foreign', hasIdentityFile: true }],
+        readLibraryIdentity: async () => JSON.stringify({ libraryId })
+    })
+    const run = (endpointGeneration, params) => activateLibraryBinding({
+        repo, endpointGeneration, storeFactory, coordinator: new BindingCoordinator(), ...params
+    })
+    const old = await run('a')
+    const current = await run('b')
+    await run('b', { ticket: current.ticket, selectedLibraryUid: '__new__' })
+    await db.saveBook({ id: 'only-b', title: 'Private', format: 'epub' })
+    await assert.rejects(run('a', { ticket: old.ticket, selectedLibraryUid: '__new__' }), { code: 'SYNC_SCOPE_CHANGED' })
+    const committed = await repo.ensureMeta()
+    assert.equal(committed.endpointGeneration, 'b')
+    assert.equal(committed.libraryId, 'linden')
+    assert.equal(await repo.cancelBinding(old.ticket.bindingRevision), false)
+    await assert.rejects(run('a', { selectedLibraryUid: 'foreign' }), /Explicit import/)
+    assert.equal((await repo.ensureMeta()).endpointGeneration, 'b')
+    assert.equal(matchesActiveScope(await repo.ensureMeta(), committed), false)
+    const seen = await db.observeBookRemoval('only-b')
+    await db.saveBook({ id: 'only-b', title: 'New', format: 'epub' })
+    await assert.rejects(db.deleteBook('only-b', seen), { code: 'PRECONDITION_FAILED' })
+    assert.equal((await db.getBook('only-b')).title, 'New')
 })
 
 // =========================================================================
@@ -1192,7 +1264,6 @@ test('EP-SCK+ Codec: wire roundtrip, runs/rows/verbose parity, tamper & gzip bom
 
     const encRuns = await encodePack({
         libraryId: 'lib1',
-        epoch: 1,
         lane: 'main',
         streamId: 'str_a',
         pubSeq: 7,
@@ -1206,7 +1277,6 @@ test('EP-SCK+ Codec: wire roundtrip, runs/rows/verbose parity, tamper & gzip bom
     const decRuns = await decodePack(encRuns.bytes, {
         expectedSha256: encRuns.sha256,
         expectedLibraryId: 'lib1',
-        expectedEpoch: 1,
         expectedLane: 'main',
         fileNameHint: encRuns.fileName
     })
@@ -1218,7 +1288,7 @@ test('EP-SCK+ Codec: wire roundtrip, runs/rows/verbose parity, tamper & gzip bom
 
     // Filename vs body mismatch rejected
     const fakeName = buildPackObjectName({
-        libraryId: 'lib1', epoch: 1, lane: 'main', height: 0, streamId: 'str_a', pubSeq: 8, digest: encRuns.sha256
+        libraryId: 'lib1', lane: 'main', height: 0, streamId: 'str_a', pubSeq: 8, digest: encRuns.sha256
     })
     await assert.rejects(
         decodePack(encRuns.bytes, { fileNameHint: fakeName }),
@@ -1250,9 +1320,9 @@ test('EP-SCK+ Codec: wire roundtrip, runs/rows/verbose parity, tamper & gzip bom
     )
 
     // Blob naming roundtrip
-    const blobName = buildBlobObjectName({ libraryId: 'lib1', epoch: 2, digest: encRuns.sha256, unique: 'u1' })
+    const blobName = buildBlobObjectName({ libraryId: 'lib1', digest: encRuns.sha256, unique: 'u1' })
     assert.deepEqual(parseBlobObjectName(blobName), {
-        fileName: blobName, libraryId: 'lib1', epoch: 2, sha256: encRuns.sha256, unique: 'u1'
+        fileName: blobName, libraryId: 'lib1', sha256: encRuns.sha256, unique: 'u1'
     })
 })
 
@@ -1493,7 +1563,7 @@ test('EP-SCK+ Repository & db.js Façade: v14 upgrade, rollback, stale tokens, p
             nativeSnapshotPath: '/safe/local.pdf',
             hasLocalFile: true,
             coverBlob: { size: 123 }
-        })
+        }, { bindNativeSnapshot: true })
         await dbMod.setSetting('readerSettings', { theme: 'sepia', syncPass: 'never-sync-secret', fontSize: 16 })
 
         // Force an error on sync_dirty write during a raw tx to verify rollback of highlights + sync_entities
@@ -1539,7 +1609,6 @@ test('EP-SCK+ Repository & db.js Façade: v14 upgrade, rollback, stale tokens, p
 
         const remotePack = await encodePack({
             libraryId: 'lib_core_test',
-            epoch: 1,
             lane: 'main',
             streamId: 'remote_stream',
             pubSeq: 1,
@@ -1551,7 +1620,6 @@ test('EP-SCK+ Repository & db.js Façade: v14 upgrade, rollback, stale tokens, p
         })
         const remoteHotPack = await encodePack({
             libraryId: 'lib_core_test',
-            epoch: 1,
             lane: 'hot',
             streamId: 'remote_stream',
             pubSeq: 1,
@@ -1562,7 +1630,7 @@ test('EP-SCK+ Repository & db.js Façade: v14 upgrade, rollback, stale tokens, p
         const decHot = await decodePack(remoteHotPack.bytes)
 
         const rxRes = await repo.receiveVerifiedPacks([decMain, decHot], {
-            extraStores: ['books', 'highlights', 'bookmarks', 'custom_lists', 'pdf_drawings', 'chapter_translations', 'portals', 'reading_sessions', 'settings'],
+            extraStores: dbMod.V3_PROJECTION_STORES,
             projectionWriter: (tx, updated, core) => dbMod.applyV3ProjectionsInTx(tx, updated, core)
         })
         assert.equal(rxRes.appliedPacks, 2)
@@ -1599,7 +1667,6 @@ test('EP-SCK+ Repository & db.js Façade: v14 upgrade, rollback, stale tokens, p
         assert.ok(frozen && frozen.stateMap.size >= 1)
         const packed = await encodePack({
             libraryId: meta.libraryId,
-            epoch: meta.epoch,
             lane: 'main',
             streamId: frozen.streamId,
             pubSeq: frozen.pubSeq,

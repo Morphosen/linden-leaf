@@ -7,19 +7,61 @@
     './css/pdf-mobile-controls.css',
     './css/mobile-polish.css'
   ];
+  var DESKTOP_ONLY_CSS = [
+    './css/desktop-settings.css',
+    './css/desktop-settings-page.css',
+    './css/desktop-popovers.css'
+  ];
+
+  function syncDesktopOnlyStylesheets(isMobile) {
+    if (typeof document === 'undefined' || !document.querySelectorAll) return;
+    for (var i = 0; i < DESKTOP_ONLY_CSS.length; i++) {
+      var links = document.querySelectorAll('link[rel="stylesheet"][href="' + DESKTOP_ONLY_CSS[i] + '"]');
+      for (var j = 0; j < links.length; j++) {
+        links[j].disabled = Boolean(isMobile);
+      }
+    }
+  }
 
   function ensureMobileStylesheets() {
     var head = document.head || document.documentElement;
-    if (!head) return;
+    if (!head || typeof document.createElement !== 'function') return;
+    var anchor = document.querySelector && document.querySelector('link[rel="stylesheet"][href="./css/sync-v3.css"]');
+    var insertAfter = anchor;
     for (var i = 0; i < MOBILE_CSS.length; i++) {
       var href = MOBILE_CSS[i];
-      if (document.querySelector('link[data-linden-mobile-css="' + href + '"]')) continue;
+      var existing = document.querySelector && document.querySelector('link[data-linden-mobile-css="' + href + '"]');
+      if (existing) {
+        if (insertAfter && insertAfter.parentNode === head && existing !== insertAfter.nextSibling) {
+          head.insertBefore(existing, insertAfter.nextSibling);
+        }
+        insertAfter = existing;
+        continue;
+      }
       var link = document.createElement('link');
       link.rel = 'stylesheet';
       link.href = href;
       link.setAttribute('data-linden-mobile-css', href);
-      head.appendChild(link);
+      if (insertAfter && insertAfter.parentNode === head) {
+        head.insertBefore(link, insertAfter.nextSibling);
+        insertAfter = link;
+      } else {
+        head.appendChild(link);
+      }
     }
+  }
+
+  function syncMobileViewportCss() {
+    var mobile = isMobileEnvironment();
+    if (typeof document !== 'undefined' && document.documentElement && document.documentElement.classList) {
+      document.documentElement.classList.toggle('is-mobile-viewport', mobile);
+    }
+    syncDesktopOnlyStylesheets(mobile);
+    if (mobile) ensureMobileStylesheets();
+  }
+
+  if (typeof window !== 'undefined') {
+    window.__LINDEN_SYNC_MOBILE_CSS__ = syncMobileViewportCss;
   }
 
   function isAndroidEnvironment() {
@@ -68,18 +110,13 @@
       ? 'Linden Leaf - Modern Universal E-Book Reader'
       : 'Linden Leaf - 现代化全格式电子书阅读器';
 
+    var hasBaseSheets = Boolean(document.querySelector && document.querySelector('link[rel="stylesheet"][href="./css/sync-v3.css"]'));
     if (isMobileEnvironment()) {
       document.documentElement.classList.add('is-mobile-viewport');
-      ensureMobileStylesheets();
-    } else if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-      var onResizeForMobileCss = function () {
-        if (isMobileEnvironment()) {
-          document.documentElement.classList.add('is-mobile-viewport');
-          ensureMobileStylesheets();
-          window.removeEventListener('resize', onResizeForMobileCss);
-        }
-      };
-      window.addEventListener('resize', onResizeForMobileCss, { passive: true });
+      if (hasBaseSheets) syncMobileViewportCss();
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('resize', syncMobileViewportCss, { passive: true });
     }
 
     if (window.location) {
@@ -224,4 +261,69 @@
       return result;
     };
   }
+  if (typeof Map.groupBy !== 'function') {
+    Map.groupBy = function (items, callback) {
+      if (items == null) throw new TypeError('Map.groupBy requires an iterable');
+      if (typeof callback !== 'function') throw new TypeError('Map.groupBy callback must be a function');
+      var result = new Map();
+      var i = 0;
+      for (var item of items) {
+        var key = callback(item, i++);
+        var group = result.get(key);
+        if (group) {
+          group.push(item);
+        } else {
+          result.set(key, [item]);
+        }
+      }
+      return result;
+    };
+  }
+  // Pre-module WebView capability & syntax-baseline gate (pure ES5/ES2020).
+  // Core modules use ES2021 logical assignment (??=, Chrome 85+); if an older Android WebView
+  // fails to parse the main module, surface a clear bilingual upgrade notice instead of hanging.
+  (function installPreModuleWebViewGate() {
+    var MIN_WEBVIEW_MAJOR = 85;
+    var ua = (typeof navigator !== 'undefined' && navigator.userAgent) ? String(navigator.userAgent) : '';
+    var isAndroidUa = /android/i.test(ua);
+    var m = ua.match(/(?:Chrome|Chromium|EdgA|WebView)\/(\d+)\./i);
+    var major = m ? parseInt(m[1], 10) : 0;
+    var missingCoreRuntime = (typeof Promise === 'undefined')
+      || (typeof Promise.allSettled !== 'function')
+      || (typeof globalThis === 'undefined');
+    var unsupportedWebView = (isAndroidUa && major > 0 && major < MIN_WEBVIEW_MAJOR) || missingCoreRuntime;
+    var rootGlobal = (typeof globalThis !== 'undefined') ? globalThis : (typeof window !== 'undefined' ? window : {});
+    rootGlobal.__LINDEN_WEBVIEW_GATE__ = {
+      minMajor: MIN_WEBVIEW_MAJOR,
+      detectedMajor: major || 0,
+      isAndroid: isAndroidUa,
+      unsupported: unsupportedWebView
+    };
+    if (!unsupportedWebView || typeof window === 'undefined' || typeof document === 'undefined') return;
+    var showUpgradeNotice = function () {
+      if (rootGlobal.__LINDEN_APP_BOOTED__) return;
+      var root = document.documentElement;
+      if (root) root.dataset.startupView = 'error';
+      var label = document.getElementById('startup-loading-label');
+      if (!label) return;
+      var isEn = false;
+      try {
+        var saved = localStorage.getItem('linden_leaf_locale');
+        var navLang = (navigator.language || '').toLowerCase();
+        isEn = saved ? (saved === 'en' || saved.indexOf('en-') === 0) : (navLang.indexOf('en') === 0);
+      } catch (e) {}
+      var verText = major > 0 ? String(major) : 'legacy';
+      label.textContent = isEn
+        ? ('System WebView (' + verText + ') is too old to run Linden Leaf (requires Chrome ' + MIN_WEBVIEW_MAJOR + '+). Please update Android System WebView.')
+        : ('当前系统 WebView（' + verText + '）版本过低，无法启动 Linden Leaf（需要 Chrome ' + MIN_WEBVIEW_MAJOR + '+），请先更新 Android System WebView。');
+    };
+    window.addEventListener('error', function () {
+      if (!rootGlobal.__LINDEN_APP_BOOTED__) setTimeout(showUpgradeNotice, 0);
+    }, true);
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', function () { setTimeout(showUpgradeNotice, 1200); }, { once: true });
+    } else {
+      setTimeout(showUpgradeNotice, 1200);
+    }
+  })();
 })();

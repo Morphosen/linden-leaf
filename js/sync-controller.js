@@ -5,8 +5,11 @@ import { getSafeCloudFileName as buildSafeCloudFileName } from './book-metadata.
 import { platformBridge } from './platformBridge.js'
 import { escapeHTML } from './ui-format.js'
 import { getLocale, t } from './i18n.js'
+import { computeSyncOutcomePatch, getSyncStatusSummary } from './sync-config-contract.js'
 import { SyncV3Controls } from './sync-v3/ui.js'
-import { prepareBookAsset, readBookAsset } from './sync-v3/assets.js'
+import { hasEndpointAccountSubject, isConfirmedEndpoint, normalizeProviderType } from './sync-v3/endpoint.js'
+import { bindingCoordinator } from './sync-v3/binding.js'
+import { readBookAsset } from './sync-v3/assets.js'
 
 /** Owns sync UI state, DOM queries and bindings. App supplies shared reading/session coordination. */
 export class SyncController {
@@ -15,6 +18,7 @@ export class SyncController {
         this.events = new DomEvents()
         this.dom = {}
         this._activeTransfers = new Set()
+        this._hotProgressTimers = new Map()
         this.syncV3Controls = new SyncV3Controls(this)
     }
 
@@ -55,8 +59,72 @@ export class SyncController {
     dispose() {
         clearInterval(this._syncHeartbeat)
         this._syncHeartbeat = null
+        this._clearHotProgressTimers()
         this.events.dispose()
         this._bound = false
+    }
+
+    _clearHotProgressTimers() {
+        if (!this._hotProgressTimers) return
+        for (const entry of this._hotProgressTimers.values()) clearTimeout(entry.timer)
+        this._hotProgressTimers.clear()
+    }
+
+    scheduleHotProgressSync(bookGen, { debounceMs = 3500, maxWaitMs = 30000 } = {}) {
+        if (!bookGen || !this.syncConfig?.enabled) return false
+        this._hotProgressTimers ??= new Map()
+        const key = String(bookGen)
+        const now = Date.now()
+        const prev = this._hotProgressTimers.get(key)
+        const firstAt = prev ? prev.firstAt : now
+        if (prev) clearTimeout(prev.timer)
+        const remainingMax = Math.max(0, (firstAt + maxWaitMs) - now)
+        const delay = Math.min(Math.max(0, debounceMs), remainingMax)
+        const timer = setTimeout(() => { void this.flushHotProgressSync({ bookGen: key }) }, delay)
+        timer?.unref?.()
+        this._hotProgressTimers.set(key, { firstAt, timer })
+        return true
+    }
+
+    async flushHotProgressSync({ bookGen = null } = {}) {
+        if (!this._hotProgressTimers?.size) return 0
+        const keys = bookGen ? [String(bookGen)] : [...this._hotProgressTimers.keys()]
+        const tasks = []
+        for (const key of keys) {
+            const entry = this._hotProgressTimers.get(key)
+            if (!entry) continue
+            clearTimeout(entry.timer)
+            this._hotProgressTimers.delete(key)
+            tasks.push((async () => {
+                try {
+                    const out = await this.triggerSilentBackgroundSync({ hotOnly: true, bookGen: key, bypassCooldown: true })
+                    if (out?.busy) this.scheduleHotProgressSync(key, { debounceMs: 5000 })
+                } catch (_) {
+                    this.scheduleHotProgressSync(key, { debounceMs: 5000 })
+                }
+            })())
+        }
+        if (tasks.length) await Promise.allSettled(tasks)
+        return tasks.length
+    }
+
+    async triggerBookCloseSync(closingBookId = null) {
+        if (!this.syncConfig?.enabled) return
+        if (!this.syncConfig.autoSyncOnBookClose) {
+            if (closingBookId) await this.flushHotProgressSync({ bookGen: closingBookId })
+            return
+        }
+        let hadPendingHot = false
+        if (closingBookId && this._hotProgressTimers?.has(String(closingBookId))) {
+            const entry = this._hotProgressTimers.get(String(closingBookId))
+            clearTimeout(entry.timer)
+            this._hotProgressTimers.delete(String(closingBookId))
+            hadPendingHot = true
+        }
+        const out = await this.triggerSilentBackgroundSync({ hotOnly: false, bypassCooldown: true })
+        if (hadPendingHot && closingBookId && (!out || out.busy || out.success === false)) {
+            this.scheduleHotProgressSync(closingBookId, { debounceMs: 5000 })
+        }
     }
 
     async getBookStorage() {
@@ -66,6 +134,10 @@ export class SyncController {
 
     async handleCloudBookClick(book) {
         if (!book) return
+        if (book.isCloudOnly && (book.availabilityState === 'catalog_only' || (!book.syncAsset?.chunks?.length && !book.cloudBackup?.hasBackup))) {
+            this.app.dialogs.showToast(t('syncCtrl.catalogOnlyUnavailable'), 'warning')
+            return
+        }
         if (this._activeTransfers?.has(book.id)) {
             return this.app.dialogs.showToast(t('syncCtrl.transferring', { title: book.title }), 'info')
         }
@@ -184,13 +256,14 @@ export class SyncController {
 
             this.app.dialogs.showToast(t('syncCtrl.uploadingBook', { title: book.title }), 'cloud')
             if (!(await this.prepareFirstSync(this.syncConfig, { isManual: true })).shouldProceed) return
-            const { manifest, blocks } = await prepareBookAsset(initialSnapshot.blob)
-            await db.setSyncBookAsset(book.id, manifest, blocks, {
+            const res = await syncEngine.uploadBookAssetResumable(this.syncConfig, book.id, initialSnapshot.blob, {
                 blobRevision: initialSnapshot.blobRevision, documentHash: initialSnapshot.documentHash
             })
-            const res = await syncEngine.executeSyncLifecycle(this.syncConfig, { force: true })
-            if (!res.success || res.deferred) this.app.dialogs.showToast(t('syncV3.queuedBook'), 'info')
-            else this.app.dialogs.showToast(t('syncCtrl.uploadSuccess', { title: book.title }), 'cloud')
+            if (!res.success || res.paused || res.deferred || res.complete === false) {
+                this.app.dialogs.showToast(t('syncV3.queuedBook'), 'info')
+            } else {
+                this.app.dialogs.showToast(t('syncCtrl.uploadSuccess', { title: book.title }), 'cloud')
+            }
             await this.app.bookshelf.refreshBookshelf()
 
         } catch (err) {
@@ -293,7 +366,10 @@ export class SyncController {
                 autoSyncOnBookClose: true,
                 lastSyncTime: null,
                 lastSyncStatus: null,
-                lastSyncSummary: null
+                lastSyncSummary: null,
+                syncState: null,
+                lastAttemptAt: null,
+                lastCompleteSyncAt: null
             }
         }
 
@@ -416,20 +492,9 @@ export class SyncController {
         const btnOAuthLogout = document.getElementById('btn-oauth-logout')
         btnOAuthLogout?.addEventListener('click', async () => {
             try {
-                const config = this.getSyncConfigFromUI()
-                const { getStorageProvider } = await import('./storage-providers.js')
-                const provider = getStorageProvider(config.providerType, config)
-                if (typeof provider?.logout === 'function') {
-                    await provider.logout()
-                }
-                if (this.syncConfig) {
-                    this.syncConfig.hasOAuthToken = false
-                }
-                const oauthStatus = document.getElementById('sync-oauth-status')
-                if (oauthStatus) oauthStatus.innerText = t('syncCtrl.unauthorized')
-                this.app.dialogs.showToast(t('syncCtrl.signedOut'))
+                await this.logoutOAuthAccount()
             } catch (err) {
-                this.app.dialogs.showToast(t('syncCtrl.signOutFailed', { error: err.message }))
+                this.app.dialogs.showToast(t('syncCtrl.signOutFailed', { error: err.message }), 'error')
             }
         })
 
@@ -453,20 +518,14 @@ export class SyncController {
         // Save & Enable Button
         const btnSaveEnable = this.dom.btnSyncSaveEnable || document.getElementById('btn-sync-save-enable')
         btnSaveEnable?.addEventListener('click', async () => {
-            const saved = await this.saveSyncConfig({ enabled: true }, { fromForm: true })
-            if (!saved) {
-                this.app.dialogs.showToast(t('syncCtrl.saveFailed'), 'error')
-                return
-            }
-            this.renderSyncUI()
-            this.closeWebdavSyncModal()
-            this.app.dialogs.showToast(t('syncCtrl.syncEnabledToast'), 'success')
-            this.triggerSilentBackgroundSync()
+            await this.triggerManualSync({ enable: true })
         })
 
         // Disable Sync Button
         const btnDisable = this.dom.btnSyncDisable || document.getElementById('btn-sync-disable')
         btnDisable?.addEventListener('click', async () => {
+            if (this.pendingRemoteLibraries?.busy) return
+            if (this.pendingRemoteLibraries) await this.selectPendingRemoteLibrary(null, this.pendingRemoteLibraries)
             const saved = await this.saveSyncConfig({ enabled: false })
             if (!saved) {
                 this.app.dialogs.showToast(t('syncCtrl.saveSettingsFailed'), 'error')
@@ -577,19 +636,37 @@ export class SyncController {
         const dot = this.dom?.syncStatusDot || (typeof document !== 'undefined' ? document.getElementById('sync-status-dot') : null)
         const title = this.dom?.syncStatusTitle || (typeof document !== 'undefined' ? document.getElementById('sync-status-title') : null)
         const desc = this.dom?.syncStatusDesc || (typeof document !== 'undefined' ? document.getElementById('sync-status-desc') : null)
-
-        if (c.lastSyncTime) {
+        const fmtStamp = (ts) => {
             const locale = getLocale()
-            const timeStr = new Date(c.lastSyncTime).toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit', second: '2-digit' })
-            const dateStr = new Date(c.lastSyncTime).toLocaleDateString(locale)
-            const isOk = c.lastSyncStatus === 'success'
-            const isPending = c.lastSyncStatus === 'pending'
-            if (dot) dot.innerHTML = `<span class="sync-indicator-dot ${isOk ? 'online' : (isPending ? 'pending' : 'offline')}"></span>`
-            if (title) {
-                title.innerText = isOk ? t('syncCtrl.statusHealthy') : (isPending ? t('syncV3.statusPending') : t('syncCtrl.statusError'))
-                title.style.color = isOk ? '#059669' : (isPending ? 'var(--accent-text)' : '#dc2626')
+            return {
+                date: new Date(ts).toLocaleDateString(locale),
+                time: new Date(ts).toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit', second: '2-digit' })
             }
-            if (desc) desc.innerText = t('syncCtrl.lastSyncLine', { date: dateStr, time: timeStr, summary: c.lastSyncSummary || '' })
+        }
+        const { state: resolvedState, completeAt, attemptAt } = getSyncStatusSummary(c)
+
+        if (resolvedState === 'syncing') {
+            if (dot) dot.innerHTML = '<span class="sync-indicator-dot syncing"></span>'
+            if (title) { title.innerText = t('syncCtrl.syncingTitle'); title.style.color = '#d97706' }
+        } else if (resolvedState === 'synced' && completeAt) {
+            const st = fmtStamp(completeAt)
+            if (dot) dot.innerHTML = '<span class="sync-indicator-dot online"></span>'
+            if (title) { title.innerText = t('syncCtrl.statusHealthy'); title.style.color = '#059669' }
+            if (desc) desc.innerText = t('syncCtrl.lastCompleteLine', { date: st.date, time: st.time, summary: c.lastSyncSummary || '' }).trim()
+        } else if (resolvedState === 'partial' && attemptAt) {
+            const st = fmtStamp(attemptAt)
+            const attemptLine = t('syncCtrl.lastAttemptLine', { date: st.date, time: st.time, summary: c.lastSyncSummary || t('syncV3.pendingSync') })
+            const compSt = completeAt ? fmtStamp(completeAt) : null
+            if (dot) dot.innerHTML = '<span class="sync-indicator-dot pending"></span>'
+            if (title) { title.innerText = t('syncCtrl.statusPartial'); title.style.color = 'var(--accent-text)' }
+            if (desc) desc.innerText = compSt ? `${attemptLine} · ${t('syncCtrl.lastCompleteLine', { date: compSt.date, time: compSt.time, summary: '' }).trim()}` : attemptLine
+        } else if (resolvedState === 'error' && (attemptAt || c.lastSyncSummary)) {
+            const st = fmtStamp(attemptAt || Date.now())
+            const attemptLine = t('syncCtrl.lastAttemptLine', { date: st.date, time: st.time, summary: c.lastSyncSummary || '' })
+            const compSt = completeAt ? fmtStamp(completeAt) : null
+            if (dot) dot.innerHTML = '<span class="sync-indicator-dot offline"></span>'
+            if (title) { title.innerText = t('syncCtrl.statusError'); title.style.color = '#dc2626' }
+            if (desc) desc.innerText = compSt ? `${attemptLine} · ${t('syncCtrl.lastCompleteLine', { date: compSt.date, time: compSt.time, summary: '' }).trim()}` : attemptLine
         } else {
             if (dot) dot.innerHTML = '<span class="sync-indicator-dot idle"></span>'
             if (title) {
@@ -599,6 +676,24 @@ export class SyncController {
             if (desc) desc.innerText = t('syncCtrl.neverSyncedHint')
         }
         this.app?.appearance?.desktopSettingsPage?.refreshSyncDashboard?.()
+    }
+
+    applySyncOutcome(result, { endpointIdentity = null, summaryStr = '', now = Date.now(), isError = false, errorMessage = '', activeEndpointIdentity = null, runSeq = null } = {}) {
+        this.syncConfig ??= {}
+        const currentEndpoint = activeEndpointIdentity || (this.syncConfig?.providerType || this.syncConfig?.serverType || this.syncConfig?.serverUrl
+            ? syncEngine.syncEndpointIdentity(this.syncConfig)
+            : null)
+        if (endpointIdentity && currentEndpoint && endpointIdentity !== currentEndpoint) return {}
+        if (runSeq != null && runSeq < (this._lastAppliedOutcomeSeq || 0)) return {}
+        if (runSeq != null) this._lastAppliedOutcomeSeq = runSeq
+        const partialFallback = result?.activeQuarantinedStreams?.length
+            ? t('syncV3.slotConflictNotice')
+            : t('syncV3.pendingSync')
+        const patch = computeSyncOutcomePatch(this.syncConfig, result, {
+            endpointIdentity, summaryStr, partialFallback, now, isError, errorMessage
+        })
+        Object.assign(this.syncConfig, patch)
+        return patch
     }
 
     getSyncConfigFromUI() {
@@ -639,6 +734,9 @@ export class SyncController {
             lastSyncTime: this.syncConfig?.lastSyncTime || null,
             lastSyncStatus: this.syncConfig?.lastSyncStatus || null,
             lastSyncSummary: this.syncConfig?.lastSyncSummary || null,
+            syncState: this.syncConfig?.syncState || null,
+            lastAttemptAt: this.syncConfig?.lastAttemptAt || null,
+            lastCompleteSyncAt: this.syncConfig?.lastCompleteSyncAt || null,
             confirmedEndpoint: this.syncConfig?.confirmedEndpoint || null,
             confirmedEndpoints: this.syncConfig?.confirmedEndpoints || [],
             requiresReview: Boolean(this.syncConfig?.requiresReview),
@@ -683,6 +781,9 @@ export class SyncController {
                         this.syncConfig = {
                             ...this.syncConfig,
                             ...refreshed,
+                            ...(cfg.syncState !== undefined ? { syncState: cfg.syncState } : {}),
+                            ...(cfg.lastAttemptAt !== undefined ? { lastAttemptAt: cfg.lastAttemptAt } : {}),
+                            ...(cfg.lastCompleteSyncAt !== undefined ? { lastCompleteSyncAt: cfg.lastCompleteSyncAt } : {}),
                             ...(cfg.lastSyncTime ? {
                                 lastSyncTime: cfg.lastSyncTime,
                                 lastSyncStatus: cfg.lastSyncStatus,
@@ -712,12 +813,7 @@ export class SyncController {
     async testSyncConnection() {
         const draft = this.getSyncConfigFromUI()
         if (!this._validateSyncDraft(draft, { isManualSync: false })) return
-        const saved = await this.saveSyncConfig(draft, { fromForm: false })
-        if (!saved) {
-            this.app.dialogs.showToast(t('syncCtrl.saveBeforeTestFailed'), 'error')
-            return
-        }
-        const config = this.syncConfig || draft
+        const config = draft
 
         const btnTest = this.dom.btnSyncTestConn || document.getElementById('btn-sync-test-conn')
         if (btnTest) {
@@ -777,15 +873,15 @@ export class SyncController {
         }
     }
 
-    async triggerManualSync() {
-        const draft = this.getSyncConfigFromUI()
-        if (!this._validateSyncDraft(draft, { isManualSync: true })) return
-        const saved = await this.saveSyncConfig(draft, { fromForm: false })
-        if (!saved) {
-            this.app.dialogs.showToast(t('syncCtrl.saveBeforeSyncFailed'), 'error')
+    async triggerManualSync({ chooseLibrary = false, enable = false } = {}) {
+        if (this.pendingRemoteLibraries) {
+            this.syncV3Controls.showLibraryOptions(this.pendingRemoteLibraries)
             return
         }
-        const config = this.syncConfig || draft
+        const draft = this.getSyncConfigFromUI()
+        if (!this._validateSyncDraft(draft, { isManualSync: true })) return
+        const config = { ...this.syncConfig, ...draft }
+        if (enable) config.enabled = true
 
         const btnTrigger = this.dom.btnSyncTriggerNow || document.getElementById('btn-sync-trigger-now')
         if (btnTrigger) {
@@ -800,9 +896,14 @@ export class SyncController {
             title.style.color = '#d97706'
         }
 
-        const normFolder = String(config.folderPath || '').trim().replace(/\\/g, '/').replace(/\/+$/, '')
-        const endpointIdentity = `${config.providerType || 'webdav'}::${config.serverUrl || ''}::${config.username || config.accountId || ''}::${config.remoteDir || ''}::${normFolder}`
-        const isFirstSyncForEndpoint = !config.lastSyncTime || config.lastSyncedEndpoint !== endpointIdentity
+        const runId = (this._syncRunSeq = (this._syncRunSeq || 0) + 1)
+        const pendingHotBooks = [...(this._hotProgressTimers?.keys() || [])]
+        this._clearHotProgressTimers()
+        let manualSyncCompleted = false
+        const endpointIdentity = syncEngine.syncEndpointIdentity(config)
+        const isFirstSyncForEndpoint = !(config.lastCompleteSyncAt || config.lastSyncTime) || config.lastSyncedEndpoint !== endpointIdentity
+        const prevSyncState = this.syncConfig.syncState || null
+        this.syncConfig.syncState = 'syncing'
 
         const desc = this.dom.syncStatusDesc || document.getElementById('sync-status-desc')
         try {
@@ -812,9 +913,15 @@ export class SyncController {
                 provider = getStorageProvider(config.providerType || 'webdav', config)
             } catch (_) {}
 
-            const prep = await this.prepareFirstSync(config, { isManual: true, provider })
-            if (!prep?.shouldProceed) return
+            const prep = await this.prepareFirstSync(config, { isManual: true, provider, chooseLibrary })
+            if (!prep?.shouldProceed) {
+                return
+            }
 
+            if (!await this.saveSyncConfig({ ...draft, enabled: config.enabled })) {
+                this.app.dialogs.showToast(t('syncCtrl.saveBeforeSyncFailed'), 'error')
+                return
+            }
             const res = await syncEngine.executeSyncLifecycle(config, {
                 provider,
                 onProgress: (msg) => {
@@ -843,21 +950,12 @@ export class SyncController {
                 ? (summaryParts.length > 0 ? `${t('syncV3.pendingSync')} (${summaryParts.join(t('syncCtrl.statComma'))})` : t('syncV3.pendingSync'))
                 : (summaryParts.length > 0 ? `(${summaryParts.join(t('syncCtrl.statComma'))})` : t('syncCtrl.statAligned'))
 
-            const syncTime = Date.now()
-            const syncStatus = isDeferred ? 'pending' : 'success'
-            this.syncConfig.lastSyncTime = syncTime
-            this.syncConfig.lastSyncedEndpoint = endpointIdentity
-            this.syncConfig.lastSyncStatus = syncStatus
-            this.syncConfig.lastSyncSummary = summaryStr
-            await this.saveSyncConfig({
-                lastSyncTime: syncTime,
-                lastSyncedEndpoint: endpointIdentity,
-                lastSyncStatus: syncStatus,
-                lastSyncSummary: summaryStr
-            })
+            manualSyncCompleted = true
+            const outcomePatch = this.applySyncOutcome(res, { endpointIdentity, summaryStr, now: Date.now(), runSeq: runId })
+            if (Object.keys(outcomePatch).length) await this.saveSyncConfig(outcomePatch)
             this.refreshSyncStatusUI()
 
-            if (isDeferred) {
+            if (outcomePatch.syncState === 'partial') {
                 this.app.dialogs.showToast(t('syncV3.pendingSync'), 'info')
             } else {
                 const successMsg = isFirstSyncForEndpoint
@@ -883,23 +981,19 @@ export class SyncController {
                 this.app.showSyncProgressDivergenceBanner?.(res.progressDivergences)
             }
         } catch (err) {
-            if (err?.name === 'EpochRecoveryRequired') {
-                try { await this.syncV3Controls.recover(err.remoteEpoch) } catch (recoveryError) {
-                    this.app.dialogs.showToast(t('syncCtrl.syncFailedToast', { error: recoveryError.message }), 'error')
-                }
-                return
-            }
-            console.error('Manual sync error:', err)
-            // Item 3: Failed sync must NOT update lastSyncTime as a success record
-            this.syncConfig.lastSyncStatus = 'error'
-            this.syncConfig.lastSyncSummary = err.message
-            await this.saveSyncConfig({
-                lastSyncStatus: 'error',
-                lastSyncSummary: err.message
-            })
+            if (err.code === 'SYNC_SCOPE_CHANGED') return
+            const errPatch = this.applySyncOutcome(null, { endpointIdentity, isError: true, errorMessage: err.message, now: Date.now(), runSeq: runId })
+            if (Object.keys(errPatch).length) await this.saveSyncConfig(errPatch)
             this.refreshSyncStatusUI()
             this.app.dialogs.showToast(t('syncCtrl.syncFailedToast', { error: err.message }), 'error')
         } finally {
+            if (!manualSyncCompleted && pendingHotBooks.length) {
+                for (const key of pendingHotBooks) this.scheduleHotProgressSync(key, { debounceMs: 5000 })
+            }
+            if (this.syncConfig && this.syncConfig.syncState === 'syncing' && runId === this._syncRunSeq) {
+                this.syncConfig.syncState = prevSyncState
+                this.refreshSyncStatusUI()
+            }
             if (btnTrigger) {
                 btnTrigger.disabled = false
                 btnTrigger.innerHTML = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" style="display:inline-block;vertical-align:middle;margin-right:6px;"><path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.2"/></svg><span>${t('syncCtrl.syncNowBtn')}</span>`
@@ -907,7 +1001,7 @@ export class SyncController {
         }
     }
 
-    async triggerSilentBackgroundSync({ hotOnly = false, bookGen = null } = {}) {
+    async triggerSilentBackgroundSync({ hotOnly = false, bookGen = null, bypassCooldown = false } = {}) {
         if (typeof process !== 'undefined' && (process.env?.DISABLE_AUTO_SYNC || process.env?.LINDEN_DISABLE_AUTO_SYNC)) return
         if (typeof window !== 'undefined' && (window.DISABLE_AUTO_SYNC || window.__LINDEN_DISABLE_AUTO_SYNC__)) return
         if (!this.syncConfig?.enabled) return
@@ -923,19 +1017,20 @@ export class SyncController {
         }
 
         const now = Date.now()
-        if (this._lastSilentSyncAttempt && (now - this._lastSilentSyncAttempt < 10000)) {
-            return // Cooldown 10s
+        const cooldownField = hotOnly ? '_lastHotSilentSyncAttempt' : '_lastSilentSyncAttempt'
+        if (!bypassCooldown && this[cooldownField] && (now - this[cooldownField] < 10000)) {
+            return { skipped: true }
         }
-        this._lastSilentSyncAttempt = now
+        this[cooldownField] = now
+        const bgRunSeq = (this._syncRunSeq = (this._syncRunSeq || 0) + 1)
 
-        const normFolder = String(config.folderPath || '').trim().replace(/\\/g, '/').replace(/\/+$/, '')
-        const endpointIdentity = `${config.providerType || 'webdav'}::${config.serverUrl || ''}::${config.username || config.accountId || ''}::${config.remoteDir || ''}::${normFolder}`
+        const endpointIdentity = syncEngine.syncEndpointIdentity(config)
         try {
             const prep = await this.prepareFirstSync(config, { isManual: false })
-            if (!prep?.shouldProceed) return
+            if (!prep?.shouldProceed) return { skipped: true }
         } catch (err) {
             console.warn('[CloudSync] Pre-flight check failed, background sync stopped:', err)
-            return
+            return { success: false, error: err }
         }
 
         try {
@@ -946,20 +1041,32 @@ export class SyncController {
             } catch (_) {}
 
             const res = await syncEngine.executeSyncLifecycle(config, { provider, hotOnly, bookGen })
-            if (!res.success) return
-            const syncTime = Date.now()
-            const syncStatus = res.deferred ? 'pending' : 'success'
-            const syncSummary = res.deferred ? t('syncV3.pendingSync') : this.syncConfig.lastSyncSummary
-            this.syncConfig.lastSyncTime = syncTime
-            this.syncConfig.lastSyncedEndpoint = endpointIdentity
-            this.syncConfig.lastSyncStatus = syncStatus
-            if (res.deferred) this.syncConfig.lastSyncSummary = syncSummary
-            await this.saveSyncConfig({
-                lastSyncTime: syncTime,
-                lastSyncedEndpoint: endpointIdentity,
-                lastSyncStatus: syncStatus,
-                ...(res.deferred ? { lastSyncSummary: syncSummary } : {})
+            if (!res.success) return res
+            if (res.coldDue && !this._coldSyncTimer) {
+                this._coldSyncTimer = setTimeout(async () => {
+                    this._coldSyncTimer = null
+                    try {
+                        const core = await db.getSyncRepository().ensureMeta()
+                        if (core.bindingRevision === res.bindingRevision && !core.pendingBinding &&
+                            syncEngine.syncEndpointIdentity(this.syncConfig) === endpointIdentity) {
+                            await this.triggerSilentBackgroundSync({ bypassCooldown: true })
+                        }
+                    } catch (error) {
+                        console.warn('[Sync] Scheduled full sync deferred', error)
+                    }
+                }, 1000)
+            }
+            const outcomePatch = this.applySyncOutcome(res, {
+                endpointIdentity,
+                runSeq: bgRunSeq,
+                summaryStr: (res.activeQuarantinedStreams?.length > 0)
+                    ? t('syncV3.slotConflictNotice')
+                    : ((res.deferred || res.complete === false || (res.pendingBookUploads || 0) > 0 || (res.failedBookUploads || 0) > 0)
+                        ? t('syncV3.pendingSync')
+                        : (this.syncConfig.lastSyncSummary || '')),
+                now: Date.now()
             })
+            if (Object.keys(outcomePatch).length) await this.saveSyncConfig(outcomePatch)
             this.refreshSyncStatusUI()
             console.log('[CloudSync] Silent background sync completed successfully:', res?.stats)
             if (this.app.bookshelf.shelfCategory === 'stats') {
@@ -977,69 +1084,129 @@ export class SyncController {
             if (Array.isArray(res?.progressDivergences) && res.progressDivergences.length > 0) {
                 this.app.showSyncProgressDivergenceBanner?.(res.progressDivergences)
             }
+            return res
         } catch (e) {
-            if (e?.name === 'EpochRecoveryRequired') this.app.dialogs.showToast?.(t('syncV3.epochReview', { epoch: e.remoteEpoch }), 'info')
+            if (e.code === 'SYNC_SCOPE_CHANGED') return { success: false, scopeChanged: true }
+            const errPatch = this.applySyncOutcome(null, { endpointIdentity, isError: true, errorMessage: e?.message || '', now: Date.now(), runSeq: bgRunSeq })
+            if (Object.keys(errPatch).length) {
+                await this.saveSyncConfig(errPatch).catch(err => console.warn('[CloudSync] Failed persisting error attempt:', err?.message || err))
+            }
+            this.refreshSyncStatusUI()
             console.warn('[CloudSync] Silent background sync error (ignored):', e.message)
+            return { success: false, error: e }
         }
     }
 
     async startOAuthLogin(providerType = 'onedrive', options = {}) {
         const { getStorageProvider } = await import('./storage-providers.js')
         const provider = getStorageProvider(providerType, this.syncConfig || {})
-        if (typeof provider.startOAuthLogin === 'function') {
-            const login = await provider.startOAuthLogin('http://localhost:18520/callback', options)
-            return login
-        }
+        if (typeof provider.startOAuthLogin === 'function') return provider.startOAuthLogin('http://localhost:18520/callback', options)
         throw new Error(`Provider ${providerType} does not support OAuth login`)
     }
 
-    async prepareFirstSync(config = this.syncConfig, { isManual = false, provider = null } = {}) {
+    async logoutOAuthAccount(providerOverride = null) {
+        if (this._pendingOAuth && !this._pendingOAuth.consumed) {
+            this._pendingOAuth.cancelled = true
+            this._pendingOAuth.abortController?.abort()
+        }
+        bindingCoordinator.abortActiveSessions('oauth_logout')
+        syncEngine.resetActiveV3SyncEngine?.('oauth_logout')
+        const config = { ...(this.syncConfig || {}), ...(typeof document !== 'undefined' ? this.getSyncConfigFromUI() : {}) }
+        const provider = providerOverride || (await import('./storage-providers.js')).getStorageProvider(config.providerType || config.serverType, config)
+        let revokeWarning = null
+        try {
+            const res = typeof provider?.revokeToken === 'function' ? await provider.revokeToken()
+                : (typeof provider?.logout === 'function' ? await provider.logout() : null)
+            if (res?.remoteRevoked === false) revokeWarning = res.remoteError || 'Remote token revocation failed'
+        } catch (err) {
+            revokeWarning = err?.message || String(err)
+            console.warn('[CloudSync] Remote OAuth revocation failed; clearing local state:', revokeWarning)
+        }
+        const patch = { enabled: false, hasOAuthToken: false, accountId: '', accessToken: '', refreshToken: '', requiresReview: true }
+        if (this.syncConfig) Object.assign(this.syncConfig, patch)
+        await this.saveSyncConfig(patch)
+        syncEngine.resetActiveV3SyncEngine?.('oauth_logout')
+        const oauthStatus = typeof document !== 'undefined' ? document.getElementById('sync-oauth-status') : null
+        if (oauthStatus) oauthStatus.innerText = t('syncCtrl.unauthorized')
+        this.refreshSyncStatusUI()
+        this.app?.dialogs?.showToast?.(t('syncCtrl.signedOut'), revokeWarning ? 'warning' : 'info')
+        return { signedOut: true, revokeWarning }
+    }
+
+    async prepareFirstSync(config = this.syncConfig, { isManual = false, provider = null, chooseLibrary = false } = {}) {
         const cfg = config || {}
-        const normFolder = String(cfg.folderPath || '').trim().replace(/\\/g, '/').replace(/\/+$/, '')
-        const endpointIdentity = `${cfg.providerType || 'webdav'}::${cfg.serverUrl || ''}::${cfg.username || cfg.accountId || ''}::${cfg.remoteDir || ''}::${normFolder}`
-        let confirmed = cfg.confirmedEndpoint === endpointIdentity || (Array.isArray(cfg.confirmedEndpoints) && cfg.confirmedEndpoints.includes(endpointIdentity))
-        if (!confirmed && !isManual) {
+        const providerType = normalizeProviderType(cfg.providerType || cfg.serverType)
+        const endpointIdentity = syncEngine.syncEndpointIdentity({
+            ...cfg,
+            providerType,
+            ...(provider?.accountId ? { accountId: provider.accountId } : {})
+        })
+        if (!hasEndpointAccountSubject(cfg, provider)) {
             cfg.requiresReview = true
             if (this.syncConfig) this.syncConfig.requiresReview = true
-            await this.saveSyncConfig?.({ requiresReview: true })
-            this.app.dialogs.showToast?.(t('syncCtrl.newEndpointDetected'), 'info')
-            return { shouldProceed: false, requiresReview: true, endpointIdentity }
+            if (!isManual) return { shouldProceed: false, requiresReview: true, endpointIdentity }
+            throw new Error(t('syncCtrl.oauthNoSubject'))
         }
-        const first = !cfg.lastSyncTime || cfg.lastSyncedEndpoint !== endpointIdentity
-        if (!confirmed || first) {
-            if (!provider) {
-                const { getStorageProvider } = await import('./storage-providers.js')
-                provider = getStorageProvider(cfg.providerType || 'webdav', cfg)
-            }
-            const preview = await syncEngine.previewSyncPayload(cfg, provider)
-            if (!confirmed) {
-                const describe = x => t('syncCtrl.previewCount', { books: x.books, highlights: x.highlights, bookmarks: x.bookmarks, sessions: x.sessions })
-                const remoteText = preview.remoteV3Packs > 0
-                    ? t('syncV3.remotePacksCount', { count: preview.remoteV3Packs })
-                    : describe(preview.remote)
-                const accepted = await this.app.dialogs.showConfirmDialog(
-                    t('syncCtrl.firstSyncConfirmTitle'),
-                    t('syncCtrl.firstSyncConfirmMsg', {
-                        local: describe(preview.local),
-                        remoteSuffix: preview.remoteExists ? '' : t('syncCtrl.remoteNoDataSuffix'),
-                        remote: remoteText
-                    })
-                )
-                if (!accepted) return { shouldProceed: false, cancelled: true, endpointIdentity }
-                const confirmedEndpoints = [...new Set([...(cfg.confirmedEndpoints || []), endpointIdentity])]
-                const updated = { confirmedEndpoint: endpointIdentity, confirmedEndpoints, requiresReview: false }
-                if (!await this.saveSyncConfig(updated)) throw new Error(t('syncCtrl.saveAckFailed'))
-                Object.assign(cfg, updated)
-                if (this.syncConfig) Object.assign(this.syncConfig, updated)
-                confirmed = true
-            }
-            let backupRes = null
-            if (typeof window !== 'undefined' && window.advancedSettings?.createFullDataBackup) {
-                backupRes = await window.advancedSettings.createFullDataBackup()
-            } else if (typeof db.createFullBackup === 'function') backupRes = await db.createFullBackup()
-            if (!backupRes || backupRes.success !== true) throw new Error(backupRes?.error || t('syncCtrl.backupWriteFailed'))
+        const confirmed = isConfirmedEndpoint({ ...cfg, providerType }, endpointIdentity)
+        if (!chooseLibrary && confirmed && await syncEngine.activeEndpointMatches(endpointIdentity)) {
+            return { shouldProceed: true, endpointIdentity }
         }
-        return { shouldProceed: true, endpointIdentity }
+        if (!isManual) return { shouldProceed: false, requiresReview: true, endpointIdentity }
+
+        const result = await syncEngine.bindSyncEndpoint(cfg, { provider, endpointIdentity })
+        this.pendingRemoteLibraries = { ...result, provider, config: { ...cfg } }
+        this.syncV3Controls.showLibraryOptions(this.pendingRemoteLibraries)
+        return { shouldProceed: false, needsLibraryChoice: true, endpointIdentity }
+    }
+
+    async selectPendingRemoteLibrary(selection, request, mode = 'foreign_merge') {
+        if (!request || request !== this.pendingRemoteLibraries || request.busy) return
+        request.busy = true
+        const { ticket, endpointIdentity, provider, config } = request
+        const repo = db.getSyncRepository()
+        try {
+            if (!selection) return
+            const current = () => this.pendingRemoteLibraries === request &&
+                syncEngine.syncEndpointIdentity(this.getSyncConfigFromUI()) === endpointIdentity
+            if (!current()) throw new Error(t('syncCtrl.newEndpointDetected'))
+            const prepareImport = async () => {
+                if (request.empty) {
+                    const { isEmptyReplica } = await import('./sync-v3/library-import.js')
+                    if (!await isEmptyReplica(await db.openDB())) throw new Error(t('syncV3.libraryChanged'))
+                    return
+                }
+                const backup = globalThis.window?.advancedSettings?.createFullDataBackup
+                    ? await window.advancedSettings.createFullDataBackup()
+                    : await db.createFullBackup()
+                if (!backup?.success) throw new Error(backup?.error || t('syncCtrl.backupWriteFailed'))
+                if (!current()) throw new Error(t('syncCtrl.newEndpointDetected'))
+            }
+            const activated = await syncEngine.bindSyncEndpoint(config, {
+                provider, endpointIdentity, ticket, selectedLibraryUid: selection,
+                mode: mode === 'replace_library' ? 'replace_library' : 'foreign_merge',
+                prepareImport: request.libraries.some(lib => lib.libraryId === selection) ? prepareImport : null
+            })
+            const live = await repo.ensureMeta()
+            if (mode === 'replace_library') this.app?.abortReaderForLibraryReplace?.({ broadcast: true })
+            if (!current() || live.bindingRevision !== activated.bindingRevision) return
+            const confirmedEndpoints = [...new Set([...(this.syncConfig.confirmedEndpoints || []), endpointIdentity])]
+            if (!await this.saveSyncConfig({ ...config, confirmedEndpoint: endpointIdentity, confirmedEndpoints, requiresReview: false })) {
+                throw new Error(t('syncCtrl.saveAckFailed'))
+            }
+        } catch (error) {
+            const message = error.code === 'BOOK_ID_COLLISION' ? t('syncV3.editionCollision') :
+                (error.code === 'SYNC_SCOPE_CHANGED' ? t('syncV3.libraryChanged') :
+                    (error.code === 'SYNC_IMPORT_INCOMPLETE' ? t('syncV3.pendingSync') : error.message))
+            this.app.dialogs.showToast(message, 'error')
+            return
+        } finally {
+            await repo.cancelBinding(ticket.bindingRevision)
+            if (this.pendingRemoteLibraries === request) {
+                this.pendingRemoteLibraries = null
+                this.syncV3Controls.showLibraryOptions(null)
+            }
+        }
+        await this.triggerManualSync()
     }
 
     async handleOAuthCallback(providerType, code, codeVerifier, nonce, includeUserFiles = false, authorization = {}) {
@@ -1056,13 +1223,21 @@ export class SyncController {
             if (res && res.success) {
                 const resolvedAccountId = res.accountId || provider.accountId
                 if (!resolvedAccountId) throw new Error(t('syncCtrl.oauthNoSubject'))
+                syncEngine.resetActiveV3SyncEngine?.('oauth_callback')
+                const nextIdentity = syncEngine.syncEndpointIdentity({
+                    ...authorization,
+                    providerType: normalizedType,
+                    includeUserFiles,
+                    accountId: resolvedAccountId
+                })
                 const updatedCfg = {
                     ...authorization,
                     serverType: normalizedType,
                     providerType: normalizedType,
                     includeUserFiles,
                     accountId: resolvedAccountId,
-                    hasOAuthToken: true
+                    hasOAuthToken: true,
+                    requiresReview: !isConfirmedEndpoint({ ...(this.syncConfig || {}), providerType: normalizedType }, nextIdentity)
                 }
                 if (!await this.saveSyncConfig(updatedCfg)) throw new Error(t('syncCtrl.saveFailed'))
                 this.renderSyncUI()

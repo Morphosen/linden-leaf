@@ -172,14 +172,14 @@ export async function regenerateBookCover(bookId) {
             newCoverBlob = await extractPdfCover(snapshot.blob, { snapshot })
         } else if (format === 'epub' || format === 'cbz') {
             try {
-                const { makeZipLoader } = await import('../foliate-js-main/view.js?v=20260914_rel_v1')
-                const loader = await makeZipLoader(snapshot.blob)
-                const imgEntries = (loader.entries || []).filter(e => /\.(jpe?g|png|webp)$/i.test(e.filename))
-                const coverEntry = imgEntries.find(e => /cover/i.test(e.filename)) || imgEntries[0]
-                if (coverEntry) {
+                const { withZipLoader } = await import('../foliate-js-main/view.js')
+                newCoverBlob = await withZipLoader(snapshot.blob, async (loader) => {
+                    const imgEntries = (loader.entries || []).filter(e => /\.(jpe?g|png|webp)$/i.test(e.filename))
+                    const coverEntry = imgEntries.find(e => /cover/i.test(e.filename)) || imgEntries[0]
+                    if (!coverEntry) return null
                     const mime = coverEntry.filename.endsWith('.png') ? 'image/png' : coverEntry.filename.endsWith('.webp') ? 'image/webp' : 'image/jpeg'
-                    newCoverBlob = await loader.loadBlob(coverEntry.filename, mime)
-                }
+                    return await loader.loadBlob(coverEntry.filename, mime)
+                })
             } catch (e) {
                 console.warn('[regenerateBookCover] EPUB zip cover fallback error:', e)
             }

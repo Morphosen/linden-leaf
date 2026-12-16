@@ -30,25 +30,25 @@ export class ThemeCustomizer {
     }
 
     load() {
+        this.currentPalette = { ...DEFAULT_SEMANTIC_PALETTE }
+        this.isCustomActive = false
         try {
-            const raw = localStorage.getItem(STORAGE_KEY_CUSTOM_THEME)
-            if (raw) {
-                const parsed = JSON.parse(raw)
-                if (parsed && typeof parsed === 'object') {
-                    for (const key of Object.keys(DEFAULT_SEMANTIC_PALETTE)) {
-                        if (this.isValidColor(parsed[key])) {
-                            this.currentPalette[key] = parsed[key]
-                        }
-                    }
-                    this.isCustomActive = parsed._active === true
+            const saved = JSON.parse(localStorage.getItem(STORAGE_KEY_CUSTOM_THEME) || 'null')
+            if (saved && typeof saved === 'object') {
+                for (const key of Object.keys(DEFAULT_SEMANTIC_PALETTE)) {
+                    if (this.isValidColor(saved[key])) this.currentPalette[key] = saved[key]
                 }
+                this.isCustomActive = saved._active === true
             }
             if (this.isCustomActive && typeof document !== 'undefined' && document.head) {
-                this.applyTheme()
+                this.applyTheme(this.currentPalette)
+            } else {
+                this.removeTheme()
             }
-        } catch (e) {
+        } catch (error) {
             this.currentPalette = { ...DEFAULT_SEMANTIC_PALETTE }
             this.isCustomActive = false
+            this.removeTheme()
         }
     }
 
@@ -59,6 +59,7 @@ export class ThemeCustomizer {
                 _active: this.isCustomActive
             }
             localStorage.setItem(STORAGE_KEY_CUSTOM_THEME, JSON.stringify(data))
+            import('./db.js').then(m => m.syncShelfPreferencesFromStorage?.('customPalette')).catch(err => console.warn('[theme] Shelf preference sync failed:', err?.message || err))
         } catch (e) {}
     }
 
@@ -162,6 +163,17 @@ export class ThemeCustomizer {
                 --reader-text: ${p.readerText} !important;
                 --book-color: ${p.readerText} !important;
                 --selection-bg: ${p.selectionBg} !important;
+                --mobile-bg-page: ${p.bgPrimary} !important;
+                --mobile-card-bg: ${p.bgSecondary} !important;
+                --mobile-sheet-bg: ${p.bgSecondary} !important;
+                --mobile-nav-bg: ${p.bgSecondary} !important;
+                --mobile-bg-wash: ${p.bgSidebar} !important;
+                --mobile-text-main: ${p.textMain} !important;
+                --mobile-text-muted: ${p.textSecondary} !important;
+                --mobile-text-subtle: ${p.textSecondary} !important;
+                --mobile-card-border: ${p.borderColor} !important;
+                --mobile-primary: ${p.accent} !important;
+                --mobile-primary-subtle: color-mix(in srgb, ${p.accent} 14%, transparent) !important;
             }
             #books-workspace,
             .shelf-books-container,
@@ -252,6 +264,7 @@ export class ThemeCustomizer {
         this.removeTheme()
         try {
             localStorage.removeItem(STORAGE_KEY_CUSTOM_THEME)
+            import('./db.js').then(m => m.syncShelfPreferencesFromStorage?.('customPalette')).catch(err => console.warn('[theme] Shelf preference reset sync failed:', err?.message || err))
         } catch (e) {}
     }
 

@@ -4,6 +4,19 @@ The default mobile turn mode remains **slide**. **Cover** is an experimental
 page curl mode for ready PDF canvases and supported paginated EPUB/TXT/DOCX pages.
 Desktop reading does not enable these mobile page textures.
 
+## Comparing the render paths
+
+In cover mode set localStorage.linden_curl_profile to hybrid (default), flat
+(planar WebGL) or full (blur passes), then reopen the reader. These share
+the same page sources and input. Android uses slide above the native pixel
+budget. A warm forward turn preserves live source text, while a cold target
+can be revealed under a single cached sheet within the same chapter.
+
+Use window.app.pageTurnController.diagnostics.enable() and .read() for up
+to 240 local stage durations. Calling .enable(false) clears them. CPU times
+do not measure GPU presentation. Run node scripts/test-mobile-reading.mjs
+to exercise reversal stability, preview ownership, selection and font waits.
+
 ## Ownership
 
 `PageTurnController` owns gestures and the single navigation commit.
@@ -28,13 +41,21 @@ glyph edges, and also record RGB error. They do not claim exact pixel identity.
 
 ## Bounds and fallback
 
-- On low-memory devices (`navigator.deviceMemory <= 2` GiB), keep at most three
-  CPU canvases at up to 2 Mi pixels each and up to 2x display density.
-  By default (`> 2` GiB or when `deviceMemory` is unavailable), prepare up to
-  four canvases in the reading direction at up to 6,000,000 pixels per canvas
-  and up to 3x display density (further bounded by viewport CSS size and DPR).
-  The GL renderer uses the prepared texture resolution, two page textures
-  and shadow buffers. These limits describe allocations for page turning.
+- `curlRaster()` is shared by Foliate, PDF composition and the GL surface.
+  Use the device pixel ratio, including fractional densities. Round the two
+  pixel dimensions once and retain them through composition and upload.
+  There is no fixed 2x or 3x density limit. Normal devices target at most
+  6,000,000 pixels per sheet and 16,000,000 pixels across two to four cached
+  Foliate sheets. At or below 2 GiB reported memory the targets are 3 Mi
+  pixels per sheet and 6 Mi pixels across two to three sheets. These are
+  pixel budgets, not a bound on process memory.
+- With both sheets prepared, the stationary portion of the current page
+  stays visible through the transparent GL surface. The renderer paints
+  the destination, bend and soft shadow. Rendering over an already live
+  destination still requires the old source texture under the fold.
+  The reverse uses 38% ink transmission on light paper and 32% on dark
+  paper, reduced at grazing angles. Only the reverse is desaturated.
+  The renderer keeps two page textures. Half-size buffers blur the shadow only.
 - Chapter pagination retains the serialized XHTML and already painted page
   neighbors. Idle work fills missing neighbors. Each page embeds the same
   encoded chapter into its own viewport without parsing the chapter again.

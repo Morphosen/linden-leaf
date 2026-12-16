@@ -2,7 +2,7 @@ import { DomEvents } from './dom-events.js'
 import { pdfPreferenceKey, readPdfPreference } from './pdf-preferences.js'
 import * as db from './db.js'
 import { PdfViewport } from './pdf-viewport.js'
-import { ocrService, parsePageRange, MAX_OCR_PAGES } from './ocr-service.js'
+let _ocrMod = null, _ocrModPromise = null; const loadOcrModule = () => _ocrMod ? Promise.resolve(_ocrMod) : (_ocrModPromise ??= import('./ocr-service.js').then(m => (_ocrMod = m), e => { _ocrModPromise = null; throw e }))
 import { t } from './i18n.js'
 
 /** Owns pdfTools UI state, DOM queries and bindings. App supplies shared reading/session coordination. */
@@ -128,7 +128,7 @@ export class PdfToolsController {
             this.app.dialogs.showToast(t('pdfTools.extractingToc', { page: pageIndex + 1 }), 'info')
             let canvas = null
             try {
-                const ocrMod = await import('./ocr-service.js')
+                const ocrMod = await loadOcrModule()
                 if (isStale()) return
                 const activeOcr = ocrMod?.ocrService || ocrMod?.default || ocrMod
                 const driver = this.app.pdfDriver || targetViewport?.driver
@@ -364,7 +364,7 @@ export class PdfToolsController {
     _getOcrDirection() {
         return this.dom.pdfOcrDirection?.value
             || this.app.advancedSettings?.config?.ocrDirection
-            || ocrService.getConfig?.()?.direction
+            || _ocrMod?.ocrService?.getConfig?.()?.direction
             || 'auto'
     }
 
@@ -378,7 +378,7 @@ export class PdfToolsController {
         const badge = this.dom.pdfOcrEngineBadge
         if (!badge) return
         try {
-            const info = await ocrService.getActiveEngineInfo()
+            const { ocrService } = await loadOcrModule(); const info = await ocrService.getActiveEngineInfo()
             const nameKey = info.effectiveEngine === 'ppocrv6-small'
                 ? 'pdfTools.ocrEngineSmall'
                 : (info.effectiveEngine === 'ppocrv6-tiny' ? 'pdfTools.ocrEngineTiny' : 'pdfTools.ocrEngineTesseract')
@@ -394,7 +394,7 @@ export class PdfToolsController {
 
     _scheduleOcrIdlePrefetch(basePageIndex, engineTag, direction) {
         this._cancelOcrIdlePrefetch()
-        if (this.app.advancedSettings?.config?.ocrIdlePrefetch === false) return
+        const p = this.app.advancedSettings?.config?.ocrIdlePrefetch; if (p === false || (p === undefined && globalThis.__LINDEN_MEMORY_PROFILE__?.defaultOcrIdlePrefetch === false)) return
         if (engineTag !== 'ppocrv6-small' && engineTag !== 'ppocrv6-tiny') return
         if (this._isPdfOcrRunning || this._isPageOcrRunning) return
 
@@ -449,7 +449,7 @@ export class PdfToolsController {
                     canvas = bmp?.canvas || (bmp?.tagName === 'CANVAS' ? bmp : null)
                     if (isStale() || !canvas) break
 
-                    const recognized = await ocrService.recognizeCanvas(canvas, signal, {
+                    const { ocrService } = await loadOcrModule(); const recognized = await ocrService.recognizeCanvas(canvas, signal, {
                         scale,
                         direction,
                         originX: driver?.kind === 'mupdf' ? (pageSize?.x0 || 0) : 0,
@@ -488,7 +488,7 @@ export class PdfToolsController {
         const pageIndex = viewport?.currentPage ?? 0
         const docHash = this.app.currentBookData?.documentHash || bookId
         const direction = this._getOcrDirection()
-        const engineInfo = await ocrService.getActiveEngineInfo().catch(() => ({ effectiveEngine: 'tesseract' }))
+        const { ocrService } = await loadOcrModule(); const engineInfo = await ocrService.getActiveEngineInfo().catch(() => ({ effectiveEngine: 'tesseract' }))
         const engineTag = engineInfo.effectiveEngine || 'tesseract'
         const { v2Key, legacyKey } = this._getOcrCacheKeys(docHash, pageIndex, engineTag, direction)
         const isStale = () => signal.aborted || this.app.currentBookId !== bookId ||
@@ -734,7 +734,7 @@ export class PdfToolsController {
         if (this._isPdfOcrRunning) {
             this._pdfOcrTaskGeneration = (this._pdfOcrTaskGeneration || 0) + 1
             this._isPdfOcrRunning = false
-            ocrService.abort().catch(() => {})
+            _ocrMod?.ocrService?.abort().catch(() => {})
             if (this.dom.btnStartPdfOcr) this.dom.btnStartPdfOcr.innerText = t('pdfTools.ocrStartBtn')
             if (this.dom.pdfOcrStatusText) this.dom.pdfOcrStatusText.innerText = t('pdfTools.ocrStoppedStatus')
             return
@@ -747,7 +747,7 @@ export class PdfToolsController {
         const mode = this.dom.pdfOcrMode?.value || 'auto'
         const direction = this._getOcrDirection()
         const totalPages = driver.numPages || this.app.pdfViewport?.numPages || this.app.currentLocation?.totalPages || 1
-        const check = parsePageRange(rangeStr, totalPages, curPage, MAX_OCR_PAGES)
+        const { ocrService, parsePageRange, MAX_OCR_PAGES } = await loadOcrModule(); const check = parsePageRange(rangeStr, totalPages, curPage, MAX_OCR_PAGES)
         if (!check.valid) {
             if (this.dom.pdfOcrStatusText) this.dom.pdfOcrStatusText.innerText = check.error
             this.app.dialogs.showToast(check.error, 'warning')
@@ -804,7 +804,7 @@ export class PdfToolsController {
     closePdfOcrModal() {
         this._pdfOcrTaskGeneration = (this._pdfOcrTaskGeneration || 0) + 1
         this._isPdfOcrRunning = false
-        ocrService.abort().catch(() => {})
+        _ocrMod?.ocrService?.abort().catch(() => {})
         if (this.dom.btnStartPdfOcr) this.dom.btnStartPdfOcr.innerText = t('pdfTools.ocrStartBtn')
         clearTimeout(this._pdfOcrCloseTimer)
         if (this.dom.modalPdfOcr) {

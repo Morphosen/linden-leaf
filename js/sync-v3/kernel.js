@@ -151,7 +151,7 @@ function compareDot(aActor, aSeq, bActor, bSeq) {
     return aSeq - bSeq
 }
 
-export function validateEntityState(state) {
+export function validateEntityState(state, collectFields = null) {
     if (!state || typeof state !== 'object') {
         throw new KernelValidationError('Entity state must be an object { V, P }')
     }
@@ -184,6 +184,7 @@ export function validateEntityState(state) {
 
     const seenDots = new Set()
     let prevDot = null
+    const parsedRows = collectFields ? [] : null
     for (const row of P) {
         if (!Array.isArray(row) || row.length !== 4) {
             throw new KernelValidationError('Invalid P entry')
@@ -205,7 +206,8 @@ export function validateEntityState(state) {
         if (typeof valueCanon !== 'string') {
             throw new KernelValidationError('P value must be a canonical JSON string')
         }
-        const reCanon = canonicalJson(safeJsonParse(valueCanon))
+        const parsedVal = safeJsonParse(valueCanon)
+        const reCanon = canonicalJson(parsedVal)
         if (reCanon !== valueCanon) {
             throw new KernelValidationError(`Non-canonical JSON in P for (${actor}, ${seq})`)
         }
@@ -218,8 +220,25 @@ export function validateEntityState(state) {
             throw new KernelValidationError('P entries must be strictly sorted by (actor, seq)')
         }
         prevDot = [actor, seq]
+        if (parsedRows) parsedRows.push([actor, seq, field, valueCanon, parsedVal])
+    }
+    if (collectFields && parsedRows) {
+        for (const [actor, seq, field, valueCanon, value] of parsedRows) {
+            let bucket = collectFields.get(field)
+            if (!bucket) {
+                bucket = []
+                collectFields.set(field, bucket)
+            }
+            bucket.push({ actor, seq, valueCanon, value })
+        }
     }
     return state
+}
+
+export function indexValidatedFields(state) {
+    const fields = new Map()
+    validateEntityState(state, fields)
+    return fields
 }
 
 export function makeEntityState(vEntries = [], pEntries = []) {

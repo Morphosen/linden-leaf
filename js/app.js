@@ -17,6 +17,7 @@ export { FEATURE_CHAPTER_TRANSLATION_ENABLED, APP_BUILD_VER } from './app-featur
 import { openLocalEpubSource, openLocalPdfSource, openLocalPdfDirectFirst, reconcileDirectPdfInBackground } from './book-source.js'
 import { computeTextSampleFingerprint } from './document-identity.js'
 import * as db from './db.js'
+import { selectMatchingProgress } from './sync-v3/domain.js'
 import { tracker } from './tracker.js'
 import { quoteCard } from './quote-card.js'
 import { PdfViewport } from './pdf-viewport.js'
@@ -26,6 +27,7 @@ import { platformBridge } from './platformBridge.js'
 import { importQueue } from './import-queue.js'
 import { bookDetailsModal } from './book-details.js'
 import { fullTextSearchEngine } from './fulltext-search.js'
+import { prepareBodyType, waitForBodyType, turnFromTap } from './reading-interaction.js'
 import { PageTurnController, FoliatePageTurnAdapter, PdfPageTurnAdapter, FEATURE_CURL_PAGE_TURN_ENABLED } from './page-turn-controller.js'
 import { dictionaryService } from './dictionary-service.js'
 import { customFontManager } from './custom-font-manager.js'
@@ -34,6 +36,7 @@ import { detectReaderViewportEnv, getDefaultReaderSettings, migrateLegacyReaderS
 import { ttsPlayer } from './tts-player.js'
 import { ReaderLocationHistory, decodePdfProgress } from './reader-navigation.js'
 import { coverUrlPool } from './cover-url-pool.js'
+import { installMemoryPressureManager, PdfCloseQueue } from './memory-profile.js'
 import { FEATURE_CHAPTER_TRANSLATION_ENABLED } from './app-features.js'
 import { extractEnclosingSentenceContext } from './ai-context.js'
 import { ensureAdvancedSettingsLoaded, ensureAiSidebarLoaded, ensureChapterTranslationLoaded, ensureExternalCompanionLoaded } from './app-modules.js'
@@ -116,6 +119,11 @@ class UniversalReaderApp {
                 this._crossWindowSyncBus.onmessage = (event) => {
                     const msg = event?.data
                     if (!msg) return
+                    if (msg.type === 'LIBRARY_REPLACED') {
+                        this.abortReaderForLibraryReplace()
+                        if (this.isSatelliteReaderWindow) platformBridge.windowClose?.()
+                        return
+                    }
                     if (this.isSatelliteReaderWindow) {
                         if (
                             msg.type === 'NAVIGATE_BOOK_LOCATION' &&
@@ -248,11 +256,8 @@ class UniversalReaderApp {
         }
         
         this.search.clearSearchState(true)
-        try {
-            const initialPdfStoreMb = parseInt(localStorage.getItem('linden_pdf_store_mb') || '256', 10) || 256
-            try { setMuPdfStoreLimit?.(initialPdfStoreMb) } catch (e) {}
-            window.__TAURI__?.core?.invoke?.('mupdf_set_store_limit', { maxMb: initialPdfStoreMb }).catch(() => {})
-        } catch (e) {}
+        this._pdfCloseQueue = new PdfCloseQueue()
+        this._memoryPressureManager = installMemoryPressureManager({ app: this, platformBridge, coverUrlPool, dialogs: this.dialogs, t, onProfileResolved: p => this._applyLateMemoryDefaults?.(p) })
 
         this.rootEvents.on(document.getElementById('btn-cancel-chapter-trans'), 'click', () => {
             this.chapterTranslationManager?.closeConfirmModal?.()
@@ -294,7 +299,7 @@ class UniversalReaderApp {
             webviewReady: Date.now(),
             entry: Date.now()
         }
-        const initialBudget = platformBridge.setResourceBudget()
+        const initialBudget = platformBridge.getResourceBudget()
         this.importQueue.setResourceBudget(initialBudget)
         fullTextSearchEngine?.setResourceBudget?.(initialBudget)
         const bootContextPromise = Promise.resolve().then(() => platformBridge.getBootContext?.()).catch(() => null)
@@ -629,13 +634,7 @@ class UniversalReaderApp {
 
     async importFilesAndWait(files) {
         if (!files || files.length === 0) return []
-        const isReaderOpen = this.dom.readerView && this.dom.readerView.style.display !== 'none'
-        if (!isReaderOpen) {
-            this.imports.showImportPanel()
-        } else {
-            this.imports.minimizeImportPanel()
-        }
-        return await this.importQueue.enqueueAndWait(files)
+        return this.importQueue.enqueueAndWait(files)
     }
 
     async saveProgressNonTerminating() {
@@ -647,8 +646,10 @@ class UniversalReaderApp {
             if (progressSnapshot) {
                 try {
                     await db.updateBookProgress(activeBookId, progressSnapshot, {
-                        progressToken: activeSession.progressToken || null
+                        progressToken: activeSession.progressToken || null,
+                        expectedLibraryId: activeSession.libraryId || null
                     })
+                    void this.sync?.flushHotProgressSync?.({ bookGen: activeBookId })
                 } catch (e) {
                     console.warn('[App] saveProgressNonTerminating updateBookProgress error:', e)
                 }
@@ -1160,7 +1161,8 @@ class UniversalReaderApp {
 
     async loadSettings() {
         const initialTheme = this.settings.theme
-        const saved = await db.getSetting('readerSettings')
+        const [saved] = await Promise.all([db.getSetting('readerSettings'), this._memoryPressureManager?.waitForStartupProfile?.(250)])
+        this._hasExplicitPageTurnMode = Boolean(saved?.pageTurnMode)
         const env = detectReaderViewportEnv({
             isAndroid: Boolean(platformBridge?.isAndroid),
             isMobile: (window.mobileShell?.isMobileViewport?.() ?? false) || Boolean(platformBridge?.isAndroid) || (typeof window !== 'undefined' && window.innerWidth < 768),
@@ -1208,7 +1210,20 @@ class UniversalReaderApp {
         }
         const initialTurnMode = normalizeAppPageTurnMode(this.settings.pageTurnMode, isMobile)
         this.pageTurnController?.setMode(initialTurnMode)
+        this._settingsLoaded = true
         this.appearance.updateSettingsUI()
+    }
+
+    _getPdfCloseQueue() { return this._pdfCloseQueue || (this._pdfCloseQueue = new PdfCloseQueue()) }
+
+    _applyLateMemoryDefaults(profile) {
+        if (!this._settingsLoaded || !profile?.defaultPageTurnEffect || this._hasExplicitPageTurnMode || this.appearance?._bookSettingsOverride?.pageTurnMode || !this.settings) return
+        const isMobile = (window.mobileShell?.isMobileViewport?.() ?? false) || Boolean(platformBridge?.isAndroid)
+        const nextMode = normalizeAppPageTurnMode(profile.defaultPageTurnEffect, isMobile)
+        if (this.globalSettings) this.globalSettings.pageTurnMode = nextMode
+        this.settings.pageTurnMode = nextMode
+        this.pageTurnController?.setMode(isMobile ? nextMode : 'none')
+        this.appearance?.updateSettingsUI?.()
     }
 
     setSetting(key, value, scope = 'auto') {
@@ -1239,6 +1254,7 @@ class UniversalReaderApp {
 
         this.settings = resolveReaderSettings(this.globalSettings, this.appearance._bookSettingsOverride, READER_OVERRIDE_ALLOWED_KEYS)
         if (key === 'pageTurnMode') {
+            this._hasExplicitPageTurnMode = true
             const isMobileDev = (window.mobileShell?.isMobileViewport?.() ?? false) || Boolean(platformBridge?.isAndroid)
             const nextMode = value === 'curl' ? normalizeAppPageTurnMode('curl', isMobileDev) : value
             if (nextMode !== value) {
@@ -1369,8 +1385,7 @@ class UniversalReaderApp {
                 try {
                     const ext = (fileInfo.filename || '').split('.').pop()?.toLowerCase() || ''
                     if (ext === 'pdf' && fileInfo.filePath) {
-                        const pdfMode = this.settings?.pdfOpenMode || 'direct'
-                        const prepared = await openLocalPdfDirectFirst(fileInfo, { db, bridge: platformBridge, mode: pdfMode })
+                        const prepared = await openLocalPdfDirectFirst(fileInfo, { db, bridge: platformBridge, mode: 'direct' })
                         if (prepared) {
                             nativeSnapshotPath = prepared.descriptor
                             savedBookId = prepared.book.id
@@ -1569,6 +1584,7 @@ class UniversalReaderApp {
             const name = this.dom.welcomeUsernameInput?.value.trim()
             if (name) {
                 localStorage.setItem('linden_user_name', name)
+                db.syncShelfPreferencesFromStorage?.('userName')
             }
             localStorage.setItem('linden_user_initialized', 'true')
             closeWelcomeModal()
@@ -1638,6 +1654,7 @@ class UniversalReaderApp {
             } else {
                 localStorage.removeItem('linden_user_name')
             }
+            db.syncShelfPreferencesFromStorage?.('userName')
             const displayName = this.getUserDisplayName()
             if (this.cards.dom.quoteUserNameInput) this.cards.dom.quoteUserNameInput.value = displayName
             if (quoteCard) quoteCard.userName = displayName
@@ -1745,18 +1762,6 @@ class UniversalReaderApp {
             if (platformBridge?.isAndroid || this.isMobileLayout?.() || window.mobileShell?.isMobileViewport?.()) return
             e.preventDefault()
             this.appearance?.openToolbarCustomizationInSettings?.()
-        });
-        const topbarTipEl = document.getElementById('reader-topbar-discover-tip')
-        this.rootEvents.on(document.getElementById('btn-topbar-discover-customize'), 'click', () => {
-            try { localStorage.setItem('linden_topbar_tip_seen', 'true') } catch (_) {}
-            if (topbarTipEl) topbarTipEl.hidden = true
-            clearTimeout(this._topbarTipTimer)
-            this.appearance?.openToolbarCustomizationInSettings?.()
-        });
-        this.rootEvents.on(document.getElementById('btn-topbar-discover-dismiss'), 'click', () => {
-            try { localStorage.setItem('linden_topbar_tip_seen', 'true') } catch (_) {}
-            if (topbarTipEl) topbarTipEl.hidden = true
-            clearTimeout(this._topbarTipTimer)
         });
         this.rootEvents.on(this.dom.btnNavLeft, 'click', () => this.turnPagePrev());
         this.rootEvents.on(this.dom.btnNavRight, 'click', () => this.turnPageNext());
@@ -1959,7 +1964,7 @@ class UniversalReaderApp {
                         }
                         this.armTouchTapSyntheticClickLock({ dismissed: false })
                         this.cancelPendingReaderUIToggle()
-                        this.requestToggleReaderUI(60)
+                        if (!turnFromTap(this, e.changedTouches?.[0])) this.requestToggleReaderUI(60)
                     }
                 }
             }
@@ -3010,21 +3015,28 @@ class UniversalReaderApp {
                 if (bId) {
                     db.recordBookOpened(bId).catch(err => console.warn('[Peek] recordBookOpened error:', err))
                     if (!tracker.isTracking) {
-                        tracker.startSession(bId, title, frac, author)
+                        tracker.startSession(bId, title, frac, author, active.libraryId || null)
                     }
                     const snap = this.makeProgressSnapshot(active)
                     if (!active.progressToken && typeof db.beginReadingProgressToken === 'function') {
                         db.beginReadingProgressToken(bId, active.snapshot || active.bookData || {}, 'read')
                             .then(tok => {
-                                if (active.isCurrent()) active.progressToken = tok
+                                if (active.isCurrent()) {
+                                    active.progressToken = tok
+                                    active.libraryId = tok?.token?.libraryId || active.libraryId || db.getActiveSyncLibraryId() || null
+                                }
                                 if (snap) {
-                                    return db.updateBookProgress(bId, snap, { progressToken: tok || null })
+                                    return db.updateBookProgress(bId, snap, {
+                                        progressToken: tok || null,
+                                        expectedLibraryId: active.libraryId || null
+                                    })
                                 }
                             })
                             .catch(err => console.warn('[Peek] updateBookProgress error:', err))
                     } else if (snap) {
                         db.updateBookProgress(bId, snap, {
-                            progressToken: active.progressToken || null
+                            progressToken: active.progressToken || null,
+                            expectedLibraryId: active.libraryId || null
                         }).catch(err => console.warn('[Peek] updateBookProgress error:', err))
                     }
                 }
@@ -3092,6 +3104,7 @@ class UniversalReaderApp {
         const readerSession = {
             epoch: currentEpoch,
             bookId,
+            libraryId: db.getActiveSyncLibraryId() || null,
             abortController,
             isCurrent: () => this._currentBookEpoch === currentEpoch && !abortController.signal.aborted,
             isPeek: Boolean(options?.peek),
@@ -3124,18 +3137,16 @@ class UniversalReaderApp {
                 try { prevSession.view.remove?.() } catch (e) {}
                 if (this.foliateView === prevSession.view) this.foliateView = null
             }
-            if (prevSession.viewport) {
-                try { prevSession.viewport.destroy?.() } catch (e) {}
+            if (prevSession.viewport || prevSession.driver) {
+                this._getPdfCloseQueue().enqueue(prevSession.viewport, prevSession.driver)
                 if (this.pdfViewport === prevSession.viewport) this.pdfViewport = null
-            }
-            if (prevSession.driver) {
-                try { prevSession.driver.destroy?.() } catch (e) {}
                 if (this.pdfDriver === prevSession.driver) this.pdfDriver = null
             }
 
             if (prevBookId && prevProgress) {
                 db.updateBookProgress(prevBookId, prevProgress, {
-                    progressToken: prevSession.progressToken || null
+                    progressToken: prevSession.progressToken || null,
+                    expectedLibraryId: prevSession.libraryId || null
                 }).catch(err => {
                     console.warn('Failed to flush previous book progress on switch:', err)
                 })
@@ -3265,7 +3276,11 @@ class UniversalReaderApp {
             if (this.pdfTools.dom.btnPdfSpreadToggle) this.pdfTools.dom.btnPdfSpreadToggle.style.display = ''
 
             const isPdf = safeFormat === 'pdf' || safeFileName.toLowerCase().endsWith('.pdf')
-            const safeFileType = isPdf ? 'application/pdf' : (safeFormat === 'epub' ? 'application/epub+zip' : (targetBlob.type || ''))
+            const safeFileType = isPdf
+                ? 'application/pdf'
+                : (safeFormat === 'epub'
+                    ? 'application/epub+zip'
+                    : (safeFormat === 'md' ? 'text/markdown' : (targetBlob.type || '')))
 
             const fileObj = (targetBlob?.isLazySnapshot || targetBlob?.nativeSnapshotOnly || snapshot?.nativeSnapshotOnly)
                 ? targetBlob
@@ -3290,6 +3305,7 @@ class UniversalReaderApp {
             if (!readerSession.isPeek && !bookData?.isEphemeral && typeof db.beginReadingProgressToken === 'function') {
                 readerSession.progressToken = await db.beginReadingProgressToken(bookId, snapshot || bookData, 'read').catch(() => null)
                 if (!readerSession.isCurrent()) return
+                readerSession.libraryId = readerSession.progressToken?.token?.libraryId || db.getActiveSyncLibraryId() || readerSession.libraryId
             }
             this.currentBookId = bookId
             this.currentBookData = bookData
@@ -3311,7 +3327,6 @@ class UniversalReaderApp {
             })
             this.appearance?.ergonomics?.syncReaderState?.({ isInReader: true })
             document.documentElement.dataset.startupView = 'ready'
-            this.imports.minimizeImportPanel()
             const resolvedBookTitle = bookData.title || snapshot.title || t('app.readingFallbackTitle')
             this.dom.readerBookTitle.innerText = resolvedBookTitle
             this._updateWindowTitle()
@@ -3328,17 +3343,20 @@ class UniversalReaderApp {
                 this.pdfTools.dom.btnPinRefPage.style.display = (bookData.format === 'pdf') ? 'inline-flex' : 'none'
             }
             if (this.dom.btnChapterTranslate) {
-                const supported = ['epub', 'txt'].includes(bookData.format)
+                const supported = ['epub', 'txt', 'md'].includes(bookData.format)
                 this.dom.btnChapterTranslate.disabled = !supported
                 this.dom.btnChapterTranslate.title = supported ? t('app.chapterTransSupportedTitle') : t('app.chapterTransUnsupportedTitle')
             }
             window.mobileShell?.beginReaderSessionLoading?.(resolvedBookTitle)
 
-            // Clean up previous views if any
+            // Clean up previous views if any (serialize MuPDF native teardown before next open)
+            coverUrlPool?.pruneUnused?.(true)
             if (this.pdfViewport && this.pdfViewport !== readerSession.viewport) {
-                this.pdfViewport.destroy()
-                this.pdfViewport = null
+                const prevViewport = this.pdfViewport; this.pdfViewport = null
+                this._getPdfCloseQueue().enqueue(prevViewport, null)
             }
+            await this._getPdfCloseQueue().drain()
+            if (!readerSession.isCurrent()) return
             if (this.pdfTools.dom.pdfZoomBar) {
                 this.pdfTools.dom.pdfZoomBar.style.display = 'none'
             }
@@ -3370,8 +3388,7 @@ class UniversalReaderApp {
             } else {
                 try { readerSession.view?.close?.() } catch (e) {}
                 try { readerSession.view?.remove?.() } catch (e) {}
-                try { readerSession.viewport?.destroy?.() } catch (e) {}
-                try { readerSession.driver?.destroy?.() } catch (e) {}
+                this._getPdfCloseQueue().enqueue(readerSession.viewport, readerSession.driver)
             }
         }
     }
@@ -3381,7 +3398,6 @@ class UniversalReaderApp {
                 this.dom.readerView?.classList.add('is-pdf-mode')
                 this.dom.readerView?.removeAttribute?.('data-reader-flow')
                 this.appearance?.applyReaderToolbarCustomization?.()
-                this._maybeShowTopbarDiscoverTip()
 
                 // Independent PDF Viewport (no iframe sandbox)
                 const nativePath = snapshot.nativeSnapshotPath || snapshot.nativePath || bookData?.nativePath || await db.getBookNativePath(bookId)
@@ -3391,6 +3407,8 @@ class UniversalReaderApp {
                 const isPortraitMobile = isMobile && (typeof window === 'undefined' || window.innerWidth < 768)
                 const sessionDriver = new AdaptivePdfDriver({ nativePath, snapshot })
                 const sessionViewport = new PdfViewport(this.dom.readerContentArea, {
+                    getMarkerOpacity: () => this.advancedSettings?.config?.highlighterOpacity,
+                    useMarkerPen: () => this.settings.realisticPen !== false,
                     spreadMode: isPortraitMobile ? 'none' : (this.settings.pdfSpreadMode || 'none'),
                     scale: isMobile ? 1.0 : 1.25,
                     preserveImagesInDarkMode: this.settings.pdfPreserveImagesInDarkMode !== false,
@@ -3472,11 +3490,11 @@ class UniversalReaderApp {
                         button?.classList.toggle('active', state.active)
                         button?.setAttribute('aria-pressed', String(state.active))
                     },
-                    onTap: () => {
+                    onTap: point => {
                         if (readerSession.isCurrent() && !window.mobileShell?.activeSheet && (!this.annotations.activeDrawer || this.annotations.activeDrawer === 'none')) {
                             if (this.consumeDismissalGesture({ clearSelection: true })) return
                             const isMobile = (window.mobileShell?.isMobileViewport?.() ?? false) || Boolean(platformBridge?.isAndroid)
-                            this.requestToggleReaderUI(isMobile ? 60 : 0)
+                            if (!isMobile || !turnFromTap(this, point)) this.requestToggleReaderUI(isMobile ? 60 : 0)
                         }
                     },
                     onOutline: toc => {
@@ -3545,7 +3563,8 @@ class UniversalReaderApp {
                                 const progressSnapshot = this.makeProgressSnapshot(readerSession)
                                 if (progressSnapshot) {
                                     db.updateBookProgress(bookId, progressSnapshot, {
-                                        progressToken: readerSession.progressToken || null
+                                        progressToken: readerSession.progressToken || null,
+                                        expectedLibraryId: readerSession.libraryId || null
                                     }).catch(err => console.warn('Failed to update PDF progress:', err))
                                 }
                                 if (nativePath && platformBridge.isTauri) {
@@ -3578,7 +3597,8 @@ class UniversalReaderApp {
                                 const progressSnapshot = this.makeProgressSnapshot(readerSession)
                                 if (progressSnapshot) {
                                     db.updateBookProgress(bookId, progressSnapshot, {
-                                        progressToken: readerSession.progressToken || null
+                                        progressToken: readerSession.progressToken || null,
+                                        expectedLibraryId: readerSession.libraryId || null
                                     }).catch(err => console.warn('Failed to update PDF scroll progress:', err))
                                 }
                                 if (nativePath && platformBridge.isTauri) {
@@ -3719,22 +3739,27 @@ class UniversalReaderApp {
                             }).catch(() => {})
                         }
                         this.annotations.showHighlightActionPopup(targetRect)
-                    }
+                        sessionViewport.beginHighlightRangeEdit?.(hl)
+                    },
+                    onHighlightRangeDragState: dragging => readerSession.isCurrent() && this.annotations?.setPdfHighlightDragVisibility?.(dragging),
+                    onHighlightRangeChange: payload => readerSession.isCurrent() ? this.annotations.updatePdfHighlightRange?.(payload) : undefined
                 })
 
                 const pdfBudget = platformBridge.getPdfRenderBudget()
-                sessionViewport.setResourceBudget(pdfBudget)
+                const closeTimedOut = this._getPdfCloseQueue().consumeCloseTimeout()
+                sessionViewport.setResourceBudget(closeTimedOut && pdfBudget.isLowMemoryDevice ? { ...pdfBudget, bufferPages: 0 } : pdfBudget)
                 readerSession.driver = sessionDriver
                 readerSession.viewport = sessionViewport
                 readerSession.pdfPassword = options.password || null
                 this.pdfDriver = sessionDriver
                 this.pdfViewport = sessionViewport
 
+                const matchedPdfProgress = selectMatchingProgress(bookData?.progressEntries, snapshot) || bookData?.progress
                 const initialPageFn = (totalPages) => {
                     if (initialLocation?.page != null && totalPages > 0) {
                         return Math.max(0, Math.min(totalPages - 1, initialLocation.page - 1))
                     }
-                    const progressMeta = bookData?.progress
+                    const progressMeta = matchedPdfProgress
                     if (progressMeta?.blobRevision && !db.isContentIdentityMatching(progressMeta, snapshot).matches) {
                         return 0 // Content replaced, do not reuse old page
                     }
@@ -3772,7 +3797,7 @@ this.pdfTools.applyPdfPageAppearance()
                     sessionDriver,
                     { blob: fileObj, nativePath, directReadOnly: Boolean(snapshot?.directReadOnly), password: options?.password || null },
                     { initialPage: initialPageFn, initialYRatio: initialLocation ? (initialLocation.yRatio ?? 0) :
-                        ((!bookData.progress?.blobRevision || db.isContentIdentityMatching(bookData.progress, snapshot).matches) ? (bookData.progress?.yRatio ?? 0) : 0), snapshot }
+                        ((!matchedPdfProgress?.blobRevision || db.isContentIdentityMatching(matchedPdfProgress, snapshot).matches) ? (matchedPdfProgress?.yRatio ?? 0) : 0), snapshot }
                 )
                 if (!this._bootStagesSealed && this.bootStageTimings) {
                     this.bootStageTimings.bookFormat = bookData?.format || 'pdf'
@@ -3793,7 +3818,7 @@ this.pdfTools.applyPdfPageAppearance()
                 readerSession.toc = docInfo.toc || []
 
                 // Restore saved progress display accurately
-                const progressMeta = bookData?.progress
+                const progressMeta = matchedPdfProgress
                 const isProgressIdentityMatching = !progressMeta || !progressMeta.blobRevision || db.isContentIdentityMatching(progressMeta, snapshot).matches
                 const decodedInitial = isProgressIdentityMatching
                     ? decodePdfProgress(progressMeta, docInfo.numPages)
@@ -3830,10 +3855,8 @@ this.pdfTools.applyPdfPageAppearance()
                 }
 
                 const updateVisibilityBudget = () => {
-                    sessionViewport.setResourceBudget({
-                        bufferPages: document.hidden ? 0 : pdfBudget.bufferPages,
-                        bitmapCacheLimitBytes: document.hidden ? 16 * 1024 * 1024 : pdfBudget.bitmapCacheLimitBytes
-                    })
+                    sessionViewport.setResourceBudget({ bufferPages: document.hidden ? 0 : pdfBudget.bufferPages, bitmapCacheLimitBytes: document.hidden ? Math.min(8 * 1024 * 1024, pdfBudget.bitmapCacheLimitBytes) : pdfBudget.bitmapCacheLimitBytes })
+                    if (!document.hidden) sessionViewport.resumeFromBackground?.()
                 }
                 document.addEventListener('visibilitychange', updateVisibilityBudget, {
                     signal: readerSession.abortController.signal
@@ -3872,7 +3895,7 @@ this.pdfTools.applyPdfPageAppearance()
                     }
                 }
                 if (!readerSession.isPeek && !bookData?.isEphemeral) {
-                    tracker.startSession(bookId, bookData.title, initialFrac, bookData.author || '')
+                    tracker.startSession(bookId, bookData.title, initialFrac, bookData.author || '', readerSession.libraryId || null)
                     db.recordBookOpened(bookId).catch(err => {
                         console.warn('Failed to record book opened for PDF:', err)
                     })
@@ -3902,6 +3925,36 @@ this.pdfTools.applyPdfPageAppearance()
         return await this._mobileShellLoadPromise
     }
 
+    // Keep the stored range and note hit target. Only paint depends on the
+    // current paper and preferences, which can change after a book opens.
+    _paintAnnotation(Overlayer, annotation, rects, options) {
+        const { id = null, value = '', color = '#facc15', style = 'highlight', hasNote = false, notePreview = '', text = '' } = annotation
+        const theme = document.documentElement.dataset.theme || 'light'
+        const isDark = theme === 'dark' || theme === 'black'
+        const ink = normalizeHighlightColor(color)
+        const stroke = getHighlightStrokeHex(ink, isDark)
+        const config = this.advancedSettings?.config
+        Object.assign(options, { annotationId: id || value || null, text, theme, hasNote, notePreview, noteColor: stroke, isDark })
+        if (['underline', 'dashed', 'squiggly', 'strikethrough'].includes(style)) {
+            const width = Number(config?.underlineWidth) || 1.5
+            options.width = style === 'dashed' ? Math.max(1.2, width * .85)
+                : style === 'squiggly' ? Math.max(1.5, width * 1.2) : width
+            options.color = stroke
+            return Overlayer[style](rects, options)
+        }
+        options.color = getHighlightInkSolidHex(ink, isDark)
+        options.opacity = config?.highlighterOpacity ?? .35
+        options.realisticPen = this.settings.realisticPen !== false
+        return Overlayer.highlight(rects, options)
+    }
+
+    repaintAnnotations() {
+        this.pdfViewport?.repaintHighlights()
+        for (const content of this.foliateView?.renderer?.getContents?.() || []) {
+            content.overlayer?.redraw()
+        }
+    }
+
     async _ensureFoliateModules() {
         if (!this._foliateModulesPromise) {
             this._foliateModulesPromise = Promise.all([
@@ -3919,18 +3972,17 @@ this.pdfTools.applyPdfPageAppearance()
 
     // Runs inside the owning App session; errors propagate to openBook's existing cleanup.
     async _openFoliateSession({ initialLocation, bookId, readerSession, snapshot, bookData, fileObj, takePreparedEpub }) {
+            const bodyType = prepareBodyType(this.settings)
             const { Overlayer } = await this._ensureFoliateModules()
             if (!readerSession.isCurrent()) return
             this.dom.readerView?.classList.remove('is-pdf-mode')
             this.appearance?.applyReaderToolbarCustomization?.()
-            this._maybeShowTopbarDiscoverTip()
             const sessionView = document.createElement('foliate-view')
             readerSession.view = sessionView
             this.foliateView = sessionView
             sessionView.style.visibility = 'hidden'
             this.dom.readerContentArea.appendChild(sessionView)
 
-            // Pre-register ALL Events BEFORE calling open / init
             sessionView.addEventListener('relocate', e => {
                 if (readerSession.isCurrent()) {
                     readerSession.location = e.detail
@@ -4092,36 +4144,9 @@ this.pdfTools.applyPdfPageAppearance()
             sessionView.addEventListener('draw-annotation', e => {
                 if (!readerSession.isCurrent()) return
                 const { draw, annotation } = e.detail
-                const { color = '#facc15', style = 'highlight', hasNote = false, notePreview = '' } = annotation
-                const writingMode = this.settings.writingMode || 'horizontal'
-                const activeTheme = document.documentElement?.getAttribute?.('data-theme') || ''
-                const isDark = activeTheme === 'dark' || activeTheme === 'black'
-                const strokeColor = getHighlightStrokeHex(normalizeHighlightColor(color), isDark)
-                const inkSolidColor = getHighlightInkSolidHex(normalizeHighlightColor(color), isDark)
-                const rawUnderlineWidth = Number(this.advancedSettings?.config?.underlineWidth)
-                const underlineWidth = Number.isFinite(rawUnderlineWidth) ? rawUnderlineWidth : 1.5
-                const rawHlOpacity = Number(this.advancedSettings?.config?.highlighterOpacity)
-                const highlighterOpacity = Number.isFinite(rawHlOpacity) ? rawHlOpacity : 0.35
-                const noteOpts = { hasNote, notePreview, noteColor: strokeColor, isDark }
-                if (style === 'underline') {
-                    draw(Overlayer.underline, { color: strokeColor, width: underlineWidth, writingMode, ...noteOpts })
-                } else if (style === 'dashed') {
-                    draw(Overlayer.dashed, { color: strokeColor, width: Math.max(1.2, underlineWidth * 0.85), writingMode, ...noteOpts })
-                } else if (style === 'squiggly') {
-                    draw(Overlayer.squiggly, { color: strokeColor, width: Math.max(1.5, underlineWidth * 1.2), writingMode, ...noteOpts })
-                } else if (style === 'strikethrough') {
-                    draw(Overlayer.strikethrough, { color: strokeColor, width: underlineWidth, writingMode, ...noteOpts })
-                } else {
-                    draw(Overlayer.highlight, {
-                        color: inkSolidColor,
-                        opacity: highlighterOpacity,
-                        realisticPen: this.settings.realisticPen !== false,
-                        writingMode,
-                        annotationId: annotation.id,
-                        id: annotation.id,
-                        ...noteOpts
-                    })
-                }
+                draw((rects, opts) => this._paintAnnotation(Overlayer, annotation, rects, opts), {
+                    writingMode: this.settings.writingMode || 'horizontal'
+                })
             })
 
             // When new section overlay is mounted, draw saved highlights that match current content identity!
@@ -4142,8 +4167,7 @@ this.pdfTools.applyPdfPageAppearance()
                             id: hl.id,
                             color: hl.color,
                             style: hl.style || 'highlight',
-                            hasNote: Boolean(trimmedNote),
-                            notePreview: trimmedNote.slice(0, 120)
+                            hasNote: Boolean(trimmedNote), notePreview: trimmedNote.slice(0, 120), text: hl.text || ''
                         })
                     } catch (err) {
                         // Section index mismatch handled internally by foliate-js
@@ -4208,7 +4232,7 @@ this.pdfTools.applyPdfPageAppearance()
 
             // Restore location with content identity check or jump to initialLocation
             let lastLoc = 0
-            const progressMeta = bookData.progress
+            const progressMeta = selectMatchingProgress(bookData?.progressEntries, snapshot) || bookData.progress
             const isProgressIdentityMatching = !progressMeta || !progressMeta.blobRevision || db.isContentIdentityMatching(progressMeta, snapshot).matches
 
             let resolvedSearchCfi = null
@@ -4247,15 +4271,16 @@ this.pdfTools.applyPdfPageAppearance()
                     lastLoc = initialLocation.page
                 }
             } else if (isProgressIdentityMatching) {
-                if (bookData.progress?.cfi && bookData.progress.cfi.split('!')[1]?.split('/').length > 2) {
-                    lastLoc = bookData.progress.cfi
-                } else if (bookData.progress?.fraction != null && bookData.progress.fraction > 0) {
-                    lastLoc = { fraction: bookData.progress.fraction }
-                } else if (bookData.progress?.cfi) {
-                    lastLoc = bookData.progress.cfi
+                if (progressMeta?.cfi && progressMeta.cfi.split('!')[1]?.split('/').length > 2) {
+                    lastLoc = progressMeta.cfi
+                } else if (progressMeta?.fraction != null && progressMeta.fraction > 0) {
+                    lastLoc = { fraction: progressMeta.fraction }
+                } else if (progressMeta?.cfi) {
+                    lastLoc = progressMeta.cfi
                 }
             }
-            await sessionView.init({ lastLocation: lastLoc })
+            await waitForBodyType(bodyType)
+            if (readerSession.isCurrent()) await sessionView.init({ lastLocation: lastLoc })
             if (!readerSession.isCurrent()) {
                 sessionView?.close?.()
                 sessionView?.remove?.()
@@ -4283,19 +4308,19 @@ this.pdfTools.applyPdfPageAppearance()
                 }
             }
 
-            // Ensure any already-loaded content doc is initialized
             const contents = sessionView.renderer?.getContents?.() || []
             for (const item of contents) {
                 if (item?.doc) this.sections.onSectionLoaded(item)
             }
+            await waitForBodyType(contents[0]?.doc?.fonts?.ready, 160)
+            if (!readerSession.isCurrent()) return
             sessionView.style.visibility = ''
             window.mobileShell?.finishReaderSessionLoading?.()
             this.reportInitialFoliateFrame(readerSession, sessionView)
 
-            // Start Reading Session & Timer
             const startFrac = (isProgressIdentityMatching && bookData.progress?.fraction) || 0
             if (!readerSession.isPeek) {
-                tracker.startSession(bookId, bookData.title, startFrac, bookData.author || '')
+                tracker.startSession(bookId, bookData.title, startFrac, bookData.author || '', readerSession.libraryId || null)
                 db.recordBookOpened(bookId).catch(err => {
                     console.warn('Failed to record book opened for EPUB:', err)
                 })
@@ -4365,7 +4390,9 @@ this.pdfTools.applyPdfPageAppearance()
                 progressSnapshot = this.makeProgressSnapshot(activeSession)
                 if (progressSnapshot) {
                     try {
-                        progressBackupSaved = db.backupPendingProgress(activeBookId, progressSnapshot) === true
+                        progressBackupSaved = db.backupPendingProgress(activeBookId, progressSnapshot, {
+                            libraryId: activeSession.libraryId || null
+                        }) === true
                     } catch (bErr) {
                         console.warn('flushReaderStateOnExit: progress backup failed:', bErr)
                     }
@@ -4390,12 +4417,13 @@ this.pdfTools.applyPdfPageAppearance()
                 }
                 try {
                     const res = await db.updateBookProgress(activeBookId, progressSnapshot, {
-                        progressToken: activeSession?.progressToken || null
+                        progressToken: activeSession?.progressToken || null,
+                        expectedLibraryId: activeSession?.libraryId || null
                     })
                     if (res !== false && res !== null) {
                         if (!progressTimedOut) {
                             try {
-                                db.clearPendingProgressBackup(activeBookId, progressSnapshot.updatedAt, progressSnapshot._backupId)
+                                db.clearPendingProgressBackup(activeBookId, progressSnapshot.updatedAt, progressSnapshot._backupId, activeSession?.libraryId || null)
                             } catch (cErr) {}
                         }
                         return { status: 'committed', saved: true }
@@ -4529,6 +4557,39 @@ this.pdfTools.applyPdfPageAppearance()
         }
     }
 
+    abortReaderForLibraryReplace({ broadcast = false } = {}) {
+        if (this._progressDebounceTimer) {
+            clearTimeout(this._progressDebounceTimer)
+            this._progressDebounceTimer = null
+        }
+        tracker.abortSessionForLibrarySwitch()
+        const closing = this._activeSession
+        if (closing) {
+            this._currentBookEpoch = (this._currentBookEpoch || 0) + 1
+            closing.abortController?.abort()
+            this._activeSession = null
+            this.currentBookId = null
+            this.currentBookData = null
+            this._currentSnapshot = null
+            this.currentLocation = null
+            try { closing.view?.close?.(); closing.view?.remove?.() } catch (e) { console.debug('[App] abort view:', e?.message || e) }
+            this._getPdfCloseQueue().enqueue(closing.viewport, closing.driver)
+            if (this.foliateView === closing.view) this.foliateView = null
+            if (this.pdfViewport === closing.viewport) this.pdfViewport = null
+            if (this.pdfDriver === closing.driver) this.pdfDriver = null
+            if (this.dom.readerView) {
+                this.dom.readerView.classList.remove('active', 'closing', 'is-pdf-mode')
+                this.dom.readerView.style.display = 'none'
+            }
+            this._returnToLibraryView?.({ deferRefresh: true })
+        }
+        if (broadcast) {
+            try { this._crossWindowSyncBus?.postMessage({ type: 'LIBRARY_REPLACED', timestamp: Date.now() }) } catch (e) {
+                console.debug('[App] LIBRARY_REPLACED broadcast skipped:', e?.message || e)
+            }
+        }
+    }
+
     async closeReader() {
         document.documentElement.dataset.startupView = 'ready'
         this.appearance?.ergonomics?.syncReaderState?.({ isInReader: false })
@@ -4559,9 +4620,6 @@ this.pdfTools.applyPdfPageAppearance()
         // 1. Immediately and synchronously abort closing session so its callbacks become no-op
         this.dom.readerView?.classList.remove('is-pdf-mode')
         this.dom.readerView?.removeAttribute('data-reader-flow')
-        clearTimeout(this._topbarTipTimer)
-        const topbarTip = document.getElementById('reader-topbar-discover-tip')
-        if (topbarTip) topbarTip.hidden = true
         this.appearance?.applyReaderToolbarCustomization?.()
         this.pageTurnController?.cancelCurrent()
         this.pageTurnController?.setAdapter(null)
@@ -4595,8 +4653,7 @@ this.pdfTools.applyPdfPageAppearance()
         } catch (e) {}
         try { closingFoliateView?.close?.() } catch (e) {}
         try { closingFoliateView?.remove?.() } catch (e) {}
-        try { closingPdfViewport?.destroy?.() } catch (e) {}
-        try { closingPdfDriver?.destroy?.() } catch (e) {}
+        this._getPdfCloseQueue().enqueue(closingPdfViewport, closingPdfDriver)
 
         // 5. Clear pending progress debounce timer
         if (this._progressDebounceTimer) {
@@ -4688,7 +4745,8 @@ this.pdfTools.applyPdfPageAppearance()
         // Flush final progress to DB, then refresh the active library view once (guarded by session epoch)
         const progressPromise = (closingBookId && closingProgress)
             ? db.updateBookProgress(closingBookId, closingProgress, {
-                progressToken: closingProgressToken
+                progressToken: closingProgressToken,
+                expectedLibraryId: closingSession.libraryId || null
             })
             : Promise.resolve()
 
@@ -4728,8 +4786,8 @@ this.pdfTools.applyPdfPageAppearance()
             refreshLibraryAfterClose()
         })
 
-        if (this.sync.syncConfig?.enabled && this.sync.syncConfig?.autoSyncOnBookClose) {
-            this.sync.triggerSilentBackgroundSync()
+        if (this.sync.syncConfig?.enabled) {
+            void this.sync.triggerBookCloseSync?.(closingBookId)
         }
     }
 
@@ -4866,7 +4924,10 @@ this.pdfTools.applyPdfPageAppearance()
                 const progressSnapshot = this.makeProgressSnapshot(session)
                 if (progressSnapshot) {
                     db.updateBookProgress(activeBookId, progressSnapshot, {
-                        progressToken: session.progressToken || null
+                        progressToken: session.progressToken || null,
+                        expectedLibraryId: session.libraryId || null
+                    }).then(() => {
+                        this.sync?.scheduleHotProgressSync?.(activeBookId)
                     }).catch(err => console.warn('Failed to update book progress:', err))
                 }
             }
@@ -5088,26 +5149,6 @@ this.pdfTools.applyPdfPageAppearance()
             return false
         }
         return true
-    }
-
-    _maybeShowTopbarDiscoverTip() {
-        const tip = document.getElementById('reader-topbar-discover-tip')
-        if (!tip) return
-        if (platformBridge?.isAndroid || this.isMobileLayout?.() || window.mobileShell?.isMobileViewport?.()) {
-            tip.hidden = true
-            return
-        }
-        try {
-            if (localStorage.getItem('linden_topbar_tip_seen') === 'true') return
-        } catch (_) {
-            return
-        }
-        tip.hidden = false
-        clearTimeout(this._topbarTipTimer)
-        this._topbarTipTimer = setTimeout(() => {
-            tip.hidden = true
-            try { localStorage.setItem('linden_topbar_tip_seen', 'true') } catch (_) {}
-        }, 9000)
     }
 
     async openFirstRunAiChooser({ pendingRef = null, options = {} } = {}) {

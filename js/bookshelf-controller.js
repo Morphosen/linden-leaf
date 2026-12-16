@@ -1461,6 +1461,8 @@ export class BookshelfController {
     }
 
     async handleBatchDelete() {
+        const ids = Array.from(this.selectedBookIds)
+        const observed = new Map(await Promise.all(ids.map(async id => [id, await db.observeBookRemoval(id)])))
         const count = this.selectedBookIds.size
         if (count === 0) return
 
@@ -1470,11 +1472,10 @@ export class BookshelfController {
         )
         if (!confirmed) return
 
-        const ids = Array.from(this.selectedBookIds)
         let deletedCount = 0
         for (const id of ids) {
             try {
-                await db.deleteBook(id, true)
+                await db.deleteBook(id, observed.get(id))
                 coverUrlPool.revoke(id)
                 fullTextSearchEngine.removeBookIndex(id)
                 deletedCount++
@@ -1617,7 +1618,9 @@ export class BookshelfController {
 
         const mobileShell = window.mobileShell?.isMobileViewport() ? window.mobileShell : null
         const isMobileShelf = mobileShell && this.shelfCategory === 'all'
-        if (this.shelfCategory === 'all') books = books.filter(book => !book.isRecentOnly && !book.isArchived)
+        if (this.shelfCategory === 'all' || this.shelfCategory === 'overview') {
+            books = books.filter(book => !book.isRecentOnly && !book.isArchived)
+        }
 
         // Update reading status counts across all library books
         const statusCounts = {
@@ -1678,9 +1681,9 @@ export class BookshelfController {
         } else if (this.shelfCategory === 'favorite') {
             books = books.filter(b => b.isFavorite)
         } else if (this.shelfCategory === 'unread' || this.shelfCategory === 'list_unread') {
-            books = books.filter(b => resolveReadingState(b) === 'unread')
+            books = books.filter(b => !b.isRecentOnly && !b.isArchived && resolveReadingState(b) === 'unread')
         } else if (this.shelfCategory === 'finished') {
-            books = books.filter(b => resolveReadingState(b) === 'finished')
+            books = books.filter(b => !b.isRecentOnly && !b.isArchived && resolveReadingState(b) === 'finished')
         } else if (this.shelfCategory === 'archived') {
             books = books.filter(b => !!b.isArchived)
         } else if (this.shelfCategory.startsWith('list_')) {
@@ -2090,6 +2093,33 @@ export class BookshelfController {
         this.events.on(this.dom.booksGrid, 'keydown', handleShelfKeydown)
     }
 
+    _buildGridMetaHtml(book, readingState = resolveReadingState(book)) {
+        const fraction = resolveBookProgressFraction(book)
+        const rawPct = fraction * 100
+        const progressPct = rawPct % 1 === 0 ? rawPct.toFixed(0) : (rawPct < 1 ? rawPct.toFixed(1) : rawPct.toFixed(0))
+        const readTimeStr = (book.totalReadingSeconds && book.totalReadingSeconds >= 60 && tracker?.formatDuration)
+            ? tracker.formatDuration(book.totalReadingSeconds)
+            : null
+
+        const segments = []
+        if (readingState === 'finished') {
+            segments.push({ html: `<span class="leaf-meta-badge-finished">${escapeHTML(t('bookshelf.badgeFinished'))}</span>` })
+        } else if (readingState === 'want_to_read') {
+            segments.push({ html: `<span class="leaf-meta-badge-want">${escapeHTML(t('status.wantToRead'))}</span>` })
+        } else if (readingState === 'on_hold') {
+            segments.push({ html: `<span class="leaf-meta-badge-hold">${escapeHTML(t('status.onHold'))}</span>` })
+        } else if (readingState !== 'unread') {
+            segments.push({ html: `<span class="leaf-meta-progress">${progressPct}%</span>` })
+        }
+        if (readTimeStr) {
+            segments.push({ dotClass: 'leaf-meta-dot leaf-meta-time-dot', html: `<span class="leaf-meta-time">${readTimeStr}</span>` })
+        }
+        if (typeof book.rating === 'number' && book.rating > 0) {
+            segments.push({ dotClass: 'leaf-meta-dot', html: `<span class="leaf-meta-rating">★${Number(book.rating).toFixed(1)}</span>` })
+        }
+        return segments.map((seg, i) => (i > 0 ? `<span class="${seg.dotClass || 'leaf-meta-dot'}">·</span>` : '') + seg.html).join('')
+    }
+
     createBookCard(book, cardIndex = 0) {
         const card = document.createElement('div')
         card.className = 'leaf-book-card'
@@ -2099,10 +2129,6 @@ export class BookshelfController {
         card.setAttribute('role', 'button')
         card.setAttribute('aria-label', t('bookshelf.openBookAria', { title: book.title || t('book.untitled') }))
 
-        const fraction = resolveBookProgressFraction(book)
-        const rawPct = fraction * 100
-        const progressPct = rawPct % 1 === 0 ? rawPct.toFixed(0) : (rawPct < 1 ? rawPct.toFixed(1) : rawPct.toFixed(0))
-        
         let coverUrl = ''
         if (book.coverBlob && typeof coverUrlPool !== 'undefined') {
             // Object URLs are cheap; native lazy loading controls actual image
@@ -2112,57 +2138,26 @@ export class BookshelfController {
             coverUrl = sanitizeSafeImageUrl(book.cover)
         }
 
-        const readTimeStr = (book.totalReadingSeconds && book.totalReadingSeconds >= 60 && tracker?.formatDuration)
-            ? tracker.formatDuration(book.totalReadingSeconds)
-            : null
-
         const readingState = resolveReadingState(book)
-        let metaHtml = ''
-        if (readingState === 'finished') {
-            metaHtml = `<span class="leaf-meta-badge-finished">${escapeHTML(t('bookshelf.badgeFinished'))}</span>`
-            if (readTimeStr) {
-                metaHtml += `<span class="leaf-meta-dot leaf-meta-time-dot">·</span><span class="leaf-meta-time">${readTimeStr}</span>`
-            }
-        } else if (readingState === 'want_to_read') {
-            metaHtml = `<span class="leaf-meta-badge-want">${escapeHTML(t('status.wantToRead'))}</span>`
-            if (readTimeStr) {
-                metaHtml += `<span class="leaf-meta-dot leaf-meta-time-dot">·</span><span class="leaf-meta-time">${readTimeStr}</span>`
-            }
-        } else if (readingState === 'on_hold') {
-            metaHtml = `<span class="leaf-meta-badge-hold">${escapeHTML(t('status.onHold'))}</span>`
-            if (readTimeStr) {
-                metaHtml += `<span class="leaf-meta-dot leaf-meta-time-dot">·</span><span class="leaf-meta-time">${readTimeStr}</span>`
-            }
-        } else if (readingState === 'unread') {
-            metaHtml = `<span class="leaf-meta-badge-new">${escapeHTML(t('bookshelf.badgeNewShort'))}</span><span class="leaf-meta-text">${escapeHTML(t('status.unread'))}</span>`
-            if (readTimeStr) {
-                metaHtml += `<span class="leaf-meta-dot leaf-meta-time-dot">·</span><span class="leaf-meta-time">${readTimeStr}</span>`
-            }
-        } else {
-            metaHtml = `<span class="leaf-meta-progress">${progressPct}%</span>`
-            if (readTimeStr) {
-                metaHtml += `<span class="leaf-meta-dot leaf-meta-time-dot">·</span><span class="leaf-meta-time">${readTimeStr}</span>`
-            }
-        }
-        if (typeof book.rating === 'number' && book.rating > 0) {
-            metaHtml += `<span class="leaf-meta-dot">·</span><span class="leaf-meta-rating">★${Number(book.rating).toFixed(1)}</span>`
-        }
+        const metaHtml = this._buildGridMetaHtml(book, readingState)
 
         const isCloud = !!book.isCloudOnly
+        const isCatalogOnly = isCloud && (book.availabilityState === 'catalog_only' || (!book.syncAsset?.chunks?.length && !book.cloudBackup?.hasBackup))
         const hasBackup = !!(book.cloudBackup?.hasBackup)
         const cloudBtnClass = hasBackup ? 'synced' : ''
-        const cloudBtnTitle = hasBackup
-            ? t('bookshelf.cloudBackedUpTitle')
-            : (isCloud ? t('bookshelf.cloudNutstorePullTitle') : t('bookshelf.cloudBackupActionTitle'))
+        const cloudBtnTitle = isCatalogOnly
+            ? t('bookshelf.cloudCatalogOnly')
+            : (hasBackup ? t('bookshelf.cloudBackedUpTitle') : (isCloud ? t('bookshelf.cloudNutstorePullTitle') : t('bookshelf.cloudBackupActionTitle')))
         const cloudBoxClass = isCloud ? 'is-cloud-only' : ''
 
         let cloudBadgeHtml = ''
         if (isCloud) {
             const fmtStr = escapeHTML((book.format || 'doc').toUpperCase())
             const sizeStr = book.size ? (book.size >= 1048576 ? (book.size / 1048576).toFixed(1) + 'MB' : (book.size / 1024).toFixed(0) + 'KB') : ''
+            const badgeText = isCatalogOnly ? t('bookshelf.cloudCatalogOnly') : t('bookshelf.cloudStored')
             cloudBadgeHtml = `
                 <div class="cloud-book-badge ${book.format === 'pdf' ? 'is-pdf' : ''}">
-                    <span><svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right: 3px; vertical-align: -1px;"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg>${escapeHTML(t('bookshelf.cloudStored'))}</span>
+                    <span><svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right: 3px; vertical-align: -1px;"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg>${escapeHTML(badgeText)}</span>
                     <span class="cloud-size-label">${fmtStr} ${sizeStr ? '· ' + sizeStr : ''}</span>
                 </div>
             `
@@ -2260,34 +2255,7 @@ export class BookshelfController {
             if (card._renderSig === nextSig) return true
             const metaRow = card.querySelector('.leaf-book-meta-row')
             if (metaRow) {
-                const fraction = resolveBookProgressFraction(book)
-                const rawPct = fraction * 100
-                const progressPct = rawPct % 1 === 0 ? rawPct.toFixed(0) : (rawPct < 1 ? rawPct.toFixed(1) : rawPct.toFixed(0))
-                const readTimeStr = (book.totalReadingSeconds && book.totalReadingSeconds >= 60 && tracker?.formatDuration)
-                    ? tracker.formatDuration(book.totalReadingSeconds)
-                    : null
-                const readingState = resolveReadingState(book)
-                let metaHtml = ''
-                if (readingState === 'finished') {
-                    metaHtml = `<span class="leaf-meta-badge-finished">${escapeHTML(t('bookshelf.badgeFinished'))}</span>`
-                    if (readTimeStr) metaHtml += `<span class="leaf-meta-dot leaf-meta-time-dot">·</span><span class="leaf-meta-time">${readTimeStr}</span>`
-                } else if (readingState === 'want_to_read') {
-                    metaHtml = `<span class="leaf-meta-badge-want">${escapeHTML(t('status.wantToRead'))}</span>`
-                    if (readTimeStr) metaHtml += `<span class="leaf-meta-dot leaf-meta-time-dot">·</span><span class="leaf-meta-time">${readTimeStr}</span>`
-                } else if (readingState === 'on_hold') {
-                    metaHtml = `<span class="leaf-meta-badge-hold">${escapeHTML(t('status.onHold'))}</span>`
-                    if (readTimeStr) metaHtml += `<span class="leaf-meta-dot leaf-meta-time-dot">·</span><span class="leaf-meta-time">${readTimeStr}</span>`
-                } else if (readingState === 'unread') {
-                    metaHtml = `<span class="leaf-meta-badge-new">${escapeHTML(t('bookshelf.badgeNewShort'))}</span><span class="leaf-meta-text">${escapeHTML(t('status.unread'))}</span>`
-                    if (readTimeStr) metaHtml += `<span class="leaf-meta-dot leaf-meta-time-dot">·</span><span class="leaf-meta-time">${readTimeStr}</span>`
-                } else {
-                    metaHtml = `<span class="leaf-meta-progress">${progressPct}%</span>`
-                    if (readTimeStr) metaHtml += `<span class="leaf-meta-dot leaf-meta-time-dot">·</span><span class="leaf-meta-time">${readTimeStr}</span>`
-                }
-                if (typeof book.rating === 'number' && book.rating > 0) {
-                    metaHtml += `<span class="leaf-meta-dot">·</span><span class="leaf-meta-rating">★${Number(book.rating).toFixed(1)}</span>`
-                }
-                metaRow.innerHTML = metaHtml
+                metaRow.innerHTML = this._buildGridMetaHtml(book)
             }
             if (patch.isFavorite !== undefined) {
                 const favBtn = card.querySelector('.grid-fav-btn')
@@ -2892,11 +2860,11 @@ export class BookshelfController {
         const listMode = grid.classList.contains('is-list-mode')
         const gap = parseFloat(style.rowGap) || 0
         const listHeight = parseFloat(style.getPropertyValue('--mobile-shelf-list-row-height'))
-        const minWidth = Number(template.match(/minmax\((\d+)px/)?.[1]) || 140
+        const minWidth = Number(template.match(/minmax\((\d+)px/)?.[1]) || 158
         const cols = listMode ? 1 : Math.max(1, tracks.length || Math.floor((width + columnGap) / (minWidth + columnGap)))
         const firstWidth = tracks[0] || Math.max(minWidth, (width - (cols - 1) * columnGap) / cols)
         const isMobile = window.mobileShell?.isMobileViewport()
-        const coverWidth = isMobile ? firstWidth : Math.min(170, firstWidth)
+        const coverWidth = isMobile ? firstWidth : Math.min(196, firstWidth)
         const rowHeight = ((listMode && listHeight) || coverWidth * 1.414 + 66) + gap
         this._virtualLayoutWidth = width
 
@@ -3038,6 +3006,8 @@ export class BookshelfController {
     }
 
     async handleDeleteBook(book) {
+        if (!book?.id) return
+        const observed = await db.observeBookRemoval(book.id)
         if (!book || !book.id) return
         const isCloudOnly = !!book.isCloudOnly
         const hasCloudBackup = !!(book.cloudBackup?.hasBackup)
@@ -3088,7 +3058,11 @@ export class BookshelfController {
         }
 
         try {
-            await db.deleteBook(book.id, shouldRecordTombstone)
+            if (isCloudOnly) {
+                await db.hideBookLocally(book.id)
+            } else {
+                await db.deleteBook(book.id, { ...observed, recordTombstone: shouldRecordTombstone })
+            }
             coverUrlPool.revoke(book.id)
             fullTextSearchEngine.removeBookIndex(book.id)
 
@@ -3129,6 +3103,7 @@ export class BookshelfController {
 
     async handleRemoveLocalBookFile(book) {
         if (!book || !book.id) return
+        const observed = await db.observeBookRemoval(book.id)
         const displayTitle = book.title || t('book.untitled')
         const confirmed = await this.app.dialogs.showConfirmDialog(
             t('bookshelf.removeLocalFileTitle', { title: displayTitle }),
@@ -3137,7 +3112,7 @@ export class BookshelfController {
         if (!confirmed) return
 
         try {
-            await db.removeBookLocalFile(book.id)
+            await db.removeBookLocalFile(book.id, observed)
             fullTextSearchEngine.removeBookIndex(book.id)
             this.app.dialogs.showToast(t('bookshelf.removeLocalFileSuccessToast', { title: displayTitle }), 'info')
             await this.refreshBookshelf()

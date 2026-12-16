@@ -66,10 +66,14 @@ const isFBZ = file =>
     file?.type === 'application/x-zip-compressed-fb2'
     || (typeof file?.name === 'string' && (file.name.toLowerCase().endsWith('.fb2.zip') || file.name.toLowerCase().endsWith('.fbz')))
 
-class SimpleLRU {
-    constructor(maxSize = 50) {
-        this.maxSize = maxSize
+export class SimpleLRU {
+    constructor(maxSize = 50, maxBytes = Infinity, sizeOf = null) {
+        this.maxSize = Math.max(1, Number(maxSize) || 50)
+        this.maxBytes = (typeof maxBytes === 'number' && maxBytes > 0) ? maxBytes : Infinity
+        this.sizeOf = typeof sizeOf === 'function' ? sizeOf : null
         this.cache = new Map()
+        this.sizes = new Map()
+        this.currentBytes = 0
     }
     get(key) {
         if (!this.cache.has(key)) return undefined
@@ -79,19 +83,68 @@ class SimpleLRU {
         return val
     }
     set(key, val) {
+        const bytes = this.sizeOf ? Math.max(0, Number(this.sizeOf(val)) || 0) : 0
         if (this.cache.has(key)) {
+            this.currentBytes = Math.max(0, this.currentBytes - (this.sizes.get(key) || 0))
             this.cache.delete(key)
-        } else if (this.cache.size >= this.maxSize) {
+            this.sizes.delete(key)
+        }
+        if (Number.isFinite(this.maxBytes) && bytes > this.maxBytes / 2) {
+            return false
+        }
+        while (
+            this.cache.size > 0 &&
+            (this.cache.size >= this.maxSize ||
+                (Number.isFinite(this.maxBytes) && this.currentBytes + bytes > this.maxBytes))
+        ) {
             const firstKey = this.cache.keys().next().value
+            this.currentBytes = Math.max(0, this.currentBytes - (this.sizes.get(firstKey) || 0))
             this.cache.delete(firstKey)
+            this.sizes.delete(firstKey)
         }
         this.cache.set(key, val)
+        if (this.sizeOf) {
+            this.sizes.set(key, bytes)
+            this.currentBytes += bytes
+        }
+        return true
     }
     clear() {
         this.cache.clear()
+        this.sizes.clear()
+        this.currentBytes = 0
     }
     get size() {
         return this.cache.size
+    }
+    get bytes() {
+        return this.currentBytes
+    }
+}
+
+const _activeZipCacheTrimmers = (typeof globalThis !== 'undefined')
+    ? (globalThis.__LINDEN_ZIP_TRIM_REGISTRY__ || (globalThis.__LINDEN_ZIP_TRIM_REGISTRY__ = new Set()))
+    : new Set()
+if (typeof globalThis !== 'undefined' && typeof globalThis.__LINDEN_TRIM_ZIP_CACHES__ !== 'function') {
+    globalThis.__LINDEN_TRIM_ZIP_CACHES__ = (aggressive = true) => {
+        const registry = globalThis.__LINDEN_ZIP_TRIM_REGISTRY__ || _activeZipCacheTrimmers
+        for (const entry of Array.from(registry)) {
+            const target = (typeof WeakRef === 'function' && entry instanceof WeakRef) ? entry.deref() : entry
+            if (!target) { registry.delete(entry); continue }
+            try {
+                if (typeof target === 'function') target(aggressive)
+                else { target.textCache?.clear?.(); target.blobCache?.clear?.() }
+            } catch (err) { console.warn('[ZipLoader] Cache trim notice:', err) }
+        }
+    }
+}
+
+export const withZipLoader = async (file, task) => {
+    const loader = await makeZipLoader(file)
+    try {
+        return await task(loader)
+    } finally {
+        loader.destroy?.()
     }
 }
 
@@ -164,9 +217,18 @@ export const makeZipLoader = async file => {
         return null
     }
 
-    // In-memory Section & Asset LRU caches for instant rendering & zero-CPU flip-backs
-    const textCache = new SimpleLRU(64)
-    const blobCache = new SimpleLRU(32)
+    // In-memory Section & Asset byte-bounded LRU caches driven by memory profile
+    const memProfile = globalThis.__LINDEN_MEMORY_PROFILE__ || null
+    const textMaxEntries = Number(memProfile?.zipTextCacheMaxEntries) || 64
+    const textMaxBytes = Number(memProfile?.zipTextCacheMaxBytes) || (16 * 1024 * 1024)
+    const blobMaxEntries = Number(memProfile?.zipBlobCacheMaxEntries) || 32
+    const blobMaxBytes = Number(memProfile?.zipBlobCacheMaxBytes) || (32 * 1024 * 1024)
+    const textCache = new SimpleLRU(textMaxEntries, textMaxBytes, v => typeof v === 'string' ? v.length * 2 : 0)
+    const blobCache = new SimpleLRU(blobMaxEntries, blobMaxBytes, b => Number(b?.size) || 0)
+
+    const cachePair = { textCache, blobCache }
+    const trimEntry = typeof WeakRef === 'function' ? new WeakRef(cachePair) : cachePair
+    _activeZipCacheTrimmers.add(trimEntry)
 
     const loadText = async name => {
         const entry = findEntry(name)
@@ -193,11 +255,12 @@ export const makeZipLoader = async file => {
     }
     const getSize = name => findEntry(name)?.uncompressedSize ?? 0
     const destroy = () => {
+        _activeZipCacheTrimmers.delete(trimEntry)
         textCache.clear()
         blobCache.clear()
         try { reader.close?.() } catch (e) {}
     }
-    return { entries, loadText, loadBlob, getSize, destroy, close: destroy, textCache, blobCache }
+    return { entries, loadText, loadBlob, getSize, destroy, close: destroy, textCache, blobCache, _cachePair: cachePair }
 }
 
 const getFileEntries = async entry => entry.isFile ? entry
@@ -250,26 +313,39 @@ export const makeBook = async (file, { txtLayoutVersion } = {}) => {
     }
     else if (await isZip(file)) {
         const loader = await makeZipLoader(file)
-        if (isCBZ(file)) {
-            const { makeComicBook } = await import('./comic-book.js')
-            book = makeComicBook(loader, file)
+        let loaderOwnedByBook = false
+        try {
+            if (isCBZ(file)) {
+                const { makeComicBook } = await import('./comic-book.js')
+                book = makeComicBook(loader, file)
+            }
+            else if (isFBZ(file)) {
+                const { makeFB2 } = await import('./fb2.js')
+                const { entries } = loader
+                const entry = entries.find(entry => entry.filename.endsWith('.fb2'))
+                const blob = await loader.loadBlob((entry ?? entries[0]).filename)
+                book = await makeFB2(blob)
+                loader.destroy?.()
+            }
+            else if (loader.entries?.some(entry => entry.filename === 'word/document.xml') || file.name?.toLowerCase().endsWith('.docx')) {
+                const { makeDOCX } = await import('./docx.js?v=20260826_w1')
+                book = await makeDOCX(loader, file)
+            }
+            else {
+                const { EPUB } = await import('./epub.js')
+                book = await new EPUB(loader).init()
+            }
+            if (book && loader && !isFBZ(file)) {
+                book.loader = loader
+                const origDestroy = typeof book.destroy === 'function' ? book.destroy.bind(book) : null
+                book.destroy = () => {
+                    try { origDestroy?.() } finally { loader.destroy?.() }
+                }
+                loaderOwnedByBook = true
+            }
+        } finally {
+            if (!loaderOwnedByBook) loader.destroy?.()
         }
-        else if (isFBZ(file)) {
-            const { makeFB2 } = await import('./fb2.js')
-            const { entries } = loader
-            const entry = entries.find(entry => entry.filename.endsWith('.fb2'))
-            const blob = await loader.loadBlob((entry ?? entries[0]).filename)
-            book = await makeFB2(blob)
-        }
-        else if (loader.entries?.some(entry => entry.filename === 'word/document.xml') || file.name?.toLowerCase().endsWith('.docx')) {
-            const { makeDOCX } = await import('./docx.js?v=20260826_w1')
-            book = await makeDOCX(loader, file)
-        }
-        else {
-            const { EPUB } = await import('./epub.js')
-            book = await new EPUB(loader).init()
-        }
-        if (book && loader) book.loader = loader
     }
     else {
         const { isTXT, makeTXT, TXT_LAYOUT_VERSION } = await import('./txt.js')

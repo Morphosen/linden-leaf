@@ -256,7 +256,7 @@
 
 .sync-v3-dialog-title {
     margin: 0;
-    font: 600 1.12rem/1.3 var(--font-serif);
+    font: 600 1.12rem/1.3 "Lora", "Noto Serif SC", "Source Han Serif SC", "Songti SC", Georgia, serif;
     letter-spacing: -0.01em;
     color: var(--text-main);
 }
@@ -538,4 +538,20 @@ html.is-mobile-viewport .reader-note-composer-card:has(.note-composer-alternativ
     .sync-v3-choice-btn {
         align-self: flex-start;
     }
+}
+
+#sync-library-panel {
+    margin-block: 12px;
+    min-inline-size: 0;
+    overflow-wrap: anywhere;
+}
+#sync-library-panel [hidden] { display: none; }
+#sync-library-panel .dset-preset-main { min-inline-size: 0; }
+#sync-library-panel .dset-preset-row,
+#sync-library-panel .dset-inline-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-block: 10px;
 }

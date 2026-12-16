@@ -1,14 +1,26 @@
 
 
 export class ObjectUrlPool {
-    constructor(maxCapacity = 2500, maxWarmImages = 180) {
-        this.maxCapacity = Math.max(1, maxCapacity)
+    constructor(maxCapacity = null, maxWarmImages = 180) {
+        const profileCap = Number(globalThis.__LINDEN_MEMORY_PROFILE__?.coverPoolMaxCapacity)
+        const resolvedCap = (typeof maxCapacity === 'number' && maxCapacity > 0)
+            ? maxCapacity
+            : (Number.isFinite(profileCap) && profileCap > 0 ? profileCap : 800)
+        this.maxCapacity = Math.max(1, Math.floor(resolvedCap))
         this.maxWarmImages = Math.max(1, maxWarmImages)
         this.cache = new Map()        // key -> objectURL (insertion order = LRU order)
         this.blobMeta = new Map()     // key -> "${size}:${type}:${lastModified}"
-        this.warmImages = new Map()   // key -> HTMLImageElement (pins decoded bitmap in Blink MemoryCache, LRU bounded)
+        this.warmImages = new Map()   // legacy compat map (unused; eager offscreen pre-decoding disabled)
         this.pendingRoots = new Set() // DocumentFragments or detached roots currently being built
         this.retiredUrls = new Set() // Superseded URLs still referenced by a mounted view
+    }
+    setMaxCapacity(limit) {
+        const next = Number(limit)
+        if (!Number.isFinite(next) || next < 1) return
+        this.maxCapacity = Math.max(1, Math.floor(next))
+        if (this.cache.size > this.maxCapacity) {
+            this.pruneUnused(false)
+        }
     }
     registerPendingRoot(root) {
         if (!root) return () => {}
@@ -127,6 +139,6 @@ export class ObjectUrlPool {
     }
 }
 
-export const coverUrlPool = new ObjectUrlPool(2500, 180)
+export const coverUrlPool = new ObjectUrlPool(null, 180)
 
 if (typeof window !== 'undefined') { window.ObjectUrlPool = ObjectUrlPool; window.coverUrlPool = coverUrlPool }

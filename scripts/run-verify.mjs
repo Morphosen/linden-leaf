@@ -21,6 +21,7 @@ const steps = [
   { name: 'Android TTS', args: ['scripts/test-android-tts.mjs'] },
   { name: 'PDF / TTS / Rust Contracts', args: ['scripts/test-pdf-tts-rust-fixes.mjs'] },
   { name: 'Pre-beta Hardening', args: ['scripts/test-prebeta-hardening.mjs'] },
+  { name: 'Mobile reading gestures', args: ['--test', 'scripts/test-mobile-reading.mjs'] },
   { name: 'Regression Suite', args: ['scripts/test-regression-suite.mjs'] },
   { name: 'Audit Hardening Suite', args: ['--test', 'scripts/test-audit-hardening.mjs'] },
   { name: 'UX & Polish Modules Suite', args: ['--test', 'scripts/test-ux-polish-modules.mjs'] },
@@ -28,9 +29,12 @@ const steps = [
   { name: 'PP-OCRv6 Engine & Layout Suite', args: ['--test', 'scripts/test-ppocr-engine.mjs'] },
   { name: 'Phase 0 Security & Data Hardening', args: ['--test', 'scripts/test-phase0-hardening.mjs'] },
   { name: 'EP-SCK+ Sync v3 Core', args: ['--test', 'scripts/test-sync-v3-core.mjs'] },
+  { name: 'EP-SCK+ Sync v3 Audit & Hardening', args: ['--test', 'scripts/test-sync-v3-audit-fixes.mjs'] },
+  { name: 'Sync Architecture Invariants', args: ['--test', 'scripts/test-sync-invariants.mjs'] },
   { name: 'EP-SCK+ PDF Ink Fusion', args: ['--test', 'scripts/test-sync-v3-ink-fusion.mjs'] },
   { name: 'EP-SCK+ Deterministic Chaos', args: ['scripts/test-sync-v3-chaos.mjs'] },
   { name: 'Phase 2 Features', args: ['--test', 'scripts/test-phase2-features.mjs'] },
+  { name: 'Low-Memory & WebView Optimization', args: ['--test', 'scripts/test-low-memory-optimization.mjs'] },
 ];
 
 if (process.env.LINDEN_RUN_SYNC_V3_BROWSER === '1') {

@@ -21,6 +21,8 @@ pub struct DocumentMetadata {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct CloseDocumentOutcome { pub closed: bool, pub status: String }
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct FlatOutlineItem {
     pub title: String,
     pub page: Option<usize>,
@@ -429,6 +431,7 @@ mod imp {
         #[cfg(target_os = "windows")]
         fn ll_free_render_job(job: *mut LlRenderJob, out: *mut LlImage);
         fn ll_close(doc: *mut LlDoc);
+        fn ll_trim_memory(doc: *mut LlDoc, aggressive: c_int);
         fn ll_page_count(doc: *mut LlDoc) -> c_int;
         fn ll_error(doc: *mut LlDoc) -> *const c_char;
         fn ll_metadata(doc: *mut LlDoc, key: *const c_char) -> *mut c_char;
@@ -457,53 +460,14 @@ mod imp {
         fn ll_free_selection(out: *mut LlSelection);
         fn ll_get_last_render_timings(doc: *mut LlDoc) -> LlRenderTimings;
         fn ll_get_page_plain_text(doc: *mut LlDoc, page: c_int, out_text: *mut *mut c_char) -> c_int;
-        fn ll_export_annotated_pdf(
-            input_path: *const c_char,
-            output_path: *const c_char,
-            password: *const c_char,
-            annots: *const LlExportAnnot,
-            annot_count: c_int,
-        ) -> c_int;
-        fn ll_mobile_plan_render(
-            page_bounds: *const c_float,
-            scale: c_float,
-            rotation: c_float,
-            visible_page_rect: *const c_float,
-            quality: c_int,
-            memory_mb: u32,
-            out: *mut LlMobileRenderPlan,
-        ) -> c_int;
-        fn ll_mobile_tile_at(
-            plan: *const LlMobileRenderPlan,
-            index: c_int,
-            out: *mut LlMobileTile,
-        ) -> c_int;
-        fn ll_mobile_render_tile(
-            doc: *mut LlDoc,
-            page: c_int,
-            plan: *const LlMobileRenderPlan,
-            index: c_int,
-            cancel: *mut LlCancel,
-            out: *mut LlImage,
-        ) -> c_int;
-        fn ll_extract_pdf_annots(
-            doc: *mut LlDoc,
-            max_annots: c_int,
-            out: *mut LlPdfAnnotList,
-        ) -> c_int;
+        fn ll_export_annotated_pdf(input_path: *const c_char, output_path: *const c_char, password: *const c_char, annots: *const LlExportAnnot, annot_count: c_int) -> c_int;
+        fn ll_mobile_plan_render(page_bounds: *const c_float, scale: c_float, rotation: c_float, visible_page_rect: *const c_float, quality: c_int, memory_mb: u32, out: *mut LlMobileRenderPlan) -> c_int;
+        fn ll_mobile_tile_at(plan: *const LlMobileRenderPlan, index: c_int, out: *mut LlMobileTile) -> c_int;
+        fn ll_mobile_render_tile(doc: *mut LlDoc, page: c_int, plan: *const LlMobileRenderPlan, index: c_int, cancel: *mut LlCancel, out: *mut LlImage) -> c_int;
+        fn ll_extract_pdf_annots(doc: *mut LlDoc, max_annots: c_int, out: *mut LlPdfAnnotList) -> c_int;
         fn ll_free_pdf_annots(out: *mut LlPdfAnnotList);
-        fn ll_compute_auto_crop(
-            doc: *mut LlDoc,
-            max_samples: c_int,
-            out_uniform: *mut c_float,
-            out_odd: *mut c_float,
-            out_even: *mut c_float,
-        ) -> c_int;
-        fn ll_get_page_image_rects(
-            doc: *mut LlDoc,
-            page: c_int,
-            out: *mut LlRectList,
-        ) -> c_int;
+        fn ll_compute_auto_crop(doc: *mut LlDoc, max_samples: c_int, out_uniform: *mut c_float, out_odd: *mut c_float, out_even: *mut c_float) -> c_int;
+        fn ll_get_page_image_rects(doc: *mut LlDoc, page: c_int, out: *mut LlRectList) -> c_int;
         fn ll_free_rect_list(out: *mut LlRectList);
     }
 
@@ -600,7 +564,8 @@ mod imp {
             reply: oneshot::Sender<Result<MobileRenderPlan, String>>,
         },
         Render(RenderRequest),
-        Close,
+        TrimMemory { aggressive: bool, reply: oneshot::Sender<()> },
+        Close(Option<oneshot::Sender<()>>),
     }
 
     struct RenderRequest {
@@ -817,14 +782,8 @@ mod imp {
     }
 
     pub fn mupdf_close_documents_for_window(window_label: &str) {
-        let doc_ids = if let Ok(mut store) = window_docs_store().lock() {
-            store.remove(window_label).unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        for doc_id in doc_ids {
-            mupdf_close_document(doc_id);
-        }
+        let doc_ids = window_docs_store().lock().ok().and_then(|mut s| s.remove(window_label)).unwrap_or_default();
+        for doc_id in doc_ids { close_session_inner(&doc_id, None); }
     }
 
     static DIAGNOSTICS_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -894,6 +853,7 @@ mod imp {
         }
 
         let mut pending: Vec<DocCommand> = Vec::new();
+        let mut close_replies: Vec<oneshot::Sender<()>> = Vec::new();
 
         loop {
             if pending.is_empty() {
@@ -910,7 +870,7 @@ mod imp {
                 }
             }
 
-            if pending.iter().any(|c| matches!(c, DocCommand::Close)) {
+            if pending.iter().any(|c| matches!(c, DocCommand::Close(_))) {
                 break;
             }
 
@@ -948,7 +908,8 @@ mod imp {
                 let mut best_score = 999;
                 for (j, c) in pending.iter().enumerate() {
                     let score = match c {
-                        DocCommand::Close => 0,
+                        DocCommand::Close(_) => 0,
+                        DocCommand::TrimMemory { .. } => 1,
                         DocCommand::Select { .. } => 1,
                         DocCommand::PlanMobileRender { .. } => 2,
                         DocCommand::Render(RenderRequest { priority: 0, .. }) => 2,
@@ -1126,7 +1087,14 @@ mod imp {
                     };
                     render_request(request, RasterTarget::Document(doc), &cancels, started);
                 }
-                DocCommand::Close => break,
+                DocCommand::TrimMemory { aggressive, reply } => {
+                    unsafe { ll_trim_memory(doc, i32::from(aggressive)) };
+                    let _ = reply.send(());
+                }
+                DocCommand::Close(reply) => {
+                    if let Some(tx) = reply { close_replies.push(tx); }
+                    break;
+                }
             }
         }
 
@@ -1143,7 +1111,8 @@ mod imp {
                 DocCommand::PlanMobileRender { reply, .. } => { let _ = reply.send(Err("Document closed".into())); }
                 DocCommand::Links { reply, .. } => { let _ = reply.send(Err("Document closed".into())); }
                 DocCommand::Render(request) => request.cancel(&cancels, "Document closed"),
-                DocCommand::Close => {}
+                DocCommand::TrimMemory { reply, .. } => { let _ = reply.send(()); }
+                DocCommand::Close(reply) => { if let Some(tx) = reply { close_replies.push(tx); } }
             }
         }
 
@@ -1154,6 +1123,7 @@ mod imp {
         #[cfg(target_os = "windows")]
         if let Some(raster) = raster { raster.finish(); }
         unsafe { ll_close(doc) };
+        for tx in close_replies { let _ = tx.send(()); }
     }
 
     /// Losslessly compresses an RGBA pixel slice into QOI opcodes directly appended to `out`.
@@ -1545,14 +1515,14 @@ mod imp {
         while i < sessions.len() {
             if now.duration_since(sessions[i].created_at).as_secs() >= 30 {
                 let expired = sessions.remove(i);
-                let _ = expired.tx.send(DocCommand::Close);
+                let _ = expired.tx.send(DocCommand::Close(None));
             } else {
                 i += 1;
             }
         }
         while sessions.len() >= 2 {
             let oldest = sessions.remove(0);
-            let _ = oldest.tx.send(DocCommand::Close);
+            let _ = oldest.tx.send(DocCommand::Close(None));
         }
     }
 
@@ -1564,7 +1534,7 @@ mod imp {
             };
             let (target_page, target_scale) = super::read_quick_index_entry(&app_handle, &canon)
                 .unwrap_or((0usize, 1.25f32));
-            let max_store_mb = DEFAULT_STORE_MB.load(Ordering::Relaxed).clamp(32, 1024);
+            let max_store_mb = DEFAULT_STORE_MB.load(Ordering::Relaxed).clamp(8, 1024);
             let parallel = cfg!(target_os = "windows");
             let (tx, rx) = mpsc::channel();
             let cancels = Arc::new(Mutex::new(HashMap::new()));
@@ -1644,7 +1614,7 @@ mod imp {
         parallel_rendering: Option<bool>,
         direct_read_only: Option<bool>,
     ) -> Result<DocumentMetadata, String> {
-        let max_store_mb = max_store_mb.unwrap_or_else(|| DEFAULT_STORE_MB.load(Ordering::Relaxed)).clamp(32, 1024);
+        let max_store_mb = max_store_mb.unwrap_or_else(|| DEFAULT_STORE_MB.load(Ordering::Relaxed)).clamp(8, 1024);
         let parallel = cfg!(target_os = "windows") && parallel_rendering.unwrap_or(false);
         let is_direct = direct_read_only.unwrap_or(false);
         if file_path.trim().is_empty() {
@@ -1693,7 +1663,7 @@ mod imp {
                 while i < guard.len() {
                     if now.duration_since(guard[i].created_at).as_secs() >= 30 {
                         let expired = guard.remove(i);
-                        let _ = expired.tx.send(DocCommand::Close);
+                        let _ = expired.tx.send(DocCommand::Close(None));
                     } else {
                         i += 1;
                     }
@@ -1772,7 +1742,7 @@ mod imp {
             if let Some(ref win) = window_label {
                 let is_alive = win_guard.get(win).map(|d| d.iter().any(|id| id == &doc_id)).unwrap_or(false);
                 if !is_alive {
-                    let _ = tx.send(DocCommand::Close);
+                    let _ = tx.send(DocCommand::Close(None));
                     return Err("Window closed while opening document".to_string());
                 }
             }
@@ -2045,19 +2015,55 @@ mod imp {
         rx.await.map_err(|_| "MuPDF worker dropped links request".to_string())?
     }
 
-    #[tauri::command]
-    pub fn mupdf_close_document(doc_id: String) -> bool {
+    fn close_session_inner(doc_id: &str, reply: Option<oneshot::Sender<()>>) -> bool {
         if let Ok(mut win_store) = window_docs_store().lock() {
-            for docs in win_store.values_mut() {
-                docs.retain(|d| d != &doc_id);
-            }
+            for docs in win_store.values_mut() { docs.retain(|d| d != doc_id); }
         }
-        let session = store().lock().ok().and_then(|mut m| m.remove(&doc_id));
+        let session = store().lock().ok().and_then(|mut m| m.remove(doc_id));
         if let Some(s) = session {
             if let Ok(map) = s.cancels.lock() { for handle in map.values() { handle.abort(); } }
-            let _ = s.tx.send(DocCommand::Close);
+            let _ = s.tx.send(DocCommand::Close(reply));
             true
         } else { false }
+    }
+
+    #[tauri::command]
+    pub async fn mupdf_close_document(doc_id: String) -> CloseDocumentOutcome {
+        let (tx, rx) = oneshot::channel();
+        if !close_session_inner(&doc_id, Some(tx)) { return CloseDocumentOutcome { closed: false, status: "not_found".into() }; }
+        match tokio::time::timeout(std::time::Duration::from_millis(2000), rx).await {
+            Ok(Ok(())) => CloseDocumentOutcome { closed: true, status: "closed".into() },
+            Ok(Err(_)) => CloseDocumentOutcome { closed: true, status: "disconnected".into() },
+            Err(_) => CloseDocumentOutcome { closed: false, status: "timeout".into() },
+        }
+    }
+
+    #[tauri::command]
+    pub async fn mupdf_trim_memory(aggressive: Option<bool>) -> usize {
+        let aggressive = aggressive.unwrap_or(false);
+        if aggressive {
+            if let Ok(mut frames) = prewarm_frames_store().lock() { frames.clear(); }
+            if let Ok(mut prewarms) = prewarm_sessions_store().lock() {
+                for p in prewarms.drain(..) { let _ = p.tx.send(DocCommand::Close(None)); }
+            }
+        }
+        let senders: Vec<mpsc::Sender<DocCommand>> = store()
+            .lock()
+            .map(|m| m.values().map(|s| s.tx.clone()).collect())
+            .unwrap_or_default();
+        let mut receivers = Vec::with_capacity(senders.len());
+        for tx in senders {
+            let (rtx, rrx) = oneshot::channel();
+            if tx.send(DocCommand::TrimMemory { aggressive, reply: rtx }).is_ok() {
+                receivers.push(rrx);
+            }
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(1500);
+        let mut trimmed = 0usize;
+        for rx in receivers {
+            if matches!(tokio::time::timeout_at(deadline, rx).await, Ok(Ok(()))) { trimmed += 1; }
+        }
+        trimmed
     }
 
     #[tauri::command]
@@ -2126,7 +2132,7 @@ mod imp {
 
     #[tauri::command]
     pub fn mupdf_set_store_limit(max_mb: u32) -> Result<u32, String> {
-        let clamped = max_mb.clamp(32, 1024);
+        let clamped = max_mb.clamp(8, 1024);
         DEFAULT_STORE_MB.store(clamped, Ordering::Relaxed);
         unsafe { ll_set_max_store_mb(clamped); }
         Ok(clamped)
@@ -2753,7 +2759,8 @@ mod imp {
     #[tauri::command] pub fn mupdf_cancel_render(_doc_id: String, _request_id: String) -> bool { false }
     #[tauri::command] pub async fn mupdf_get_outline_flat(_doc_id: String) -> Result<Vec<FlatOutlineItem>, String> { unavailable() }
     #[tauri::command] pub async fn mupdf_get_links(_doc_id: String, _page_index: usize) -> Result<Vec<PdfLinkItem>, String> { unavailable() }
-    #[tauri::command] pub fn mupdf_close_document(_doc_id: String) -> bool { false }
+    #[tauri::command] pub async fn mupdf_close_document(_doc_id: String) -> CloseDocumentOutcome { CloseDocumentOutcome { closed: false, status: "not_found".into() } }
+    #[tauri::command] pub async fn mupdf_trim_memory(_aggressive: Option<bool>) -> usize { 0 }
     pub(crate) fn native_snapshot_dir_public(_app: &tauri::AppHandle) -> Result<PathBuf, String> { unavailable() }
     #[tauri::command] pub async fn mupdf_get_plain_text(_doc_id: String, _page_index: usize) -> Result<String, String> { unavailable() }
     #[tauri::command] pub async fn mupdf_extract_annotations(_doc_id: String) -> Result<ExtractedPdfAnnotsResponse, String> { unavailable() }

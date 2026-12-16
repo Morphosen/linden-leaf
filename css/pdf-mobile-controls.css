@@ -4,6 +4,8 @@ html.is-mobile-viewport .mobile-pdf-reading .pdf-viewport-scroll-area {
   bottom: var(--safe-bottom, 0px);
   left: var(--safe-left, 0px);
   right: var(--safe-right, 0px);
+  padding-bottom: 42px;
+  box-sizing: border-box;
 }
 html.is-mobile-viewport .mobile-pdf-reading .pdf-page-slot {
   border-radius: 0;
@@ -81,20 +83,30 @@ html.is-mobile-viewport #mobile-pdf-page-slider {
 html.is-mobile-viewport .mobile-pdf-page-badge {
   pointer-events: auto;
   position: fixed;
-  right: calc(var(--safe-right, 0px) + 4px);
-  bottom: var(--safe-bottom, 0px);
-  min-width: 60px;
-  min-height: 44px;
-  padding: 6px 10px;
-  border: 0;
-  border-radius: 10px;
-  background: none;
+  right: calc(var(--safe-right, 0px) + 12px);
+  bottom: calc(var(--safe-bottom, 0px) + 10px);
+  min-width: 52px;
+  height: 26px;
+  min-height: 26px;
+  padding: 0 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--mobile-card-border);
+  border-radius: 999px;
+  background: var(--mobile-sheet-bg);
   color: var(--mobile-text-muted);
-  font: 11px/1 var(--mobile-font-ui);
+  font: 500 11px/1 var(--mobile-font-ui);
   font-variant-numeric: tabular-nums;
+  box-shadow: 0 2px 8px rgba(20, 18, 15, 0.08);
   z-index: 1900;
   -webkit-tap-highlight-color: transparent;
   cursor: pointer;
+}
+html.is-mobile-viewport .mobile-pdf-page-badge::after {
+  content: '';
+  position: absolute;
+  inset: -9px -6px;
 }
 html.is-mobile-viewport .mobile-pdf-page-badge:active {
   background: var(--mobile-primary-subtle);

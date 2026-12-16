@@ -10,9 +10,12 @@
 //   rAF-batched touchmove, 60-100ms release velocity, ordered swipe commits,
 //   and generation/lifecycle abort hooks.
 
+import { prepareSheet, beginPreview, endPreview, drawSheet, updateSheet, recordTurnCost, turnDiagnostics } from './curl-session.js'
 import * as CurlGeom from './curl-geometry.js'
-import { CurlRenderer, computeCurlThemeParams } from './curl-webgl.js'
 import platformBridge from './platformBridge.js'
+let _curlWebglMod = null, _curlWebglPromise = null
+const loadCurlWebgl = () => _curlWebglMod ? Promise.resolve(_curlWebglMod) : (_curlWebglPromise ??= import('./curl-webgl.js').then(m => (_curlWebglMod = m), e => { _curlWebglPromise = null; throw e }))
+const isCurlWebglSupported = () => _curlWebglMod ? _curlWebglMod.CurlRenderer.isSupported() : (typeof document !== 'undefined' && FEATURE_CURL_PAGE_TURN_ENABLED)
 
 export const FEATURE_CURL_PAGE_TURN_ENABLED = true
 export const PAGE_TURN_MODES = ['none', 'slide', 'cover', 'scroll']
@@ -36,7 +39,7 @@ const FLICK_MIN_DISTANCE_PX = 24
 const COMMIT_RATIO = 0.25
 const REVERSE_CANCEL_VELOCITY = 0.15
 const MAX_RESISTANCE_PX = 44
-const TAP_SUPPRESS_WINDOW_MS = 320
+const TAP_SUPPRESS_WINDOW_MS = 180
 
 const hasRaf = typeof requestAnimationFrame === 'function'
 const safeRaf = hasRaf
@@ -265,7 +268,7 @@ export class FoliatePageTurnAdapter extends PageTurnAdapter {
     isCurlAvailable() {
         return Boolean(FEATURE_CURL_PAGE_TURN_ENABLED && this.isSessionValid()
             && !this.ownsTouchGesture() && this._snapshots?.get('current')
-            && CurlRenderer.isSupported())
+            && isCurlWebglSupported())
     }
 
     getCurlSnapshot(direction) {
@@ -273,6 +276,8 @@ export class FoliatePageTurnAdapter extends PageTurnAdapter {
         if (snapshot) snapshot.isDark = isDarkColor(snapshot.bgColor)
         return snapshot || null
     }
+
+    needsLiveText() { return this._snapshots?.needsLiveText }
 
     prepareCurlSource() { return this._snapshots?.getCurrentForTurn() }
 
@@ -582,7 +587,7 @@ export class PdfPageTurnAdapter extends PageTurnAdapter {
         const cached = this._snapshotCache.get(pageIndex)
         if (
             cached &&
-            cached.visualVersion === version &&
+            cached.visualVersion === version && cached.density === globalThis.devicePixelRatio &&
             cached.loadGeneration === loadGeneration &&
             (!vw || !vh || (cached.width === vw && cached.height === vh)) &&
             (!cached.fromPreview || (allowPreview && !ready))
@@ -595,6 +600,7 @@ export class PdfPageTurnAdapter extends PageTurnAdapter {
         }
         const snap = this.viewport.captureCompositedPageSnapshot?.(pageIndex, { allowPreview })
         if (!snap?.canvas) return null
+        snap.density = globalThis.devicePixelRatio
         snap.fromPreview = !ready
         snap.loadGeneration = loadGeneration
         snap.isDark = (this.viewport.pageAppearance === 'night') || isDarkColor(snap.bgColor || readThemeBgColor())
@@ -654,7 +660,7 @@ export class PdfPageTurnAdapter extends PageTurnAdapter {
     isCurlAvailable() {
         return Boolean(
             FEATURE_CURL_PAGE_TURN_ENABLED &&
-            CurlRenderer.isSupported() &&
+            isCurlWebglSupported() &&
             this.isSessionValid() &&
             !this.ownsTouchGesture() &&
             !this._isZoomedOrRestricted()
@@ -689,7 +695,8 @@ export class PageTurnController {
     constructor(options = {}) {
         this.container = options.container || null
         this.adapter = options.adapter || null
-        this.mode = normalizeTurnMode(options.mode || 'none')
+        this.mode = normalizeTurnMode(options.mode ?? globalThis.__LINDEN_MEMORY_PROFILE__?.defaultPageTurnEffect ?? 'none')
+        this._settlingFromTouch = false
         this.state = 'idle'
         this.generation = 0
         this.animationDuration = options.animationDuration || 190 // ms
@@ -842,7 +849,7 @@ export class PageTurnController {
         if (nextMode !== 'cover') {
             this._disposeCurlRenderer()
         } else {
-            this._curlWebGLFailed = false
+            this._curlWebGLFailed = false; loadCurlWebgl().catch(() => {})
         }
         this.mode = nextMode
         this._updateCurlAvailability()
@@ -884,15 +891,16 @@ export class PageTurnController {
             ) {
                 return
             }
+            if (!_curlWebglMod) { loadCurlWebgl().then(() => this._scheduleCurlPrewarm()).catch(() => {}); return }
             const renderer = this._ensureCurlRenderer()
             if (!renderer) return
             const { W, H } = this._computeCurlSize()
-            const dpr = Math.min((typeof window !== 'undefined' ? window.devicePixelRatio : 1) || 1, 3)
             const current = this.adapter instanceof FoliatePageTurnAdapter
                 ? this.adapter.getCurlSnapshot('current') : null
-            const neighbor = current && (this.adapter.getCurlSnapshot('next') || this.adapter.getCurlSnapshot('prev'))
-            const textureDpr = Math.min(dpr, current?.textureDpr ?? dpr, neighbor?.textureDpr ?? dpr)
-            if (renderer.resize(W, H, textureDpr) && neighbor) renderer.syncPageTextures(current, neighbor)
+            if (current && renderer.resize(W, H)) {
+                const neighbor = this.adapter.getCurlSnapshot('next') || this.adapter.getCurlSnapshot('prev')
+                renderer.syncPageTextures(current, neighbor)
+            }
             if (!this._activeCurl) {
                 if (this._curlHostEl) this._curlHostEl.style.display = 'none'
                 if (this._overlayEl) this._overlayEl.style.display = 'none'
@@ -905,16 +913,24 @@ export class PageTurnController {
         }
     }
 
+    get diagnostics() { return turnDiagnostics }
+
     _updateCurlAvailability() {
         this.adapter?.setCurlEnabled?.(
-            !this._destroyed && !this._curlWebGLFailed && this.getEffectiveMode() === 'cover',
+            !this._destroyed && !this._curlWebGLFailed && this.getEffectiveMode(true) === 'cover',
             this.container,
             () => (this.state === 'idle' && !this.touchStart) ||
                 (this.state === 'dragging' && Boolean(this.touchStart) && !this._activeCurl),
-            () => {
-                if (this.state === 'idle' && !this.touchStart) this._scheduleCurlPrewarm()
-            },
+            () => this._resumePreparedTurn(),
         )
+    }
+
+    _resumePreparedTurn() {
+        if (this._destroyed) return
+        if (this.state === 'idle' && !this.touchStart) this._scheduleCurlPrewarm()
+        if (this.state !== 'dragging' || this._activeCurl || !this.currentDrag) return
+        const dir = this.currentDrag.deltaX < 0 ? 'next' : 'prev'
+        if (this._beginCurlSession(dir)) this._queueDragFrame()
     }
 
     isReducedMotion() {
@@ -927,7 +943,7 @@ export class PageTurnController {
         )
     }
 
-    getEffectiveMode() {
+    getEffectiveMode(configuredOnly = false) {
         if (this.isReducedMotion()) return 'none'
         if (this.adapter?.isContinuousScroll?.()) return 'scroll'
         if (typeof window !== 'undefined') {
@@ -935,7 +951,12 @@ export class PageTurnController {
             if (!isMobile) return 'none'
         }
         const normalized = normalizeTurnMode(this.mode)
-        if (normalized === 'cover' && this._curlWebGLFailed) return 'slide'
+        if (normalized === 'cover') {
+            if (this._curlWebGLFailed) return 'slide'
+            const liveText = this.touchStart?.liveText ?? this.adapter?.needsLiveText?.()
+            if (!configuredOnly && !this._activeCurl && (this._activeSlideSession || liveText)) return 'slide'
+            if (globalThis.window?.platformBridge?.isAndroid && CurlGeom.curlRaster(window.innerWidth, window.innerHeight).dpr < window.devicePixelRatio) return 'slide'
+        }
         return normalized
     }
 
@@ -943,9 +964,16 @@ export class PageTurnController {
         return this.getEffectiveMode() !== 'scroll'
     }
 
-    shouldSuppressTap() {
-        if (this.state === 'dragging' || this.state === 'settling') return true
-        return (nowMs() - this._lastConsumedTouchTs) < TAP_SUPPRESS_WINDOW_MS
+    shouldSuppressTap(options = {}) {
+        if (this.state === 'dragging') return true
+        if (this._lastConsumedTouchTs > 0 && (nowMs() - this._lastConsumedTouchTs) < TAP_SUPPRESS_WINDOW_MS) return true
+        if (this.state === 'settling') {
+            // Allow rapid deliberate taps to coalesce into _pendingIntent while
+            // a programmatic turn is settling; still block post-drag ghost taps.
+            if (options?.allowRapidTap && !this._settlingFromTouch) return false
+            return true
+        }
+        return false
     }
 
     handleExternalSelectionStart() {
@@ -1003,6 +1031,7 @@ export class PageTurnController {
     }
 
     _disposeCurlRenderer() {
+        endPreview(this._activeCurl)
         this._activeCurl = null
         if (this._curlRenderer) {
             try { this._curlRenderer.dispose() } catch {}
@@ -1015,25 +1044,19 @@ export class PageTurnController {
     }
 
     _ensureCurlRenderer() {
-        if (this._curlWebGLFailed || !CurlRenderer.isSupported()) return null
+        if (this._curlWebGLFailed || !isCurlWebglSupported()) return null
+        if (!_curlWebglMod) {
+            if (!this._waitingRenderer) {
+                this._waitingRenderer = true
+                loadCurlWebgl().then(() => this._resumePreparedTurn(), () => this._onCurlUnavailable())
+                    .finally(() => { this._waitingRenderer = false })
+            }
+            return null
+        }
         const overlay = this._initOverlay()
         if (!overlay) return null
-        if (
-            this._curlRenderer &&
-            !this._curlRenderer._disposed &&
-            !this._curlRenderer._contextLost &&
-            this._curlHostEl?.isConnected &&
-            this._curlHostEl.parentElement === overlay
-        ) {
-            return this._curlRenderer
-        }
-        if (
-            this._curlRenderer &&
-            !this._curlRenderer._disposed &&
-            !this._curlRenderer._contextLost &&
-            this._curlHostEl
-        ) {
-            overlay.appendChild(this._curlHostEl)
+        if (this._curlRenderer && !this._curlRenderer._disposed && !this._curlRenderer._contextLost && this._curlHostEl) {
+            if (!this._curlHostEl.isConnected || this._curlHostEl.parentElement !== overlay) overlay.appendChild(this._curlHostEl)
             return this._curlRenderer
         }
         this._disposeCurlRenderer()
@@ -1045,11 +1068,10 @@ export class PageTurnController {
         this._curlHostEl = host
 
         try {
-            this._curlRenderer = new CurlRenderer({
+            this._curlRenderer = new _curlWebglMod.CurlRenderer({
                 container: host,
                 onContextLost: () => this._handleCurlContextLost(),
                 onContextRestored: () => this._handleCurlContextRestored(),
-                maxDpr: 3,
             })
             return this._curlRenderer
         } catch (err) {
@@ -1063,6 +1085,7 @@ export class PageTurnController {
 
     _handleCurlContextLost() {
         this._curlWebGLFailed = true
+        endPreview(this._activeCurl)
         this._activeCurl = null
         this._updateCurlAvailability()
         if (this._curlHostEl) this._curlHostEl.style.display = 'none'
@@ -1111,6 +1134,7 @@ export class PageTurnController {
         this._activeSlideDir = null
         this._activeDragWidth = 0
         this._liveOffsetPx = 0
+        endPreview(this._activeCurl)
         this._activeCurl = null
 
         if (session?.kind === 'foliate-dom') {
@@ -1120,6 +1144,7 @@ export class PageTurnController {
         const retained = keepPreparedPages && this.adapter?.retainTurnVisuals?.()
         if (!retained) this._disposeCurlRenderer()
         else if (this._curlHostEl) this._curlHostEl.style.display = 'none'
+        this._settlingFromTouch = false
         this.state = 'idle'
         this._clearTouch()
 
@@ -1177,7 +1202,8 @@ export class PageTurnController {
                 await this._commitTargetTurn(direction, curGen, { allowSlowFollowUp: true })
             } finally {
                 if (curGen === this.generation) {
-                    this.state = 'idle'
+                    this._settlingFromTouch = false
+        this.state = 'idle'
                     await this._flushPendingIntent(curGen)
                 }
             }
@@ -1493,44 +1519,42 @@ export class PageTurnController {
         const canTurn = initialDirection === 'next' ? this.adapter.canTurnNext() : this.adapter.canTurnPrev()
         if (!canTurn) return false
 
-        const currentSnap = this.adapter.getCurlSnapshot?.('current')
-        const targetSnap = this.adapter.getCurlSnapshot?.(initialDirection)
-        if (!(currentSnap?.canvas || currentSnap?.bitmap) || !(targetSnap?.canvas || targetSnap?.bitmap)) {
-            return false
-        }
-
+        const sheet = prepareSheet(this.adapter, initialDirection)
+        if (!sheet) return false
+        const { currentSnap, targetSnap } = sheet
+        const view = this.adapter.getViewElement?.()
+        if (view?.style) view.style.transform = ''
+        const uploadStart = performance.now()
         const renderer = this._ensureCurlRenderer()
         if (!renderer) return false
 
         const { W, H } = this._computeCurlSize()
-        const deviceDpr = (typeof window !== 'undefined' ? window.devicePixelRatio : 1) || 1
-        const dpr = Math.min(deviceDpr, currentSnap.textureDpr ?? 2, targetSnap.textureDpr ?? 2)
-        if (!renderer.resize(W, H, dpr) || !renderer.syncPageTextures(currentSnap, targetSnap)) {
+        if (!renderer.resize(W, H) || !renderer.syncPageTextures(currentSnap, targetSnap)) {
             this._disposeCurlRenderer()
             return false
         }
 
+        recordTurnCost('upload', uploadStart)
         const rawStartY = customStartY != null ? customStartY : (this.touchStart?.localY ?? (H * 0.5))
-        const cY = CurlGeom.computeSmoothAnchorY(rawStartY, W, H)
-        const startX = initialDirection === 'next' ? W : 0
-        const c = { x: startX, y: cY }
-        const pose = { dir: initialDirection, c: { ...c }, d: { ...c } }
+        const cY = CurlGeom.clamp(rawStartY, 0, H)
+        const prevUnroll = initialDirection === 'prev'
+        const c = { x: W, y: cY }
+        const baseD = prevUnroll ? { x: -W, y: cY } : { ...c }
+        const pose = { dir: initialDirection, prevUnroll, c: { ...c }, d: { ...baseD } }
 
         this._activeCurl = {
-            dir: initialDirection,
-            W,
-            H,
-            startY: rawStartY,
-            c,
-            baseD: { ...c },
-            pose,
+            dir: initialDirection, prevUnroll, W, H, startY: rawStartY, c, baseD, pose,
             geometry: CurlGeom.geometry(pose, W, H),
-            currentSnap,
-            targetSnap,
-            themeParams: computeCurlThemeParams(
+            ...sheet,
+            themeParams: _curlWebglMod?.computeCurlThemeParams?.(
                 currentSnap.bgColor || readThemeBgColor(),
                 currentSnap.isDark
             ),
+        }
+        if (sheet.pager && (!drawSheet(renderer, this._activeCurl, pose) || !beginPreview(this._activeCurl))) {
+            endPreview(this._activeCurl)
+            this._activeCurl = null
+            return false
         }
         if (this._curlHostEl) this._curlHostEl.style.display = 'block'
         if (this._overlayEl) this._overlayEl.style.display = 'block'
@@ -1543,68 +1567,8 @@ export class PageTurnController {
         const renderer = this._curlRenderer
         if (!curl || !renderer || renderer._disposed || renderer._contextLost) return false
 
-        const canTurnNext = Boolean(this.adapter?.canTurnNext?.())
-        const canTurnPrev = Boolean(this.adapter?.canTurnPrev?.())
-        const nextState = CurlGeom.advanceDragControl(
-            {
-                dir: curl.dir,
-                startY: curl.startY,
-                c: curl.c,
-                baseD: curl.baseD,
-            },
-            rawDx,
-            rawDy,
-            {
-                W: curl.W,
-                H: curl.H,
-                canTurnNext,
-                canTurnPrev,
-            }
-        )
-
-        let poseToRender = nextState.pose
-        if (nextState.dir !== curl.dir) {
-            const reversedTarget = this.adapter?.getCurlSnapshot?.(nextState.dir)
-            if (reversedTarget && (reversedTarget.canvas || reversedTarget.bitmap)) {
-                if (!renderer.syncPageTextures(curl.currentSnap, reversedTarget)) {
-                    return false
-                }
-                curl.targetSnap = reversedTarget
-                curl.dir = nextState.dir
-                curl.c = nextState.c
-                curl.baseD = nextState.baseD
-                curl.pose = nextState.pose
-                curl.geometry = nextState.geometry
-            } else {
-                // Warm reverse neighbor silently without flashing stale/blank sheet
-                this.adapter?.ensureTargetWarm?.(nextState.dir)
-                const flatX = curl.dir === 'next' ? curl.W : 0
-                poseToRender = {
-                    dir: curl.dir,
-                    c: { x: flatX, y: curl.c.y },
-                    d: { x: flatX, y: curl.c.y },
-                }
-                curl.pose = poseToRender
-                curl.geometry = CurlGeom.geometry(poseToRender, curl.W, curl.H)
-            }
-        } else {
-            curl.dir = nextState.dir
-            curl.c = nextState.c
-            curl.baseD = nextState.baseD
-            curl.pose = nextState.pose
-            curl.geometry = nextState.geometry
-        }
-
-        const viewEl = this.adapter?.getViewElement?.()
-        if (viewEl?.style?.transform) {
-            viewEl.style.transition = ''
-            viewEl.style.transform = ''
-        }
-
-        const renderedGeom = renderer.renderPose(poseToRender, { themeParams: curl.themeParams })
-        if (!renderedGeom) return false
-        curl.geometry = renderedGeom
-        const progress = renderedGeom.progress || 0
+        if (!updateSheet(renderer, curl, rawDx, rawDy)) return false
+        const progress = curl.geometry.progress || 0
         this._liveOffsetPx = curl.dir === 'next' ? -progress * curl.W : progress * curl.W
         return true
     }
@@ -1778,17 +1742,20 @@ export class PageTurnController {
         const adapter = this.adapter
         const current = () => curGen === this.generation && adapter === this.adapter && adapter?.isSessionValid?.()
         const { W, H } = this._computeCurlSize()
+        const curlMod = _curlWebglMod || await loadCurlWebgl().catch(() => null)
         const renderer = this._ensureCurlRenderer()
         if (!renderer) {
             this._onCurlUnavailable()
             await this._fallbackTurnWithoutCurl(direction, curGen)
             return
         }
+        endPreview(this._activeCurl)
         this._activeCurl = null
         this._clearOverlay()
         const drawOptions = { liveTarget: true }
+        let navigationStarted = false
         let source = adapter.getCurlSnapshot?.('current')
-        const upload = value => renderer.resize(W, H, value.textureDpr ?? 2) && renderer.syncPageTextures(value, null)
+        const upload = value => renderer.resize(W, H) && renderer.syncPageTextures(value, null)
         try {
             if (!source || !upload(source)) {
                 // Let the live page replace the last compositor frame before copying.
@@ -1815,7 +1782,7 @@ export class PageTurnController {
                     capture?.bitmap.close()
                 }
             }
-            drawOptions.themeParams = computeCurlThemeParams(source.bgColor || readThemeBgColor(), source.isDark)
+            drawOptions.themeParams = curlMod?.computeCurlThemeParams?.(source.bgColor || readThemeBgColor(), source.isDark)
             this._overlayEl.style.display = 'block'
             this._curlHostEl.style.display = 'block'
             if (!renderer.renderPose(null, drawOptions)) {
@@ -1823,10 +1790,11 @@ export class PageTurnController {
                 await this._fallbackTurnWithoutCurl(direction, curGen)
                 return
             }
+            navigationStarted = true
             if (!await this._commitCoverTurn(direction, curGen) || !current()) return
 
             const x = direction === 'next' ? W : 0
-            const c = { x, y: CurlGeom.computeSmoothAnchorY(startY, W, H) }
+            const c = { x, y: CurlGeom.clamp(startY, 0, H) }
             const pose = { dir: direction, c, d: { ...c } }
             const duration = this._queuedSwipes.length ? 145 : 210
             const plan = CurlGeom.createSettlePlan(pose, velocity, true, W, H, { duration })
@@ -1834,9 +1802,9 @@ export class PageTurnController {
                 Boolean(renderer.renderPose(CurlGeom.evaluateSettlePose(plan, progress), drawOptions)))
         } catch (error) {
             if (current()) {
-                console.warn('[PageTurnController] Could not render live page curl, falling back to direct turn:', error)
+                console.warn('[PageTurnController] Could not render live page curl:', error)
                 this._onCurlUnavailable()
-                await this._fallbackTurnWithoutCurl(direction, curGen)
+                if (!navigationStarted) await this._fallbackTurnWithoutCurl(direction, curGen)
             }
         }
     }
@@ -1846,18 +1814,23 @@ export class PageTurnController {
         let animated = false
         if (renderer && !renderer._disposed && !renderer._contextLost) {
             if (!commit && CurlGeom.geometry(curl.pose, curl.W, curl.H).flat) return
-            const duration = this._queuedSwipes.length ? Math.min(durationOverride ?? 145, 145) : durationOverride
-            const options = duration == null ? { maxDuration: commit ? this.animationDuration : undefined } : { duration }
+            const hasQueued = Boolean(this._queuedSwipes.length || this._pendingIntent)
+            const duration = hasQueued ? Math.min(durationOverride ?? 155, 155) : durationOverride
+            const options = duration == null ? {} : { duration }
             const plan = CurlGeom.createSettlePlan(curl.pose, velocity, commit, curl.W, curl.H, options)
             animated = await this._animateProgress(plan.duration, curGen, (p) => {
                 if (renderer._disposed || renderer._contextLost) return false
                 const pose = CurlGeom.evaluateSettlePose(plan, p)
-                return Boolean(renderer.renderPose(pose, { themeParams: curl.themeParams }))
+                return Boolean(drawSheet(renderer, curl, pose))
             })
         }
         if (commit && curGen === this.generation && !this._destroyed && this.adapter?.isSessionValid?.()) {
-            if (animated) await this._commitCoverTurn(curl.dir, curGen, { allowSlowFollowUp: false })
-            else await this._turnWithLiveDestination(curl.dir, curl.startY ?? curl.H * 0.86, velocity, curGen)
+            if (curl.preview) {
+                await endPreview(curl, true)
+            } else if (animated) {
+                await this._commitCoverTurn(curl.dir, curGen, { allowSlowFollowUp: false })
+                if (curGen === this.generation && !this._destroyed) await new Promise(r => safeRaf(r))
+            } else await this._turnWithLiveDestination(curl.dir, curl.startY ?? curl.H * 0.86, velocity, curGen)
         }
     }
 
@@ -1874,15 +1847,16 @@ export class PageTurnController {
         }
 
         const curGen = ++this.generation
+        this._settlingFromTouch = false
         this.state = 'settling'
 
         const isNext = direction === 'next'
         try {
             if (mode === 'cover') {
                 const { H } = this._computeCurlSize()
-                const velocity = { vx: isNext ? -0.95 : 0.95, vy: -0.22 }
+                const velocity = { vx: isNext ? -0.95 : 0.90, vy: -0.22 }
                 if (this._beginCurlSession(direction, H * 0.86)) {
-                    const duration = Math.max(180, Math.round((this.animationDuration || 190) * 1.45))
+                    const duration = Math.max(260, Math.round((this.animationDuration || 190) * 1.55))
                     await this._settleCurl(this._activeCurl, true, velocity, curGen, duration)
                 } else {
                     await this._turnWithLiveDestination(direction, H * 0.86, velocity, curGen)
@@ -1954,6 +1928,7 @@ export class PageTurnController {
         this._activeSlideDir = null
         this._activeDragWidth = 0
         this._liveOffsetPx = 0
+        endPreview(this._activeCurl)
         this._activeCurl = null
         if (session?.kind === 'foliate-dom') {
             try { session.renderer?.endSlideDrag?.({ commitVisualDir: 0 }) } catch {}
@@ -1972,6 +1947,7 @@ export class PageTurnController {
             viewEl.style.transition = ''
             viewEl.style.transform = ''
         }
+        this._settlingFromTouch = false
         this.state = 'idle'
     }
 
@@ -2023,6 +1999,7 @@ export class PageTurnController {
 
         const now = nowMs()
         this.touchStart = {
+            liveText: Boolean(this.adapter.needsLiveText?.()),
             x: touch.clientX,
             y: touch.clientY,
             localX: CurlGeom.clamp(touch.clientX - (rect.left || 0), 0, rectW),
@@ -2091,30 +2068,44 @@ export class PageTurnController {
         if (starting) {
             this._cancelSlowTurnWait()
             this.state = 'dragging'
+            this._firstDragAt = performance.now()
             if (mode === 'slide') this._beginSlideSession(direction)
+        }
+        if (this._activeCurl && this._activeCurl.dir !== direction) {
+            endPreview(this._activeCurl)
+            this._activeCurl = null
+            this._clearOverlay()
         }
         if (this.state === 'dragging' && mode === 'cover' && !this._activeCurl) {
             this.adapter?.prepareCurlDirection?.(direction)
-            if (starting || (this.adapter?.getCurlSnapshot?.('current') && this.adapter?.getCurlSnapshot?.(direction))) {
+            if (starting || this.adapter?.getCurlSnapshot?.('current')) {
                 this._beginCurlSession(direction)
             }
         }
 
         if (e.cancelable) e.preventDefault()
         this.currentDrag = { deltaX, deltaY }
+        if (this.state === 'dragging' && mode !== 'none') this._queueDragFrame()
+    }
 
-        if (this.state === 'dragging') {
-            if (!this._activeCurl && !this._activeSlideSession && mode !== 'slide') return
-
-            if (!this._dragRafId) {
-                const curGen = this.generation
-                this._dragRafId = safeRaf(() => {
-                    this._dragRafId = null
-                    if (curGen !== this.generation || this.state !== 'dragging' || !this.currentDrag) return
-                    this._applyLiveOffset(this.currentDrag.deltaX, this.currentDrag.deltaY)
-                })
+    _queueDragFrame() {
+        if (this._dragRafId) return
+        const gen = this.generation
+        this._dragRafId = safeRaf(() => {
+            this._dragRafId = null
+            if (gen !== this.generation || this.state !== 'dragging' || !this.currentDrag) return
+            if (!this._activeCurl && this.getEffectiveMode() === 'cover') {
+                const view = this.adapter.getViewElement?.()
+                const pull = Math.round(16 * Math.tanh(this.currentDrag.deltaX / 80))
+                if (view?.style) view.style.transform = 'translateX(' + pull + 'px)'
+                return
             }
-        }
+            this._applyLiveOffset(this.currentDrag.deltaX, this.currentDrag.deltaY)
+            if (this._firstDragAt != null) {
+                recordTurnCost('first-draw', this._firstDragAt)
+                this._firstDragAt = null
+            }
+        })
     }
 
     handleTouchCancel(e) {
@@ -2181,6 +2172,10 @@ export class PageTurnController {
         const mode = this.getEffectiveMode()
 
         const startY = this.touchStart.localY
+        if (mode === 'cover' && !this._activeCurl) {
+            const view = this.adapter.getViewElement?.()
+            if (view?.style) view.style.transform = ''
+        }
         if (this.state === 'dragging' && mode !== 'none') this._applyLiveOffset(deltaX, deltaY)
         this._lastConsumedTouchTs = now
         this._clearTouch()
@@ -2188,16 +2183,17 @@ export class PageTurnController {
         if (this.state === 'settling' || (this.adapter.isBusy?.() && !this._activeSlideSession)) {
             if (accepted) this._queuedSwipes.push(direction)
             if (this.state !== 'settling') {
-                this.state = 'idle'
+                this._finalizeTransitionCleanup(this.generation)
                 await this._flushPendingIntent(this.generation)
             }
             return
         }
 
-        const canTurn = direction === 'next' ? this.adapter.canTurnNext() : this.adapter.canTurnPrev()
+        const canTurn = this._activeCurl?.dir === direction || (direction === 'next' ? this.adapter.canTurnNext() : this.adapter.canTurnPrev())
         const shouldCommit = accepted && canTurn
         const activeCurl = this._activeCurl
         const curGen = ++this.generation
+        this._settlingFromTouch = true
         this.state = 'settling'
 
         try {
@@ -2220,7 +2216,7 @@ export class PageTurnController {
                 return
             }
 
-            await this._settleCommit(direction, width, curGen)
+            await this._settleCommit(direction, width, curGen, forwardSpeed)
         } catch (err) {
             console.warn('[PageTurnController] Touch settle failed:', err)
         } finally {
@@ -2259,7 +2255,7 @@ export class PageTurnController {
         })
     }
 
-    async _settleCommit(direction, width, curGen) {
+    async _settleCommit(direction, width, curGen, speed = 0) {
         const isNext = direction === 'next'
         const adapter = this.adapter
         const session = this._activeSlideSession
@@ -2271,7 +2267,7 @@ export class PageTurnController {
                 const startPx = this._liveOffsetPx || 0
                 const targetPx = isNext ? -width : width
                 const remainingFrac = Math.min(1, Math.abs(targetPx - startPx) / Math.max(1, width))
-                const duration = Math.max(90, Math.round(this.animationDuration * (0.45 + 0.55 * remainingFrac)))
+                const duration = Math.max(90, Math.round(this.animationDuration * (0.45 + 0.55 * remainingFrac) / (1 + Math.max(0, speed) * 0.35)))
                 const ok = await this._animateOffset(startPx, targetPx, duration, curGen, (px) => {
                     this._liveOffsetPx = px
                     session.renderer.setSlideDragOffset?.(px)
@@ -2302,7 +2298,7 @@ export class PageTurnController {
                 const startPx = this._liveOffsetPx || 0
                 const targetPx = isNext ? -width : width
                 const remainingFrac = Math.min(1, Math.abs(targetPx - startPx) / Math.max(1, width))
-                const duration = Math.max(90, Math.round(this.animationDuration * (0.45 + 0.55 * remainingFrac)))
+                const duration = Math.max(90, Math.round(this.animationDuration * (0.45 + 0.55 * remainingFrac) / (1 + Math.max(0, speed) * 0.35)))
                 const ok = await this._animateOffset(startPx, targetPx, duration, curGen, (px) => {
                     this._liveOffsetPx = px
                     layerState.curPanel.style.transform = `translate3d(${px}px, 0, 0)`

@@ -1,12 +1,13 @@
-import { coverContainsObject, mergeCovers, normalizeSlotsToIntervals, SCHEMA_MAJOR, supportsPackMinor } from './codec.js'
+import { coverContainsObject, SCHEMA_MAJOR, supportsPackMinor } from './codec.js'
 import { parseEntityKey, dominatesPackMap, joinPackMaps, canonicalJson, KernelValidationError } from './kernel.js'
 import { assembleInkClosure, INK_SCHEMA_MINOR, unionInkEvents } from './ink.js'
 
 const HOUR = 60 * 60 * 1000
+const compareStr = (a, b) => (a < b ? -1 : a > b ? 1 : 0)
 
 function header(pack) { return pack.header }
 function sameDomain(one, other) {
-    return one.libraryId === other.libraryId && one.epoch === other.epoch && one.lane === other.lane &&
+    return one.libraryId === other.libraryId && one.lane === other.lane &&
         one.schemaMajor === other.schemaMajor && (one.lane === 'ink' || one.schemaMinor === other.schemaMinor)
 }
 
@@ -43,9 +44,10 @@ export function compactionThreshold(streamId, mobile = false) {
     return mobile ? 64 + hash % 33 : 16 + hash % 17
 }
 
-export function checkpointPlan(packs, quarantinedStreams = new Set(), { crossBook = false } = {}) {
+export function checkpointPlan(packs, _quarantinedStreams = new Set(), { crossBook = false, maxDirectInputs = 64 } = {}) {
     const [first] = packs
-    if (!first || packs.some(p => !supported(p) || !sameDomain(header(first), header(p)))) return null
+    if (!first || (Number.isFinite(maxDirectInputs) && packs.length > maxDirectInputs) ||
+        packs.some(p => !supported(p) || !sameDomain(header(first), header(p)) || !p.sha256)) return null
     const hotBook = header(first).lane === 'hot' ? progressBook(first.stateMap) : null
     if (header(first).lane === 'hot' && !crossBook &&
         (!hotBook || packs.some(p => progressBook(p.stateMap) !== hotBook))) return null
@@ -54,26 +56,25 @@ export function checkpointPlan(packs, quarantinedStreams = new Set(), { crossBoo
     const ink = packs.some(p => header(p).lane === 'ink' && header(p).schemaMinor === INK_SCHEMA_MINOR)
         ? compactInk(packs, merged.stateMap) : undefined
     if (ink === null) return null
-    const intervals = []
-    const exact = []
+    const exactMap = new Map()
     const blobs = new Map()
     for (const pack of packs) {
         const h = header(pack)
-        const slot = [h.streamId, h.lane, h.pubSeq]
-        if (quarantinedStreams.has(h.streamId)) exact.push([...slot, pack.sha256])
-        else intervals.push(slot)
+        const entry = [h.streamId, h.lane, h.pubSeq, pack.sha256]
+        exactMap.set(`${entry[0]}\u0000${entry[1]}\u0000${entry[2]}\u0000${entry[3]}`, entry)
         for (const blob of h.blobs || []) {
             if (blobs.has(blob.digest) && blobs.get(blob.digest).size !== blob.size) return null
             blobs.set(blob.digest, blob)
         }
     }
-    const cover = mergeCovers([
-        ...packs.map(p => header(p).cover),
-        { mode: 'intervals', intervals: normalizeSlotsToIntervals(intervals), exact }
-    ], { quarantinedStreams })
+    const exact = Array.from(exactMap.values()).sort((a, b) =>
+        compareStr(a[0], b[0]) || compareStr(a[1], b[1]) || (a[2] - b[2]) || compareStr(a[3], b[3])
+    )
     return {
-        height: 1 + Math.max(...packs.map(p => header(p).height)), cover,
-        stateMap: merged.stateMap, blobs: Array.from(blobs.values()),
+        height: 1 + Math.max(...packs.map(p => header(p).height)),
+        cover: { mode: 'exact', exact },
+        stateMap: merged.stateMap,
+        blobs: Array.from(blobs.values()),
         ...(ink && { schemaMinor: INK_SCHEMA_MINOR, ink })
     }
 }
@@ -103,7 +104,7 @@ export function deletionGrace(objectCount) {
     return objectCount > 100 ? HOUR / 2 : 24 * HOUR
 }
 
-export function chooseCompactionBatch(refs, threshold, { hot = false, now = Date.now(), applied = [] } = {}) {
+export function chooseCompactionBatch(refs, threshold, { hot = false, now = Date.now(), applied = [], maxDirectInputs = 64 } = {}) {
     const observed = new Map(applied.map(row => [row.fileName, row.appliedAt]))
     const tiers = [[], [], [], []]
     for (const ref of refs) {
@@ -115,7 +116,11 @@ export function chooseCompactionBatch(refs, threshold, { hot = false, now = Date
     }
     for (const [tier, candidates] of tiers.entries()) {
         if (candidates.length < threshold) continue
-        const batch = candidates.slice(0, hot ? Math.max(64, threshold) : threshold)
+        const ordered = candidates.slice().sort((a, b) =>
+            ((a.height || 0) - (b.height || 0)) || String(a.name || '').localeCompare(String(b.name || ''))
+        )
+        const limit = Math.min(maxDirectInputs, hot ? Math.max(24, threshold) : threshold)
+        const batch = ordered.slice(0, limit)
         const knownBytes = batch.reduce((sum, ref) => sum + (ref.size || 0), 0)
         // Object count matters for small packs. Large packs must also save
         // enough actual compressed bytes to amortize a rewrite.
@@ -125,4 +130,48 @@ export function chooseCompactionBatch(refs, threshold, { hot = false, now = Date
         return { batch, maxCompressedBytes }
     }
     return null
+}
+
+export function planAdaptiveCheckpoint(packs, quarantinedStreams = new Set(), {
+    crossBook = false,
+    exactPackNames = null,
+    maxUncompressedBytes = 16 * 1024 * 1024,
+    maxCompressedBytes = 8 * 1024 * 1024,
+    minPacks = 2
+} = {}) {
+    if (!Array.isArray(packs) || packs.length < minPacks) return null
+    const estRaw = p => Number(p?.rawByteLength) ||
+        (Number(p?.compressedByteLength || p?.bytes?.byteLength || p?.ref?.size || 0) * 2) ||
+        ((p?.stateMap?.size || 1) * 256)
+    const estComp = p => Number(p?.compressedByteLength || p?.bytes?.byteLength || p?.ref?.size || 0)
+    const rawBudget = Math.floor(maxUncompressedBytes * 0.85)
+    const compBudget = Math.floor(maxCompressedBytes * 0.9)
+
+    const sorted = packs
+        .filter(p => supported(p))
+        .slice()
+        .sort((a, b) =>
+            (estRaw(a) - estRaw(b)) ||
+            (estComp(a) - estComp(b)) ||
+            ((header(a).height || 0) - (header(b).height || 0)) ||
+            String(a.fileName || '').localeCompare(String(b.fileName || ''))
+        )
+
+    const chosen = []
+    let rawSum = 0
+    let compSum = 0
+    for (const pack of sorted) {
+        const r = estRaw(pack)
+        const c = estComp(pack)
+        if (r > rawBudget || c > compBudget) continue
+        if (chosen.length >= minPacks && (rawSum + r > rawBudget || compSum + c > compBudget)) break
+        if (rawSum + r > rawBudget || compSum + c > compBudget) continue
+        chosen.push(pack)
+        rawSum += r
+        compSum += c
+    }
+    if (chosen.length < minPacks) return null
+    const plan = checkpointPlan(chosen, quarantinedStreams, { crossBook, exactPackNames })
+    if (!plan) return null
+    return { plan, packs: chosen, skippedCount: packs.length - chosen.length }
 }

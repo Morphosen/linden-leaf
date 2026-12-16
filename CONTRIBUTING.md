@@ -8,8 +8,9 @@ Thank you for your interest in **Linden Leaf**! Contributions—including bug re
 
 ## Development Principles / 开发约定
 
-1. **Architecture Boundaries / 架构边界**:
+1. **Architecture & Visual Design Boundaries / 架构与视觉设计边界**:
    - Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) before modifying state or controllers.
+   - Read [docs/UI_DESIGN_SYSTEM.md](docs/UI_DESIGN_SYSTEM.md) before modifying or adding any UI surface (desktop full-page settings, inline actions, zero full-screen blur, zero modal-on-modal, typography, and responsive rules).
    - Pure models (`js/sync-model.js`, `js/book-metadata.js`, `js/reading-data.js`, `js/document-identity.js`, `js/ocr-layout.js`) must remain independent of UI/DOM, IndexedDB, and platform bridges.
    - `*-controller.js` modules must never import `js/app.js` directly.
 2. **Bilingual Parity / 双语界面一致性**:

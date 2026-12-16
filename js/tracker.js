@@ -16,6 +16,7 @@ export class ReadingTracker {
         this.currentBookTitle = null
         this.currentBookAuthor = null
         this.currentSessionId = null
+        this.sessionLibraryId = null
         this.sessionStartTime = null
         this.sessionStartFraction = 0
         this.sessionCumulativeSeconds = 0
@@ -157,6 +158,7 @@ export class ReadingTracker {
     backupPendingSession(endProgress = null, sessionSnapshot = null) {
         const targetBookId = sessionSnapshot?.bookId || this.currentBookId
         const targetSessionId = sessionSnapshot?.sessionId || this.currentSessionId
+        const targetLibraryId = sessionSnapshot?.libraryId || this.sessionLibraryId || db.getActiveSyncLibraryId() || null
         const targetTitle = sessionSnapshot?.bookTitle || this.currentBookTitle
         const targetAuthor = sessionSnapshot?.bookAuthor || this.currentBookAuthor || ''
         const targetDuration = sessionSnapshot?.durationSeconds != null ? sessionSnapshot.durationSeconds : this.sessionCumulativeSeconds
@@ -165,7 +167,7 @@ export class ReadingTracker {
         const targetSlices = sessionSnapshot?.slices || (this.sessionSlices ? [...this.sessionSlices] : [])
         const historicalCommitted = sessionSnapshot?._committedHistoricalSeconds != null ? sessionSnapshot._committedHistoricalSeconds : (this._committedHistoricalSeconds || 0)
 
-        if (!targetBookId || !targetSessionId || typeof localStorage === 'undefined') return false
+        if (!targetBookId || !targetSessionId || !targetLibraryId || typeof localStorage === 'undefined') return false
         try {
             const parsedVersion = typeof sessionSnapshot?.version === 'number' && !Number.isNaN(sessionSnapshot.version)
                 ? sessionSnapshot.version
@@ -174,6 +176,7 @@ export class ReadingTracker {
             const backupData = {
                 sessionId: targetSessionId,
                 bookId: targetBookId,
+                libraryId: targetLibraryId,
                 bookTitle: targetTitle,
                 bookAuthor: targetAuthor,
                 durationSeconds: targetDuration,
@@ -188,13 +191,13 @@ export class ReadingTracker {
                 timestamp: this._now()
             }
 
-            // Map-based storage for isolation across books and sessions
+            // Map-based storage isolated by libraryId + sessionId
             let allBackups = {}
             try {
                 const rawMap = localStorage.getItem('linden_pending_session_backups')
                 if (rawMap) allBackups = JSON.parse(rawMap) || {}
             } catch (e) {}
-            allBackups[targetSessionId] = backupData
+            allBackups[`${targetLibraryId}::${targetSessionId}`] = backupData
             localStorage.setItem('linden_pending_session_backups', JSON.stringify(allBackups))
 
             // Legacy single key mirror strictly paired with current session
@@ -205,36 +208,60 @@ export class ReadingTracker {
         }
     }
 
-    clearPendingSessionBackup(sessionId, version = null) {
+    clearPendingSessionBackup(sessionId, version = null, libraryId = null) {
         if (!sessionId || typeof localStorage === 'undefined') return
+        const resolvedLibId = (typeof libraryId === 'string' && libraryId.trim()) ? libraryId.trim() : (this.sessionLibraryId || db.getActiveSyncLibraryId() || null)
         try {
             let shouldClearLegacy = false
             // 1. Remove from allBackups map
             const rawMap = localStorage.getItem('linden_pending_session_backups')
             if (rawMap) {
                 const allBackups = JSON.parse(rawMap) || {}
-                const existing = allBackups[sessionId]
-                if (existing) {
+                const candidateKeys = resolvedLibId
+                    ? [`${resolvedLibId}::${sessionId}`, sessionId]
+                    : Object.keys(allBackups).filter(k => k === sessionId || allBackups[k]?.sessionId === sessionId)
+                let modified = false
+                for (const key of new Set(candidateKeys)) {
+                    const existing = allBackups[key]
+                    if (!existing) continue
+                    if (resolvedLibId && existing.libraryId && existing.libraryId !== resolvedLibId) continue
                     if (version == null || existing.version == null || existing.version <= version) {
-                        delete allBackups[sessionId]
-                        localStorage.setItem('linden_pending_session_backups', JSON.stringify(allBackups))
+                        delete allBackups[key]
+                        modified = true
                         shouldClearLegacy = true
                     }
-                } else {
-                    shouldClearLegacy = true
                 }
+                if (modified) localStorage.setItem('linden_pending_session_backups', JSON.stringify(allBackups))
+                else if (!candidateKeys.some(k => allBackups[k])) shouldClearLegacy = true
             }
 
-            // 2. Clear legacy single key if it matches this session or if it was removed from map
+            // 2. Clear legacy single key if it matches this session and library
             const raw = localStorage.getItem('linden_pending_session_backup')
             if (raw) {
                 const parsed = JSON.parse(raw)
-                if (parsed?.sessionId === sessionId) {
+                if (parsed?.sessionId === sessionId && (!resolvedLibId || !parsed.libraryId || parsed.libraryId === resolvedLibId)) {
                     if (version == null || parsed?.version == null || parsed?.version <= version || shouldClearLegacy) {
                         localStorage.removeItem('linden_pending_session_backup')
                     }
                 }
             }
+        } catch (e) {}
+    }
+
+    _deletePendingSessionStorageKey(storageKey, legacyOnly = false) {
+        if (typeof localStorage === 'undefined') return
+        try {
+            if (storageKey) {
+                const rawMap = localStorage.getItem('linden_pending_session_backups')
+                if (rawMap) {
+                    const allBackups = JSON.parse(rawMap) || {}
+                    if (Object.hasOwn(allBackups, storageKey)) {
+                        delete allBackups[storageKey]
+                        localStorage.setItem('linden_pending_session_backups', JSON.stringify(allBackups))
+                    }
+                }
+            }
+            if (legacyOnly) localStorage.removeItem('linden_pending_session_backup')
         } catch (e) {}
     }
 
@@ -249,6 +276,7 @@ export class ReadingTracker {
             }
             if (typeof localStorage === 'undefined') return result
             try {
+                const activeLibraryId = (await db.getSyncRepository().ensureMeta())?.libraryId || null
                 let backupsToRecover = []
                 let rawMapExists = false
                 try {
@@ -257,7 +285,9 @@ export class ReadingTracker {
                         rawMapExists = true
                         const parsedMap = JSON.parse(rawMap)
                         if (parsedMap && typeof parsedMap === 'object') {
-                            backupsToRecover = Object.values(parsedMap)
+                            backupsToRecover = Object.entries(parsedMap)
+                                .filter(([, v]) => v && typeof v === 'object')
+                                .map(([storageKey, entry]) => ({ ...entry, _storageKey: storageKey }))
                         }
                     }
                 } catch (e) {}
@@ -267,9 +297,11 @@ export class ReadingTracker {
                     if (rawLegacy) {
                         const parsedLegacy = JSON.parse(rawLegacy)
                         if (parsedLegacy?.sessionId) {
-                            const inMap = backupsToRecover.some(b => b.sessionId === parsedLegacy.sessionId)
+                            const inMap = backupsToRecover.some(b =>
+                                b.sessionId === parsedLegacy.sessionId && (b.libraryId || null) === (parsedLegacy.libraryId || null)
+                            )
                             if (!inMap && !rawMapExists) {
-                                backupsToRecover.push(parsedLegacy)
+                                backupsToRecover.push({ ...parsedLegacy, _legacyOnly: true })
                             } else if (!inMap && rawMapExists) {
                                 // Stale legacy mirror: clean it up to prevent resurrection
                                 localStorage.removeItem('linden_pending_session_backup')
@@ -281,8 +313,17 @@ export class ReadingTracker {
                 const nowTs = this._now()
                 for (const data of backupsToRecover) {
                     if (!data || !data.bookId || !data.sessionId) {
-                        if (data?.sessionId) this.clearPendingSessionBackup(data.sessionId)
+                        this._deletePendingSessionStorageKey(data?._storageKey, data?._legacyOnly)
                         result.filtered.push({ sessionId: data?.sessionId, reason: 'malformed_data' })
+                        continue
+                    }
+                    if (!data.libraryId) {
+                        this._deletePendingSessionStorageKey(data._storageKey, data._legacyOnly)
+                        result.filtered.push({ sessionId: data.sessionId, reason: 'missing_library_origin' })
+                        continue
+                    }
+                    if (activeLibraryId && data.libraryId !== activeLibraryId) {
+                        result.filtered.push({ sessionId: data.sessionId, libraryId: data.libraryId, reason: 'library_mismatch' })
                         continue
                     }
                     // Multi-window isolation: Do not prematurely recover a session that is actively running in another live window
@@ -299,23 +340,25 @@ export class ReadingTracker {
                     // 60-second threshold check for recovery (consistent with normal exit per 06 doc)
                     if (totalDuration < 60) {
                         console.log(`[Tracker] Filtered short session (${totalDuration}s < 60s) from crash backup.`)
-                        this.clearPendingSessionBackup(data.sessionId, data.version)
+                        this.clearPendingSessionBackup(data.sessionId, data.version, data.libraryId)
                         result.filtered.push({ sessionId: data.sessionId, totalDuration, reason: 'under_60s' })
                         continue
                     }
 
                     try {
+                        let committed = true
                         // If >= 60s, commit uncommitted slices if any
                         if (data.slices && data.slices.length > 0) {
                             for (const slice of data.slices) {
                                 if (slice.durationSeconds > 0 && !slice.committed) {
-                                    await db.recordReadingSession(slice)
+                                    const res = await db.recordReadingSession(slice, true, { expectedLibraryId: data.libraryId })
+                                    if (res === null) { committed = false; break }
                                 }
                             }
                         }
 
                         // Commit main slice
-                        if (data.durationSeconds > 0) {
+                        if (committed && data.durationSeconds > 0) {
                             const dateStr = db.toLocalDateKey(data.startTime || this._now())
                             const recoveredRecord = {
                                 id: data.sessionId,
@@ -330,11 +373,17 @@ export class ReadingTracker {
                                 startProgress: data.startProgress || 0,
                                 endProgress: data.endProgress != null ? data.endProgress : (data.startProgress || 0)
                             }
-                            await db.recordReadingSession(recoveredRecord)
+                            const res = await db.recordReadingSession(recoveredRecord, true, { expectedLibraryId: data.libraryId })
+                            if (res === null) committed = false
+                        }
+
+                        if (!committed) {
+                            result.filtered.push({ sessionId: data.sessionId, libraryId: data.libraryId, reason: 'library_mismatch' })
+                            continue
                         }
 
                         // Only remove backup after successful commit!
-                        this.clearPendingSessionBackup(data.sessionId, data.version)
+                        this.clearPendingSessionBackup(data.sessionId, data.version, data.libraryId)
                         console.log(`[Tracker] Successfully recovered ${totalDuration}s reading session from crash backup.`)
                         result.recovered.push({ sessionId: data.sessionId, totalDuration })
                     } catch (itemErr) {
@@ -386,7 +435,29 @@ export class ReadingTracker {
         }
     }
 
-    async startSession(bookId, bookTitle, startFraction = 0, bookAuthor = '') {
+    abortSessionForLibrarySwitch() {
+        this._startTokenSequence = (this._startTokenSequence || 0) + 1
+        this.sessionToken++
+        if (this.tickerInterval) {
+            clearInterval(this.tickerInterval)
+            this.tickerInterval = null
+        }
+        this.isTracking = false
+        this.currentBookId = null
+        this.currentBookTitle = null
+        this.currentBookAuthor = null
+        this.currentSessionId = null
+        this.sessionLibraryId = null
+        this.sessionCumulativeSeconds = 0
+        this.activeIntervals = []
+        this.sessionSlices = []
+        this._committedHistoricalSeconds = 0
+        this.timeOnCurrentPageSecs = 0
+        this.rollingPagePaces = []
+        this.onTickCallback = null
+    }
+
+    async startSession(bookId, bookTitle, startFraction = 0, bookAuthor = '', libraryId = null) {
         this.currentBookAuthor = bookAuthor || ''
         this._startTokenSequence = (this._startTokenSequence || 0) + 1
         const startToken = this._startTokenSequence
@@ -419,6 +490,7 @@ export class ReadingTracker {
         this.currentBookId = bookId
         this.currentBookTitle = bookTitle
         this.currentSessionId = `sess_${now}_${Math.random().toString(36).slice(2, 7)}`
+        this.sessionLibraryId = (typeof libraryId === 'string' && libraryId.trim()) ? libraryId.trim() : (db.getActiveSyncLibraryId() || null)
         this.sessionStartTime = now
         this.sessionStartFraction = startFraction
         this.sessionCumulativeSeconds = 0
@@ -600,6 +672,7 @@ export class ReadingTracker {
 
         const targetSessionId = sessionSnapshot?.sessionId || this.currentSessionId
         const targetBookId = sessionSnapshot?.bookId || this.currentBookId
+        const targetLibraryId = sessionSnapshot?.libraryId || this.sessionLibraryId || db.getActiveSyncLibraryId() || null
         const targetTitle = sessionSnapshot?.bookTitle || this.currentBookTitle
         const targetAuthor = sessionSnapshot?.bookAuthor || this.currentBookAuthor || ''
         const targetDuration = sessionSnapshot?.durationSeconds != null ? sessionSnapshot.durationSeconds : this.sessionCumulativeSeconds
@@ -616,7 +689,7 @@ export class ReadingTracker {
             // Schedule must advance so periodic tick does not repeat every second!
             this.lastFlushTime = now
             if (isFinal && targetSessionId) {
-                this.clearPendingSessionBackup(targetSessionId, sessionSnapshot?.version)
+                this.clearPendingSessionBackup(targetSessionId, sessionSnapshot?.version, targetLibraryId)
             }
             return { status: 'filtered_short_session', durationSeconds: totalSessionDuration }
         }
@@ -639,18 +712,25 @@ export class ReadingTracker {
 
         const flushOp = (async () => {
             try {
+                let committed = true
                 // Commit previous uncommitted slices if any (e.g. cross-midnight)
                 if (targetSlices.length > 0) {
                     for (const slice of targetSlices) {
                         if (slice.durationSeconds > 0 && !slice.committed) {
-                            await db.recordReadingSession(slice, true, { finalizeSync: isFinal })
+                            const res = await db.recordReadingSession(slice, true, { finalizeSync: isFinal, expectedLibraryId: targetLibraryId })
+                            if (res === null) { committed = false; break }
                             slice.committed = true
                         }
                     }
                 }
 
-                if (targetDuration > 0) {
-                    await db.recordReadingSession(sessionRecord, true, { finalizeSync: isFinal })
+                if (committed && targetDuration > 0) {
+                    const res = await db.recordReadingSession(sessionRecord, true, { finalizeSync: isFinal, expectedLibraryId: targetLibraryId })
+                    if (res === null) committed = false
+                }
+
+                if (!committed) {
+                    return { status: 'library_mismatch', durationSeconds: 0 }
                 }
 
                 // Advance schedule on success and record committed version
@@ -674,7 +754,7 @@ export class ReadingTracker {
                 }
 
                 if (isFinal && targetSessionId) {
-                    this.clearPendingSessionBackup(targetSessionId, sessionSnapshot?.version)
+                    this.clearPendingSessionBackup(targetSessionId, sessionSnapshot?.version, targetLibraryId)
                 }
                 try {
                     this._syncChannel?.postMessage({
@@ -727,6 +807,7 @@ export class ReadingTracker {
         const sessionSnapshot = {
             sessionId: this.currentSessionId,
             bookId: this.currentBookId,
+            libraryId: this.sessionLibraryId || db.getActiveSyncLibraryId() || null,
             bookTitle: this.currentBookTitle,
             bookAuthor: this.currentBookAuthor || '',
             durationSeconds: this.sessionCumulativeSeconds,
@@ -746,6 +827,7 @@ export class ReadingTracker {
             this.currentBookTitle = null
             this.currentBookAuthor = null
             this.currentSessionId = null
+            this.sessionLibraryId = null
             this.sessionCumulativeSeconds = 0
             this.activeIntervals = []
             this.sessionSlices = []

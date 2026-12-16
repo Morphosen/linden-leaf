@@ -460,10 +460,11 @@ test('Security & format-consistency contracts hold across frontend, Rust, C, and
   // 5. Android bridge sniffs magic bytes / MIME for extensionless files
   assert.ok(ktBridge.includes('sniffExtensionFromMagic'), 'LindenNativeBridge.kt must sniff magic/MIME when ext is empty');
 
-  // 6. Legacy import validates its source and the active protocol verifies immutable packs.
+  // 6. Active protocol enforces explicit library binding and verifies immutable packs.
   const syncEngineJs = readRepoFile('js/syncEngine.js');
   const v3SyncEngineJs = readRepoFile('js/sync-v3/engine.js');
-  assert.match(syncEngineJs, /parseAndValidateSyncPayload\(legacy\.content\)/);
+  assert.match(syncEngineJs, /openSyncSession\(/);
+  assert.match(syncEngineJs, /parseAndValidateSyncPayload\(/);
   assert.match(syncEngineJs, /new SyncV3Engine\(/);
   assert.doesNotMatch(syncEngineJs, /(?:\.syncSaveRemote|\.writeFile)\s*\(/);
   assert.match(v3SyncEngineJs, /decodePack\(bytes,\s*\{\s*expectedSha256: ref\.sha256,\s*fileNameHint: ref\.name/);

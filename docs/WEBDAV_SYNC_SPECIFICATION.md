@@ -1,88 +1,72 @@
-# Linden Leaf (菩提叶阅读) WebDAV 云同步协议与全量数据备份规范 (v2)
+# Linden Leaf (菩提叶阅读) 云同步协议 (Sync v4 / ll4) 与全量数据备份规范
 
-本文档定义 Linden Leaf 阅读器跨平台多设备（Windows PC、Android 等）数据同步协议、WebDAV 目录与生成文件规范、冲突解决算法及本地全量灾备格式。
+本文档定义 Linden Leaf 阅读器跨平台多设备（Windows PC、Android、Web/PWA）云同步协议（Sync v4 / `ll4`）、云端对象布局、CRDT 合并与检查点压缩、多提供方分页与安全不变量，以及本地全量灾备格式。
 
 ---
 
 ## 一、核心设计哲学：Local-First 本地优先与零数据遗失
 
 1. **本地优先 (Local-First)**：
-   - 用户的图书文件、阅读进度、划线笔记、每日统计与排版偏好永久保存在本地数据库（IndexedDB 与客户端安全配置）。
+   - 用户的图书文件、阅读进度、划线笔记、每日统计与排版偏好永久保存在本地数据库（`UniversalReaderDB` IndexedDB v18 与客户端安全配置）。
    - 无网络或脱机状态下，阅读器所有功能 100% 完整可用，无任何启动阻塞或同步延迟。
 
-2. **跨设备完全一致**：
-   - 云同步不仅同步书籍进度，而且必须**100% 覆盖软件中产生的所有有效信息**。
-   - 跨设备同步或恢复备份后，不仅书架与笔记完全恢复，**每日读书明细（每天具体读了哪本书、读了多久）、阅读评分、专属标签、命名阅读预设、自定义配色、甚至单书专属排版**均能无缝还原。
+2. **单库单活与显式绑定**：
+   - 每台设备维护单一本地 `UniversalReaderDB` 与单一活动书库身份（永久 `libraryId` / `libraryUid`）。
+   - 端点发现、绑定切换与运行会话隔离由 `js/sync-v3/binding.js`（`BindingCoordinator`、`discoverRemoteLibraries`、`activateLibraryBinding`、`openSyncSession`）与 `js/syncEngine.js` 共同保证。同步任务持有不可变的会话与提供方实例，运行期间严格校验 `libraryId`、`endpointGeneration` 与 `bindingRevision`，严禁隐式跨端点/跨书库切换或就地替换活动 `provider`。
+   - Sync v4 (`ll4`) 取消了旧版全局 Epoch 代次轮换、双通道封条协调与跨代谱系重放，所有同书库实体在同一永久书库身份与连续因果空间下合并与压实。
+
+   - 手动选择前，`beginBinding` 在活动库登记待处理操作并递增 `bindingRevision`。待选择期间暂停自动同步。取消只清除同版本请求，保留递增后的版本，避免 A → B → A 后旧回调重新获得权限。重启后可在设置页离线取消，或重新发现候选书库。
+   - 确认连接同一本书库时，`commitConnection` 提交身份和端点，后续按批发布基线。跨库时，空设备可加入，已有内容的设备先备份再合并。备份的覆盖范围取决于备份方式，不能据此删除原始书体。
+   - `library-import.js` 将远端内容拉到隔离的临时 IndexedDB，只读远端。暂存快照不包含书体块。遇到缺包、身份变化、源数据变更或同 ID 书目版本不兼容时保留原库。安装和切换共用活动库上的事务。正常退出准备流程会请求删除临时库，进程被强制结束后重试需重新下载。
+   - 进度同步只处理热通道。到期的完整同步由控制器另行安排，启动前核对绑定版本。检查点维护失败与业务发布结果分别记录。
 
 3. **隐私与系统级凭据保护**：
-   - WebDAV 账户密码通过平台原生安全机制加密持久化（Windows DPAPI / Android Keystore），严禁明文或 Base64 存储。
-   - 同步包与备份包**绝不携带任何第三方服务密钥（如 AI API Key、TTS Secret）**、本地绝对物理路径或设备私密标识。
+   - WebDAV 账户密码与 OAuth 凭据通过平台原生安全机制加密持久化（Windows DPAPI / Android Keystore），严禁明文或 Base64 写入同期包。
+   - 同步包与备份包**绝不携带任何第三方服务密钥（如 AI API Key、TTS Secret）**、本地绝对物理路径或敏感凭据。
 
 ---
 
-## 二、WebDAV 云端目录布局与自动生成文档
+## 二、云端目录布局与 Sync v4 (`ll4`) 不可变对象规范
 
-用户配置 WebDAV 服务器（如坚果云、Nextcloud、群晖 WebDAV、InfiniCLOUD 等）后，同步引擎在指定的远程目录（默认为 `LindenLeaf/`）下自动维护以下文件：
+无论是 WebDAV（坚果云、Nextcloud、群晖 WebDAV 等）、Google Drive（`appDataFolder` / 应用文件夹）、OneDrive 还是本地文件夹同步，均遵循统一的 `ll4` 内容寻址不可变对象布局：
 
 ```text
-WebDAV Root/
-└── LindenLeaf/
-    ├── linden_sync_data.json                   # 核心同步协议数据包 (JSON, Schema v2)
-    ├── LindenLeaf_Reading_Notes_and_Stats.md    # 自动生成的 Markdown 格式人类可读阅读总览与每日读书明细
-    └── books/                                  # 经用户许可/策略符合的云备份书籍原文件
-        ├── san-ti.epub
-        ├── hong-lou-meng.epub
-        └── ...
+<RemoteSyncRoot>/
+├── ll4/
+│   └── <libraryId>/
+│       ├── library.json                                                   # 书库身份声明（libraryId, libraryUid, updatedAt）
+│       ├── main/                                                          # 书目元数据、划线、书签、书单、设置、预设通道
+│       │   └── ll4-<libraryId>-main-h<height>-<streamId>-s<pubSeq>-<sha256>.pack
+│       ├── hot/                                                           # 阅读进度与每日阅读会话热通道
+│       │   └── ll4-<libraryId>-hot-h<height>-<streamId>-s<pubSeq>-<sha256>.pack
+│       ├── trans/                                                         # AI 章节双语对照译文通道（按需选择同步）
+│       │   └── ll4-<libraryId>-trans-h<height>-<streamId>-s<pubSeq>-<sha256>.pack
+│       ├── ink/                                                           # PDF 手绘矢量笔迹通道（按需选择同步）
+│       │   └── ll4-<libraryId>-ink-h<height>-<streamId>-s<pubSeq>-<sha256>.pack
+│       └── assets/                                                        # 内容寻址加密/压缩资源分块（长笔记、笔划、书籍分片）
+│           └── ll4-<libraryId>-assets-<sha256>-<suffix>.blob
+└── LindenLeaf_Reading_Notes_and_Stats.md                                  # 可选导出的人类可读 Markdown 阅读笔记与统计总览
 ```
 
-### 1. 核心同步数据包：`linden_sync_data.json`
-- 存放全量结构化元数据、每日会话、笔记划线、排版偏好与删除墓碑。
-- 采用 RFC 7232 标准的 **ETag 乐观锁并发控制**，防止多台设备同时写入造成覆盖丢失。
-- 传输限制：单次 JSON Payload 设有 20 MiB 安全防御上限。
+### 1. 不可变包格式 (`PACK_MAGIC = 'LL4'`, `SCHEMA_MAJOR = 2`, `SCHEMA_MINOR = 0`)
+- 由 `js/sync-v3/codec.js` 编码、gzip 压缩并附带 SHA-256 完整性校验；默认上限为压缩后 `8 MiB`、解压后 `16 MiB`、单包最多 `200,000` 条记录。
+- **普通增量包保持平坦尺寸**：发布新增量包时只携带实体增量与 `cover: { mode: 'exact', exact: [] }`，**不再携带传递式历史覆盖表**。
+- **有界直接输入检查点**：后台 `checkpointPlan`（`js/sync-v3/compactor.js`）仅在单次最多 `maxDirectInputs = 64` 个可合并直连输入包的范围内合并状态并生成 `cover: { mode: 'exact', exact }` 检查点；删除旧包前须通过 `isDeletionWitness` 验证检查点直接覆盖对象与 `sha256`。对于标注为 `NO_AUTO_DELETE` 的后端目录跳过无收益的自动删除清理。
 
-### 2. 自动生成的 Markdown 阅读总览：`LindenLeaf_Reading_Notes_and_Stats.md`
-- **设计初衷**：让用户的阅读资产具备“逃生通道 (Data Portability)”与直接可读性。用户无需打开阅读器，即可通过手机文件管理器、Obsidian、Logseq、Notion 或 WebDAV 网页端直接浏览和检索自己的阅读笔记与统计日志。
-- **自动生成的内容**：
-  1. **元信息**：同步时间、同步客户端设备名称、同步协议版本；
-  2. **阅读总体概览**：藏书总量、读完本数、在读本数、总阅读时长、总听书时长、笔记划线总数、登记阅读会话总数；
-  3. **📅 每日读书详细登记表**：按日期倒序归档的表格，清晰列出**每天读了哪几本具体的书（书名）、作者、阅读/听书时长、会话次数**；
-  4. **📚 书架图书明细与状态表**：书名、作者、格式、状态（未读/想读/在读/搁置/读完）、评分（五星）、标签、阅读累计时长、进度百分比；
-  5. **📑 自定义书单列表**：书单名称及包含图书数量；
-  6. **✍️ 近期精选划线与想法笔记**：包含引文原文、想法批注、出处书籍与章节、记录日期。
+### 2. WebDAV 多页目录列举与分片上传调度
+- **多页 PROPFIND 与截断失败保护**：浏览器端 `FolderStore.list`（`js/sync-v3/transport.js`）与 Rust 原生端 `sync_webdav_list_dir`（`src-tauri/src/commands/sync_webdav.rs` + `sync.rs`）均支持连续游标分页（`Link: rel="next"`、`X-Next-Page-Token`、`X-Continuation-Token`、XML `<next-href>`/`<next-page-token>`/`<nextPageToken>`/`<continuation-token>`），配备同源限制、游标循环检测、最大 200 页上限，以及在服务端返回 `truncated=true` / `X-Truncated: true` 且无续传游标时显式抛出 `WEBDAV_LISTING_TRUNCATED`（拒绝静默返回不完整目录）。
+- **高频阅读进度源头合并**：`SyncController.scheduleHotProgressSync` 默认按 `3500 ms` 防抖与 `30000 ms` 最大等待窗口合并同一本书的连续翻页进度；切换书籍或退出阅读器时调用 `flushHotProgressSync` 立即触发仅同步 `hot` 通道的后台同步（跳过整库 `sync_upload_queue` 扫描）。
+- **作用域上传队列与前置校验**：`sync_upload_queue`（IndexedDB v18）通过 `byScope` / `byScopeNextAttempt` 索引按 `(libraryId, endpointGeneration, epoch)` 隔离任务并锁定 `jobVersion`；删除书籍、移除本地文件与恢复项操作（`deleteBook` / `removeBookLocalFile` / `applySyncRecoveryItem` / `dismissSyncRecoveryItem`）在 IndexedDB 事务内强制执行版本前置条件（不匹配抛出 `PRECONDITION_FAILED`）；原生本地快照回收队列记录并区分 4 种状态（`removed`、`not_found`、`in_use`、`error`），失败项保留待重试。
 
-### 3. 图书原文件云存储：`books/<filename>`
-- **安全阈值与防流量爆仓保护**：
-  - 自动备份/自动下载仅针对体积 `< 15MB` 的文本类流式图书（EPUB, MOBI, AZW3, TXT 等）；
-  - PDF、CBZ 等高风险或大体积格式严禁自动上传下载，必须由用户在书籍详情页手动确认，保护坚果云等每月上传流量配额（坚果云免费版仅 1GB 上传/月）。
+### 3. 人类可读总览与大文件策略
+- 用户手动同步/导出生成的 `LindenLeaf_Reading_Notes_and_Stats.md` 提供面向 Obsidian、Logseq、Notion 等外部工具的可读 Escape Hatch。
+- 书籍二进制文件按 4 MiB 内容寻址分块写入 `assets/` 并由各端点独立记录分块回执，避免重复读库与重复上传；并发修改同一本书的云端书体版本时会产生用户可选的 `book_asset` 版本冲突。
 
 ---
 
-## 三、同步数据 (linden_sync_data.json) 字段全量覆盖规范
+## 三、同步覆盖的 7 大实体域（基于 Entity CRDT 模型）
 
-`linden_sync_data.json` 覆盖的全部 7 大信息板块规范如下：
-
-```json
-{
-  "version": 2,
-  "clientId": "client_8f9a2b",
-  "deviceName": "Windows PC",
-  "updatedAt": 1761910000000,
-  "settings": { ... },
-  "readingPresets": [ ... ],
-  "customPalette": { ... },
-  "userName": "读者昵称",
-  "bookSettingsOverrides": { ... },
-  "advancedSettings": { ... },
-  "booksMeta": [ ... ],
-  "readingSessions": [ ... ],
-  "highlights": [ ... ],
-  "bookmarks": [ ... ],
-  "pdfDrawings": [ ... ],
-  "customLists": [ ... ],
-  "chapterTranslations": [ ... ],
-  "deletedRecords": [ ... ]
-}
-```
+所有有效数据由 `js/sync-v3/kernel.js` 与 `js/sync-v3/domain.js` 编码为带实体因果向量 `V` 与字段点集 `P` 的 CRDT 实体，全量覆盖以下 7 大域：
 
 ### 1. 图书元数据与状态 (`booksMeta`)
 每个图书对象包含以下完整字段：
@@ -164,21 +148,19 @@ WebDAV Root/
 
 ---
 
-## 四、确定性冲突合并算法 (Deterministic LWW)
+## 四、确定性 CRDT 合并、纯投影与只读冲突查询
 
-在执行多端同步时，`mergeSyncData` 遵循严格的数学确定性规则：
+在执行多端同步时，`js/sync-v3/kernel.js`、`js/sync-v3/domain.js` 与 `js/sync-v3/projector.js` 遵循确定性的因果与纯投影规则：
 
-1. **时钟漂移防御 (Clock-Drift Clamp)**：
-   - 所有传入的时间戳钳位在 `Date.now() + 60s` 内，防止某台设备时钟严重偏快永久“霸占”最新胜出权。
-2. **图书状态 Last-Write-Wins (LWW)**：
-   - 收藏、标签、状态、评分、单书排版依据各自独立的 `*UpdatedAt` 时间戳仲裁。
-   - 时间戳相等时，以 `clientId` 字典序进行确定性决胜，保证两端合并结果 100% 对称一致。
-3. **每日阅读时长取大合并**：
-   - 若两台设备在离线期间上报了同一个会话 ID（例如由同一个基准时间分片生成），时长取其最大值 `Math.max(localDur, remoteDur)`，确保阅读时间不丢失也不重复累加。
-4. **PDF 笔划级合并**：
-   - 提取笔划的起止坐标与工具指纹，相同笔划保留更新版本，不同笔划并集保留。
-5. **双语译文段落级合并**：
-   - 校验源文本哈希、模型版本与提示词兼容性；兼容版本按段落状态合并，优先采纳已翻译完成的段落。
+1. **因果合并与字段级并发冲突**：
+   - 基于 Dotted Version Vector（`joinEntity` / `editEntity`）进行字段级合并；同一字段产生多个不可比较的并发版本时（例如 `highlight`、`chapter_translation`、`pdf_drawing`、`settings`、`book_asset`），保留全部候选并由 `js/sync-v3/conflicts.js`（只读 `queryActiveConflicts`）展示给用户明确选择解决。
+   - **纯投影与本机专属字段隔离**：`projector.js` 仅合并允许从远端投影的元数据字段；本机专属文件与缓存状态（如 `blob`、`hasLocalFile`、`nativePath`、`nativeSnapshotPath`、`isCloudOnly`、`availabilityState` 等 `LOCAL_BOOK_FIELDS`）绝不被远端或整库重建幽灵覆盖。
+2. **每日阅读时长与进度分歧**：
+   - 会话按各自实体与活跃区间合并；同一内容版本的不同阅读进度分歧会汇总到 `progressDivergences` 提示用户。
+3. **PDF 笔划级合并**：
+   - 按文档内容版本与页码组织 `pdf_drawing`（`js/sync-v3/ink.js`），基于有序事件图进行跨设备笔划并集与擦除合并；大笔划载荷存入内容寻址分块 `assets/`。
+4. **双语译文段落级合并**：
+   - 校验源文本哈希、模型版本与提示词兼容性，按人工修订与机器译文通道分别保留并发分支。
 
 ---
 
@@ -199,7 +181,7 @@ WebDAV Root/
 
 ## 六、总结对照表
 
-| 有效信息分类 | 历史状态 | 现行规范 (v2/v4) | 保证效果 |
+| 有效信息分类 | 历史状态 | 现行规范 (`ll4` + Schema v4) | 保证效果 |
 | :--- | :--- | :--- | :--- |
 | **每日读书具体书目** | 仅存 bookId，删书/跨设备显示“未知书籍” | 会话中冗余记录 `bookTitle` 与 `bookAuthor` | 跨设备或删书后，日历与明细依然 100% 正确显示书名与作者 |
 | **图书元数据** | 部分漏同步自定义书名、作者、收藏标志 | 覆盖 `customTitle`, `customAuthor`, `isFavorite`, `rating` 等 | 多端元数据完全同步，备份恢复不丢收藏 |

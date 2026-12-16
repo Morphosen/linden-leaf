@@ -65,6 +65,7 @@ export class ImportQueue {
         this.onBookSaved = options.onBookSaved || (() => {})
         this.onProgress = options.onProgress || (() => {})
         this.onJobChange = options.onJobChange || (() => {})
+        this.onBatchStart = options.onBatchStart || (() => {})
         this.onBatchComplete = options.onBatchComplete || (() => {})
 
         this.jobs = new Map() // jobId -> Job
@@ -108,8 +109,14 @@ export class ImportQueue {
      */
     enqueue(items) {
         if (!items || !items.length) return []
+        // Every entry point (picker, drop, OPDS, OS file association) starts
+        // the same batch. Concurrent additions keep the user's current view.
+        const { queued, running, cancelling } = this.getSummary()
+        if (!queued && !running && !cancelling) {
+            this.clearCompleted({ discardUnavailable: true })
+            this.onBatchStart(items.length)
+        }
         this._batchCompletedFired = false
-        this._batchId = (this._batchId || 0) + 1
         const jobIds = []
 
         for (const item of items) {
@@ -150,10 +157,11 @@ export class ImportQueue {
     enqueueAndWait(items) {
         const ids = this.enqueue(items)
         if (!ids || ids.length === 0) return Promise.resolve([])
+        // The visible task list can be cleared while another file is still running.
+        const finishedJobs = ids.map(id => this.jobs.get(id))
         return new Promise(resolve => {
             const check = () => {
-                const finishedJobs = ids.map(id => this.jobs.get(id)).filter(Boolean)
-                const allFinished = finishedJobs.length === ids.length && finishedJobs.every(j => ['succeeded', 'failed', 'cancelled'].includes(j.status))
+                const allFinished = finishedJobs.every(j => ['succeeded', 'failed', 'cancelled'].includes(j.status))
                 if (allFinished) {
                     this._waitCallbacks = (this._waitCallbacks || []).filter(cb => cb !== check)
                     resolve(finishedJobs)
@@ -200,6 +208,12 @@ export class ImportQueue {
         }
     }
 
+    // Terminal jobs release browser files and buffers. Only a retained
+    // native path can be retried without another file picker.
+    canRetry(job) {
+        return job.status === 'failed' && job.errorType !== 'format' && Boolean(job.rawItem?.filePath)
+    }
+
     /**
      * Retry a failed or cancelled job safely without race conditions
      * @param {string} jobId
@@ -243,9 +257,10 @@ export class ImportQueue {
     /**
      * Purge completed and cancelled jobs to keep memory bounded and prevent resurrecting badges
      */
-    clearCompleted() {
+    clearCompleted({ includeFailed = false, discardUnavailable = false } = {}) {
         for (const [id, job] of this.jobs.entries()) {
-            if (job.status === 'succeeded' || job.status === 'cancelled') {
+            const discardFailure = job.status === 'failed' && (includeFailed || (discardUnavailable && !this.canRetry(job)))
+            if (job.status === 'succeeded' || job.status === 'cancelled' || discardFailure) {
                 this.jobs.delete(id)
             }
         }
@@ -280,13 +295,16 @@ export class ImportQueue {
      * Get active queue snapshot summary
      */
     getSummary() {
-        let queued = 0, running = 0, cancelling = 0, succeeded = 0, failed = 0, cancelled = 0
+        let queued = 0, running = 0, cancelling = 0, succeeded = 0, failed = 0, cancelled = 0, retryable = 0
         for (const job of this.jobs.values()) {
             if (job.status === 'queued') queued++
             else if (job.status === 'running') running++
             else if (job.status === 'cancelling') cancelling++
             else if (job.status === 'succeeded') succeeded++
-            else if (job.status === 'failed') failed++
+            else if (job.status === 'failed') {
+                failed++
+                if (this.canRetry(job)) retryable++
+            }
             else if (job.status === 'cancelled') cancelled++
         }
         const activeCovers = this._activeCoverCount + this._coverQueue.length
@@ -297,6 +315,7 @@ export class ImportQueue {
             cancelling,
             succeeded,
             failed,
+            retryable,
             cancelled,
             activeCovers,
             isIdle: queued === 0 && running === 0 && cancelling === 0 && activeCovers === 0
@@ -373,6 +392,7 @@ export class ImportQueue {
         let releaseCommit = null
         let savedBookId = null
         let parsedEpub = null
+        let zipLoader = null
         let isCommittedToDb = false
         const signal = job.abortController.signal
         const myToken = job.attemptToken || 0
@@ -399,7 +419,9 @@ export class ImportQueue {
             }
 
             if (!SUPPORTED_IMPORT_FORMATS.includes(ext)) {
-                throw new Error(t('importQueue.error.unsupportedFormat', { ext }))
+                job.errorType = 'format'
+                const formats = SUPPORTED_IMPORT_FORMATS.join(', ').toUpperCase()
+                throw new Error(t('importQueue.error.unsupportedFormat', { formats }))
             }
 
             // Phase 1: Reading file source
@@ -434,10 +456,14 @@ export class ImportQueue {
                     }
                 }
 
-                if (raw.receiveParsedEpub && ext === 'epub') {
+                const canStageEpub = ext === 'epub' &&
+                    platformBridge.isTauri &&
+                    typeof platformBridge.stageEpubSnapshot === 'function' &&
+                    (raw.receiveParsedEpub || platformBridge.isAndroid)
+                if (canStageEpub) {
                     try {
                         stageDescriptor = await platformBridge.stageEpubSnapshot(raw.filePath)
-                        if (stageDescriptor) {
+                        if (stageDescriptor?.path && stageDescriptor.size > 0) {
                             nativeSnapshotPath = stageDescriptor.path
                             fileObj = db.createLazySnapshotBlob(nativeSnapshotPath, stageDescriptor.size, 'application/epub+zip')
                         }
@@ -483,7 +509,7 @@ export class ImportQueue {
 
             const t0_parse = performance.now()
             let format = ext
-            if (ext === 'md') format = 'txt'
+            if (ext === 'markdown' || ext === 'mkd') format = 'md'
             else if (ext === 'azw' || ext === 'azw3') format = 'azw3'
 
 const formatLanguageMap = x => {
@@ -510,7 +536,7 @@ const formatContributor = contributor => {
 
             let initialCoverBlob = null
 
-            if (format === 'txt') {
+            if (format === 'txt' || format === 'md') {
                 const { readTxtMetadata, TXT_LAYOUT_VERSION } = await import('../foliate-js-main/txt.js')
                 metadata.txtLayoutVersion = TXT_LAYOUT_VERSION
                 metadata.language = 'und'
@@ -521,11 +547,12 @@ const formatContributor = contributor => {
                 }
             }
 
-            // For EPUB: read metadata and cover via zip loader & EPUB module
+            // For EPUB / CBZ: read metadata and cover via zip loader & EPUB module
             if (format === 'epub' || format === 'cbz') {
+                let loader = null
                 try {
                     const { makeZipLoader } = await import('../foliate-js-main/view.js')
-                    const loader = await makeZipLoader(fileObj)
+                    loader = await makeZipLoader(fileObj)
                     if (format === 'epub') {
                         const { EPUB } = await import('../foliate-js-main/epub.js')
                         const epub = new EPUB(loader)
@@ -537,6 +564,7 @@ const formatContributor = contributor => {
                             throw error
                         }
                         parsedEpub = epub
+                        zipLoader = loader
                         if (epub?.metadata) {
                             const bookTitle = formatLanguageMap(epub.metadata.title)
                             metadata.title = resolveBookTitle(bookTitle, fileName)
@@ -573,9 +601,12 @@ const formatContributor = contributor => {
                 } catch (metaErr) {
                     console.warn('[ImportQueue] Fast zip metadata extract warning:', metaErr)
                 } finally {
-                    if (parsedEpub && !raw.receiveParsedEpub) {
-                        parsedEpub.destroy()
+                    const keepForHandoff = Boolean(parsedEpub && raw.receiveParsedEpub)
+                    if (!keepForHandoff) {
+                        parsedEpub?.destroy?.()
                         parsedEpub = null
+                        loader?.destroy?.()
+                        zipLoader = null
                     }
                 }
             }
@@ -696,7 +727,7 @@ const formatContributor = contributor => {
                     title: metadata.title,
                     author: metadata.author,
                     language: metadata.language,
-                    ...(format === 'txt' ? { txtLayoutVersion: metadata.txtLayoutVersion } : {}),
+                    ...((format === 'txt' || format === 'md') ? { txtLayoutVersion: metadata.txtLayoutVersion } : {}),
                     format,
                     filename: fileName,
                     size: fileObj.size,
@@ -723,6 +754,7 @@ const formatContributor = contributor => {
             if (!reuseExisting && parsedEpub && raw.receiveParsedEpub) {
                 raw.receiveParsedEpub(parsedEpub, incomingHash)
                 parsedEpub = null
+                zipLoader = null
             }
             job.durationMs.save = Math.round(performance.now() - t0_save)
             job.bookId = savedBookId
@@ -775,7 +807,8 @@ const formatContributor = contributor => {
             this._notifyJobChange(job)
             this._notifyProgress()
         } finally {
-            parsedEpub?.destroy()
+            parsedEpub?.destroy?.()
+            zipLoader?.destroy?.()
             releaseCommit?.()
             this._releaseTerminalJobResources(job)
         }

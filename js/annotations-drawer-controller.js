@@ -14,7 +14,9 @@ import {
     matchesHighlightColorFilter
 } from './highlight-palette.js'
 import { EpubRangeEditor, validateEditedHighlightRange } from './epub-range-editor.js'
+import { commitPdfHighlightRangeEdit, setPdfRangeDragPopupVisibility } from './pdf-range-editor.js'
 import { acquireSyncLock } from './sync-v3/locks.js'
+import { enhanceMobileSelectionPopups, positionFloatingPopup, resetMobilePopupPage } from './mobile-selection-bar.js'
 
 const PEN_STYLE_STORAGE_KEY = 'linden_active_pen_style_v1'
 const PEN_COLOR_STORAGE_KEY = 'linden_active_pen_color_v1'
@@ -76,6 +78,7 @@ export class AnnotationsDrawerController {
             style: hl.style || 'highlight',
             hasNote: Boolean(trimmedNote),
             notePreview: trimmedNote.slice(0, 120),
+            text: hl?.text || '',
         }
     }
 
@@ -179,6 +182,7 @@ export class AnnotationsDrawerController {
     bindEvents() {
         if (this._bound) return
         this._bound = true;
+        enhanceMobileSelectionPopups(this);
         this.events.on(this.dom.btnToggleTOC, 'click', () => this.openDrawer('toc'));
         this.events.on(this.dom.btnToggleSearch, 'click', () => this.openDrawer('search'));
         this.events.on(this.dom.btnToggleNotes, 'click', () => this.openDrawer('notes'));
@@ -532,20 +536,8 @@ export class AnnotationsDrawerController {
         if (!popup) return
         this.app.cancelPendingReaderUIToggle()
         this._syncPenSelectorUi()
-        popup.style.display = 'flex'
-        popup.scrollLeft = 0 // Ensure primary tools (highlight colors, underline, note) are scrolled into view
-        const popupWidth = popup.offsetWidth || 280
-        const popupHeight = popup.offsetHeight || 44
-        let top = rect.top - popupHeight - 10
-        if (top < 10) top = rect.top + rect.height + 10
-        top = Math.max(10, Math.min(window.innerHeight - popupHeight - 10, top))
-        let left = rect.left + (rect.width / 2) - (popupWidth / 2)
-        const isMobile = window.innerWidth <= 768 || document.documentElement.classList.contains('is-mobile-viewport')
-        const sideMargin = isMobile ? 8 : 12
-        left = Math.max(sideMargin, Math.min(window.innerWidth - popupWidth - sideMargin, left))
-        
-        popup.style.top = `${top}px`
-        popup.style.left = `${left}px`
+        resetMobilePopupPage(popup, rect)
+        positionFloatingPopup(popup, rect, { fallbackWidth: 280, fallbackHeight: 48 })
         popup.classList.add('active')
 
         if (this.dom.btnPopupSearch) {
@@ -605,27 +597,19 @@ export class AnnotationsDrawerController {
         const popup = this.dom.highlightActionPopup
         if (!popup) return
         this.app.cancelPendingReaderUIToggle()
-        popup.style.display = 'flex'
-        const popupWidth = popup.offsetWidth || 220
-        const popupHeight = popup.offsetHeight || 44
-        let top = rect.top - popupHeight - 10
-        if (top < 10) top = rect.top + rect.height + 10
-        top = Math.max(10, Math.min(window.innerHeight - popupHeight - 10, top))
-        let left = rect.left + (rect.width / 2) - (popupWidth / 2)
-        const isMobile = window.innerWidth <= 768 || document.documentElement.classList.contains('is-mobile-viewport')
-        const sideMargin = isMobile ? 8 : 12
-        left = Math.max(sideMargin, Math.min(window.innerWidth - popupWidth - sideMargin, left))
-
-        popup.style.top = `${top}px`
-        popup.style.left = `${left}px`
+        resetMobilePopupPage(popup, rect)
+        positionFloatingPopup(popup, rect, { fallbackWidth: 260, fallbackHeight: 54 })
         popup.classList.add('active')
     }
 
     hideHighlightActionPopup() {
         this.rangeEditor?.hide?.({ commitPending: true })
+        this.app.pdfViewport?.endHighlightRangeEdit?.()
         if (this.dom.highlightActionPopup) {
             this.dom.highlightActionPopup.classList.remove('active')
             this.dom.highlightActionPopup.style.display = 'none'
+            this.dom.highlightActionPopup.style.opacity = ''
+            this.dom.highlightActionPopup.style.pointerEvents = ''
         }
         this.clickedHighlightInfo = null
     }
@@ -958,12 +942,14 @@ export class AnnotationsDrawerController {
         if (this.app.pdfViewport) {
             const allHls = await db.getHighlightsByBook(this.app.currentBookId)
             this.app.pdfViewport.setHighlights(allHls, this.app._currentSnapshot)
+            this.app.pdfViewport.refreshHighlightRangeEdit?.(hl)
         }
         if (!skipUndo) {
             this._pushUndoEntry({ type: 'restyle', before, after: { ...hl } })
         }
         if (this.clickedHighlightInfo) {
-            this.clickedHighlightInfo.value = `${hl.cfi}::${nextStyle}`
+            this.clickedHighlightInfo.value = hl.cfi ? `${hl.cfi}::${nextStyle}` : hl.id
+            this.clickedHighlightInfo.hl = hl
             this._syncHighlightActionUi(hl)
         }
         this.loadNotesList()
@@ -1020,6 +1006,9 @@ export class AnnotationsDrawerController {
         this.scheduleMarkdownSidecarSync(current.bookId || this.app.currentBookId)
         return true
     }
+
+    setPdfHighlightDragVisibility(dragging) { setPdfRangeDragPopupVisibility(this, dragging) }
+    updatePdfHighlightRange(payload, options) { return commitPdfHighlightRangeEdit(this, db, payload, options) }
 
     async updateHighlightNote(value, newNote, newColor = null, { editorToken = null, initialNote, initialColor } = {}) {
         const hl = await this.findHighlightByCFI(value)
@@ -1121,43 +1110,20 @@ export class AnnotationsDrawerController {
                         const tok = await db.openHighlightEditorToken(before.id, ['style'])
                         if (tok) {
                             await db.commitHighlightEditorToken(tok, {
-                                style: ['put', {
-                                    color: before.color || DEFAULT_HIGHLIGHT_COLOR,
-                                    style: before.style || 'highlight'
-                                }]
-                            }, {
-                                recordPatch: {
-                                    color: before.color,
-                                    style: before.style,
-                                    updatedAt: Date.now()
-                                }
-                            })
-                        } else {
-                            await db.saveHighlight(before)
-                        }
+                                style: ['put', { color: before.color || DEFAULT_HIGHLIGHT_COLOR, style: before.style || 'highlight' }]
+                            }, { recordPatch: { color: before.color, style: before.style, updatedAt: Date.now() } })
+                        } else await db.saveHighlight(before)
                     } else {
                         const tok = await db.openHighlightEditorToken(before.id, ['anchor'])
                         if (tok) {
                             await db.commitHighlightEditorToken(tok, {
                                 anchor: ['put', {
-                                    cfi: before.cfi || null,
-                                    text: before.text || '',
-                                    formatType: before.formatType || null,
-                                    pageIndex: before.pageIndex ?? null,
-                                    pdfTarget: before.pdfTarget || null,
-                                    chapterTitle: before.chapterTitle || '',
-                                    createdAt: before.createdAt || 0
+                                    cfi: before.cfi || null, text: before.text || '', formatType: before.formatType || null,
+                                    pageIndex: before.pageIndex ?? null, pdfTarget: before.pdfTarget || null,
+                                    chapterTitle: before.chapterTitle || '', createdAt: before.createdAt || 0
                                 }]
-                            }, {
-                                recordPatch: {
-                                    cfi: before.cfi,
-                                    text: before.text,
-                                    updatedAt: Date.now()
-                                }
-                            })
-                        } else {
-                            await db.saveHighlight(before)
-                        }
+                            }, { recordPatch: { cfi: before.cfi, text: before.text, pageIndex: before.pageIndex ?? null, pdfTarget: before.pdfTarget || null, updatedAt: Date.now() } })
+                        } else await db.saveHighlight(before)
                     }
                 } else {
                     await db.saveHighlight(before)

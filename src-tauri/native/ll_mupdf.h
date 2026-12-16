@@ -67,6 +67,7 @@ LL_API ll_doc *ll_open(const char *path, const char *password, char *error, size
 LL_API ll_doc *ll_open_with_options(const char *path, const char *password, char *error, size_t error_size,
                                    uint32_t max_store_mb, int parallel);
 LL_API void ll_close(ll_doc *doc);
+LL_API void ll_trim_memory(ll_doc *doc, int aggressive);
 LL_API int ll_page_count(ll_doc *doc);
 LL_API const char *ll_error(ll_doc *doc);
 /* Returns malloc-owned UTF-8 metadata, or NULL when the key is absent. */

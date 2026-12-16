@@ -1,18 +1,37 @@
 package com.lindenleaf.reader
 
 import android.app.Activity
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.net.Uri
+import android.net.http.SslError
 import android.os.Build
 import android.os.Bundle
+import android.os.Message
+import android.os.SystemClock
+import android.view.ViewGroup
 import android.view.inputmethod.InputMethodManager
+import android.webkit.ClientCertRequest
+import android.webkit.HttpAuthHandler
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.SafeBrowsingResponse
+import android.webkit.SslErrorHandler
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
+import androidx.annotation.RequiresApi
 import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.webkit.WebSettingsCompat
+import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import org.json.JSONArray
 import org.json.JSONObject
@@ -24,6 +43,12 @@ class MainActivity : TauriActivity() {
     companion object {
         const val REQUEST_CODE_PICK_BOOKS = 1002
         const val REQUEST_CODE_EXPORT_TEXT = 1005
+        private const val RENDERER_RECOVERY_WINDOW_MS = 60_000L
+        private const val RENDERER_RECOVERY_COOLDOWN_MS = 2_500L
+        private const val RENDERER_RECOVERY_MAX_ATTEMPTS = 3
+        private val rendererRecoveryLock = Any()
+        private val rendererCrashTimestamps = mutableListOf<Long>()
+        private var lastRendererRecoveryMs = 0L
         var pendingPickCallback: ((List<Map<String, String>>?) -> Unit)? = null
         var instance: MainActivity? = null
         var lastInsetsTop = 0f
@@ -35,25 +60,45 @@ class MainActivity : TauriActivity() {
 
     var currentWebView: WebView? = null
         private set
+    private var renderRecoveryScheduled = false
+    private var immersiveStatusBarHidden = false
+
+    fun setImmersiveStatusBar(hidden: Boolean) {
+        immersiveStatusBarHidden = hidden
+        runOnUiThread {
+            try {
+                val controller = WindowCompat.getInsetsController(window, window.decorView)
+                controller.systemBarsBehavior =
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                if (hidden) {
+                    controller.hide(WindowInsetsCompat.Type.statusBars())
+                } else {
+                    controller.show(WindowInsetsCompat.Type.statusBars())
+                }
+                ViewCompat.requestApplyInsets(window.decorView)
+            } catch (_: Throwable) {}
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         instance = this
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
 
-        // 1. Establish unified WindowInsets listener for system bars, camera cutouts, and IME keyboard
+        // 1. Establish unified WindowInsets listener for system bars, camera cutouts, gesture bar, and IME
         ViewCompat.setOnApplyWindowInsetsListener(window.decorView) { _, insets ->
             val density = resources.displayMetrics.density.let { if (it.isFinite() && it > 0f) it else 1f }
             val systemBars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
             val cutout = insets.getInsets(WindowInsetsCompat.Type.displayCutout())
+            val mandatoryGestures = insets.getInsets(WindowInsetsCompat.Type.mandatorySystemGestures())
             val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
             val imeVisible = insets.isVisible(WindowInsetsCompat.Type.ime())
 
-            // Per spec: system bars and cutout take max; IME is tracked separately to avoid double-padding
+            // Per spec: system bars, cutout, and mandatory gesture bar take max; IME is tracked separately
             val topCss = maxOf(0f, maxOf(systemBars.top, cutout.top) / density)
             val leftCss = maxOf(0f, maxOf(systemBars.left, cutout.left) / density)
             val rightCss = maxOf(0f, maxOf(systemBars.right, cutout.right) / density)
-            val bottomBarCss = maxOf(0f, maxOf(systemBars.bottom, cutout.bottom) / density)
+            val bottomBarCss = maxOf(0f, maxOf(systemBars.bottom, cutout.bottom, mandatoryGestures.bottom) / density)
             val rawImeCss = maxOf(0f, ime.bottom / density)
             val imeCss = if (imeVisible || rawImeCss > 50f) rawImeCss else 0f
 
@@ -118,11 +163,264 @@ class MainActivity : TauriActivity() {
             android.util.Log.w("MainActivity", "Failed configuring WebView dark mode settings", e)
         }
 
+        // Wrap Tauri's RustWebViewClient after WRY attaches it (queued FIFO ahead of loadUrlMainThread)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            webView.post {
+                installRenderProcessRecoveryClient(webView)
+            }
+        }
+
         // Apply cached insets immediately and request a fresh pass once the view attaches
         applyInsetsToWebView()
         window.decorView.post {
             ViewCompat.requestApplyInsets(window.decorView)
         }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.O)
+    private fun installRenderProcessRecoveryClient(webView: WebView) {
+        if (isFinishing || isDestroyed || currentWebView !== webView) return
+        try {
+            val delegate = WebViewCompat.getWebViewClient(webView)
+            if (delegate is RenderProcessRecoveryWebViewClient) return
+            webView.webViewClient = RenderProcessRecoveryWebViewClient(delegate)
+        } catch (e: Exception) {
+            android.util.Log.w("MainActivity", "Failed installing WebView render process recovery client", e)
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.O)
+    private fun handleRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+        val didCrash = detail?.didCrash() ?: false
+        val priority = detail?.rendererPriorityAtExit() ?: -1
+        android.util.Log.w(
+            "MainActivity",
+            "WebView render process gone (didCrash=$didCrash, rendererPriorityAtExit=$priority)"
+        )
+        if (renderRecoveryScheduled) {
+            return true
+        }
+        val now = SystemClock.elapsedRealtime()
+        var recentAttempts = 0
+        val allowRecovery = synchronized(rendererRecoveryLock) {
+            rendererCrashTimestamps.removeAll { now - it > RENDERER_RECOVERY_WINDOW_MS }
+            recentAttempts = rendererCrashTimestamps.size
+            val withinCooldown = lastRendererRecoveryMs > 0L && (now - lastRendererRecoveryMs) < RENDERER_RECOVERY_COOLDOWN_MS
+            if (withinCooldown || recentAttempts >= RENDERER_RECOVERY_MAX_ATTEMPTS) {
+                false
+            } else {
+                rendererCrashTimestamps.add(now)
+                lastRendererRecoveryMs = now
+                true
+            }
+        }
+        if (!allowRecovery) {
+            android.util.Log.e(
+                "MainActivity",
+                "Suppressing WebView renderer recovery to avoid crash loop (recentAttempts=$recentAttempts)"
+            )
+            return false
+        }
+        renderRecoveryScheduled = true
+        val deadView = view ?: currentWebView
+        if (currentWebView === deadView) {
+            currentWebView = null
+        }
+        if (deadView != null) {
+            try {
+                (deadView.parent as? ViewGroup)?.removeView(deadView)
+            } catch (e: Exception) {
+                android.util.Log.w("MainActivity", "Failed detaching crashed WebView", e)
+            }
+            try {
+                deadView.destroy()
+            } catch (e: Exception) {
+                android.util.Log.w("MainActivity", "Failed destroying crashed WebView", e)
+            }
+        }
+        window.decorView.post {
+            if (!isFinishing && !isDestroyed) {
+                try {
+                    recreate()
+                } catch (e: Exception) {
+                    android.util.Log.e("MainActivity", "Failed recreating MainActivity after WebView crash", e)
+                    finish()
+                }
+            }
+        }
+        return true
+    }
+
+    @RequiresApi(Build.VERSION_CODES.O)
+    private inner class RenderProcessRecoveryWebViewClient(
+        private val delegate: WebViewClient
+    ) : WebViewClient() {
+
+        override fun shouldInterceptRequest(
+            view: WebView?,
+            request: WebResourceRequest?
+        ): WebResourceResponse? {
+            if (view == null || request == null) return null
+            return delegate.shouldInterceptRequest(view, request)
+        }
+
+        @Suppress("DEPRECATION")
+        override fun shouldInterceptRequest(
+            view: WebView?,
+            url: String?
+        ): WebResourceResponse? {
+            if (view == null || url == null) return null
+            return delegate.shouldInterceptRequest(view, url)
+        }
+
+        override fun shouldOverrideUrlLoading(
+            view: WebView?,
+            request: WebResourceRequest?
+        ): Boolean {
+            if (view == null || request == null) return false
+            return delegate.shouldOverrideUrlLoading(view, request)
+        }
+
+        @Suppress("DEPRECATION")
+        override fun shouldOverrideUrlLoading(
+            view: WebView?,
+            url: String?
+        ): Boolean {
+            if (view == null || url == null) return false
+            return delegate.shouldOverrideUrlLoading(view, url)
+        }
+
+        override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+            if (view != null) {
+                delegate.onPageStarted(view, url ?: "", favicon)
+            }
+        }
+
+        override fun onPageFinished(view: WebView?, url: String?) {
+            if (view != null) {
+                delegate.onPageFinished(view, url ?: "")
+            }
+            applyInsetsToWebView()
+        }
+
+        override fun onLoadResource(view: WebView?, url: String?) {
+            delegate.onLoadResource(view, url)
+        }
+
+        override fun onPageCommitVisible(view: WebView?, url: String?) {
+            delegate.onPageCommitVisible(view, url)
+        }
+
+        override fun onReceivedError(
+            view: WebView?,
+            request: WebResourceRequest?,
+            error: WebResourceError?
+        ) {
+            if (view != null && request != null && error != null) {
+                delegate.onReceivedError(view, request, error)
+            }
+        }
+
+        @Suppress("DEPRECATION")
+        override fun onReceivedError(
+            view: WebView?,
+            errorCode: Int,
+            description: String?,
+            failingUrl: String?
+        ) {
+            delegate.onReceivedError(view, errorCode, description, failingUrl)
+        }
+
+        override fun onReceivedHttpError(
+            view: WebView?,
+            request: WebResourceRequest?,
+            errorResponse: WebResourceResponse?
+        ) {
+            delegate.onReceivedHttpError(view, request, errorResponse)
+        }
+
+        override fun onReceivedSslError(
+            view: WebView?,
+            handler: SslErrorHandler?,
+            error: SslError?
+        ) {
+            delegate.onReceivedSslError(view, handler, error)
+        }
+
+        override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+            delegate.doUpdateVisitedHistory(view, url, isReload)
+        }
+
+        override fun onScaleChanged(view: WebView?, oldScale: Float, newScale: Float) {
+            delegate.onScaleChanged(view, oldScale, newScale)
+        }
+
+        override fun onFormResubmission(view: WebView?, dontResend: Message?, resend: Message?) {
+            delegate.onFormResubmission(view, dontResend, resend)
+        }
+
+        override fun onReceivedHttpAuthRequest(
+            view: WebView?,
+            handler: HttpAuthHandler?,
+            host: String?,
+            realm: String?
+        ) {
+            delegate.onReceivedHttpAuthRequest(view, handler, host, realm)
+        }
+
+        override fun onReceivedClientCertRequest(view: WebView?, request: ClientCertRequest?) {
+            delegate.onReceivedClientCertRequest(view, request)
+        }
+
+        @RequiresApi(Build.VERSION_CODES.O_MR1)
+        override fun onSafeBrowsingHit(
+            view: WebView?,
+            request: WebResourceRequest?,
+            threatType: Int,
+            callback: SafeBrowsingResponse?
+        ) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                delegate.onSafeBrowsingHit(view, request, threatType, callback)
+            }
+        }
+
+        override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+            return handleRenderProcessGone(view, detail)
+        }
+    }
+
+    private fun dispatchMemoryPressure(level: Int, severity: String) {
+        val wv = currentWebView ?: return
+        val js = "window.dispatchEvent(new CustomEvent('linden:memory-pressure', { detail: { level: $level, severity: '$severity' } }));"
+        wv.post {
+            try {
+                wv.evaluateJavascript(js, null)
+            } catch (e: Exception) {
+                android.util.Log.w("MainActivity", "Failed dispatching memory pressure event", e)
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        val severity = when (level) {
+            ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> "background"
+            ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE,
+            ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> "moderate"
+            ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL,
+            ComponentCallbacks2.TRIM_MEMORY_BACKGROUND,
+            ComponentCallbacks2.TRIM_MEMORY_MODERATE,
+            ComponentCallbacks2.TRIM_MEMORY_COMPLETE -> "critical"
+            else -> if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) "critical" else "moderate"
+        }
+        dispatchMemoryPressure(level, severity)
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onLowMemory() {
+        super.onLowMemory()
+        dispatchMemoryPressure(ComponentCallbacks2.TRIM_MEMORY_COMPLETE, "critical")
     }
 
     private fun fmtCssPx(value: Float): String =
@@ -153,10 +451,6 @@ class MainActivity : TauriActivity() {
                 doc.style.setProperty('--safe-area-inset-bottom', '$bottomPx');
                 doc.style.setProperty('--safe-area-inset-left', '$leftPx');
                 doc.style.setProperty('--safe-area-inset-right', '$rightPx');
-                doc.style.setProperty('--safe-top', '$topPx');
-                doc.style.setProperty('--safe-bottom', '$bottomPx');
-                doc.style.setProperty('--safe-left', '$leftPx');
-                doc.style.setProperty('--safe-right', '$rightPx');
                 doc.style.setProperty('--ime-inset-bottom', '$imePx');
                 doc.style.setProperty('--ime-bottom', '$imePx');
                 doc.style.setProperty('--viewport-keyboard-offset', '$imePx');
@@ -185,6 +479,9 @@ class MainActivity : TauriActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (immersiveStatusBarHidden) {
+            setImmersiveStatusBar(true)
+        }
         window.decorView.post {
             ViewCompat.requestApplyInsets(window.decorView)
         }

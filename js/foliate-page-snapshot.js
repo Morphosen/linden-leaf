@@ -1,16 +1,13 @@
+import { recordTurnCost } from './curl-session.js'
+import { curlRaster } from './curl-geometry.js'
+
 // Optional page textures for the existing curl renderer. The browser paints the
 // actual laid-out XHTML/CSS; no text measurement/reconstruction or navigation.
 const XHTML = 'http://www.w3.org/1999/xhtml'
 const SVG = 'http://www.w3.org/2000/svg'
-const LOW_MEMORY_TEXTURE_PIXELS = 2 * 1024 * 1024
-const HIGH_MEMORY_TEXTURE_PIXELS = 6_000_000
-const isLowMemoryDevice = () => {
-    const mem = globalThis.navigator?.deviceMemory
-    return typeof mem === 'number' && Number.isFinite(mem) && mem > 0 && mem <= 2
-}
-const hasHighTextureBudget = () => !isLowMemoryDevice()
 let snapshotVersion = 0
-const MAX_RESOURCE_BYTES = 8 * 1024 * 1024
+const MAX_RESOURCE_BYTES = 12 * 1024 * 1024
+const _cachedAppResourceDataUrls = new Map()
 const TRANSIENT_ATTR_RE = /^(?:aria-|data-tts|data-speaking|data-reading|data-search|data-highlight-pulse|tabindex$)/i
 const RENDERER_LAYOUT_ATTRS = new Set(['flow', 'dir', 'style', 'class', 'gap', 'margin', 'max-inline-size', 'max-block-size', 'max-column-count'])
 
@@ -69,6 +66,7 @@ async function serializeDocument(doc, signal) {
         const url = new URL(raw, base)
         if (url.protocol !== 'blob:' && (!['http:', 'https:'].includes(url.protocol) || url.origin !== win.location.origin))
             throw new Error('External page resource needs live DOM')
+        if (_cachedAppResourceDataUrls.has(url.href)) return _cachedAppResourceDataUrls.get(url.href)
         if (!resources.has(url.href)) resources.set(url.href, (async () => {
             const response = await fetch(url, { signal, credentials: 'same-origin' })
             if (!response.ok) throw new Error('Page resource unavailable')
@@ -77,17 +75,22 @@ async function serializeDocument(doc, signal) {
             if (bytes > MAX_RESOURCE_BYTES) throw new Error('Page resources exceed snapshot budget')
             return new Promise((resolve, reject) => {
                 const reader = new FileReader()
-                reader.onload = () => resolve(reader.result)
+                reader.onload = () => {
+                    if (url.pathname.includes('/assets/fonts/') && _cachedAppResourceDataUrls.size < 16) {
+                        _cachedAppResourceDataUrls.set(url.href, reader.result)
+                    }
+                    resolve(reader.result)
+                }
                 reader.onerror = () => reject(reader.error)
                 reader.readAsDataURL(blob)
             })
         })())
         return resources.get(url.href)
     }
+    const rootSize = parseFloat(win.getComputedStyle(root).fontSize) || 16
     const css = async (source, base) => {
         // rem and viewport units in an SVG image refer to its outer SVG, not
         // the embedded HTML document. Keep the reader's original reference size.
-        const rootSize = parseFloat(win.getComputedStyle(root).fontSize) || 16
         const urls = []
         // Keep URI payloads out of CSS unit/selector substitutions (including
         // an EPUB that already embeds a font as a base64 data URI).
@@ -103,11 +106,11 @@ async function serializeDocument(doc, signal) {
             return `${Number(n) * factor}px`
         })
         if (/^@font-face\b/.test(source)) {
-            // An SVG image has its own font loading timeline. Its first raster still needs visible glyphs.
+            // An SVG has its own font set. Never explicitly request a fallback first paint.
             const fontDisplay = /font-display\s*:[^;}]+/g
             text = fontDisplay.test(text)
-                ? text.replace(fontDisplay, 'font-display: swap')
-                : text.replace(/}\s*$/, '; font-display: swap; }')
+                ? text.replace(fontDisplay, 'font-display: block')
+                : text.replace(/}\s*$/, '; font-display: block; }')
         }
         for (let i = 0; i < urls.length; i++) {
             const value = await dataUrl(urls[i], base)
@@ -171,6 +174,13 @@ async function serializeDocument(doc, signal) {
     // faces are not in the chapter stylesheets, so serialize their CSS sources
     // too, limited to families/weights actually used by this document.
     const appFonts = []
+    const serif = 'Noto Serif SC'
+    // Bundled Chinese faces are upright, with synthetic italics. Match CSS
+    // fallback for intermediate weights instead of silently dropping a face.
+    const serifWeights = new Set((fontUses.get(serif) || []).map(({ weight }) =>
+        weight <= 400 ? 400 : weight <= 500 ? 500 : weight <= 600 ? 600 : 700))
+    const probeWeight = serifWeights.size && /[\u3400-\u9fff]/.test(doc.body?.textContent || '')
+        ? serifWeights.values().next().value : null
     const collectFonts = async (list, base) => {
         for (const rule of list) {
             if (rule.type === 5) {
@@ -179,7 +189,8 @@ async function serializeDocument(doc, signal) {
                 const weights = (rule.style.getPropertyValue('font-weight') || '400').split(/\s+/).map(Number)
                 const min = weights[0] || 400, max = weights[1] || min
                 const style = rule.style.getPropertyValue('font-style') || 'normal'
-                if (uses?.some(u => u.weight >= min && u.weight <= max && u.style === style))
+                if (family === serif ? serifWeights.has(min) :
+                    uses?.some(u => u.weight >= min && u.weight <= max && u.style === style))
                     appFonts.push(await css(rule.cssText, base))
             } else if (rule.type === 3) await collectFonts(rule.styleSheet.cssRules, rule.href)
             else if (rule.cssRules) await collectFonts(rule.cssRules, base)
@@ -205,23 +216,65 @@ async function serializeDocument(doc, signal) {
     clone.style.setProperty('overflow', 'visible', 'important')
     clone.setAttribute('xmlns', XHTML)
     check(signal)
-    return new XMLSerializer().serializeToString(clone)
+    return { encodedXhtml: encodeURIComponent(new XMLSerializer().serializeToString(clone)), probeWeight }
 }
 
-async function paintPage(context, encodedXhtml, signal) {
+// The iframe and the decoded SVG have independent font lifetimes. Draw the
+// same ideograph twice outside the page. Identical ink means fallback and
+// an empty first cell means the font is still blocked. Neither can be cached.
+class SnapshotFontError extends Error {}
+const cell = 48
+function appendFontProbe(svg, weight, width, height, pixels) {
+    const strip = svg.ownerDocument.createElementNS(SVG, 'svg')
+    strip.setAttribute('y', height)
+    const paper = svg.ownerDocument.createElementNS(SVG, 'rect')
+    paper.setAttribute('width', 2 * cell)
+    paper.setAttribute('height', cell)
+    paper.setAttribute('fill', 'white')
+    strip.append(paper)
+    strip.setAttribute('width', width)
+    strip.setAttribute('height', cell * width / pixels)
+    strip.setAttribute('viewBox', '0 0 ' + pixels + ' ' + cell)
+    strip.setAttribute('preserveAspectRatio', 'none')
+    for (const x of [0, cell]) {
+        const glyph = svg.ownerDocument.createElementNS(SVG, 'text')
+        glyph.setAttribute('x', x + 4)
+        glyph.setAttribute('y', 37)
+        glyph.style.cssText = 'font: ' + weight + ' 34px ' + (x ? 'sans-serif' : '"Noto Serif SC", sans-serif') + ' !important;fill:black'
+        glyph.textContent = '永'
+        strip.append(glyph)
+    }
+    svg.append(strip)
+}
+
+function hasSerifInk(img, top) {
+    const sample = document.createElement('canvas')
+    sample.width = 2 * cell
+    sample.height = cell
+    const ctx = sample.getContext('2d', { willReadFrequently: true })
+    ctx.drawImage(img, 0, top, sample.width, cell, 0, 0, sample.width, cell)
+    const pixels = ctx.getImageData(0, 0, sample.width, cell).data
+    let ink = 0, difference = 0
+    for (let y = 0; y < cell; y++) {
+        for (let x = 0; x < cell; x++) {
+            const i = 4 * (y * sample.width + x)
+            ink += 255 - pixels[i]
+            difference += Math.abs(pixels[i] - pixels[i + 4 * cell])
+        }
+    }
+    return ink > 2550 && difference > 2550
+}
+
+async function paintPage(context, { encodedXhtml, probeWeight }, signal) {
     const { width, height, frame, offsetX, background, overlay } = context
-    const highMemory = hasHighTextureBudget()
-    const pixelLimit = highMemory ? HIGH_MEMORY_TEXTURE_PIXELS : LOW_MEMORY_TEXTURE_PIXELS
-    const nativeDpr = (typeof devicePixelRatio === 'number' && devicePixelRatio > 0) ? devicePixelRatio : 1
-    const maxDpr = highMemory ? Math.min(nativeDpr, 3) : Math.min(nativeDpr, 2)
-    const ratio = Math.min(maxDpr, Math.sqrt(pixelLimit / Math.max(1, width * height)))
-    const pixelWidth = Math.max(1, Math.round(width * ratio))
-    const pixelHeight = Math.max(1, Math.round(height * ratio))
+    const { pixelWidth, pixelHeight, dpr: ratio } = curlRaster(width, height)
     const doc = document.implementation.createDocument(SVG, 'svg')
     const svg = doc.documentElement
     svg.setAttribute('width', pixelWidth)
-    svg.setAttribute('height', pixelHeight)
-    svg.setAttribute('viewBox', ['0', '0', width, height].join(' '))
+    const extra = probeWeight ? cell : 0
+    svg.setAttribute('height', pixelHeight + extra)
+    svg.setAttribute('preserveAspectRatio', 'none')
+    svg.setAttribute('viewBox', ['0', '0', width, height + extra * height / pixelHeight].join(' '))
     const bg = doc.createElementNS(SVG, 'rect')
     bg.setAttribute('width', '100%'); bg.setAttribute('height', '100%')
     bg.setAttribute('fill', background)
@@ -243,6 +296,7 @@ async function paintPage(context, encodedXhtml, signal) {
         layer.removeAttribute('style')
         svg.append(layer)
     }
+    if (probeWeight) appendFontProbe(svg, probeWeight, width, height, pixelWidth)
     // Only the viewport and annotation wrapper change between columns.
     const source = new XMLSerializer().serializeToString(svg)
     const marker = '<!--folio-page-xhtml-->'
@@ -252,11 +306,16 @@ async function paintPage(context, encodedXhtml, signal) {
     const img = await loadImage('data:image/svg+xml;charset=utf-8,' + prefix + encodedXhtml + suffix, signal)
     try {
         check(signal)
+        if (probeWeight && !hasSerifInk(img, pixelHeight)) {
+            // Some WebViews resolve decode() before the embedded font paints.
+            await waitFor(new Promise(resolve => requestAnimationFrame(resolve)), signal)
+            if (!hasSerifInk(img, pixelHeight)) throw new SnapshotFontError('Page snapshot serif unavailable')
+        }
         const canvas = document.createElement('canvas')
         canvas.width = pixelWidth
         canvas.height = pixelHeight
         const ctx = canvas.getContext('2d')
-        ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
+        ctx.drawImage(img, 0, 0)
         return { canvas, width, height, bgColor: background, textureDpr: ratio,
             pageIndex: context.page, visualVersion: ++snapshotVersion, closeBitmapOnUpload: false }
     } finally {
@@ -285,7 +344,14 @@ export class FoliatePageSnapshots {
                 this.invalidate()
                 return
             }
+            if (this._overlayEl && records.every(r => r.target === this._overlayEl || this._overlayEl.contains(r.target))) {
+                this.invalidateOverlayPages()
+                return
+            }
             const needsInvalidate = records.some(record => {
+                if (this._overlayEl && (record.target === this._overlayEl || this._overlayEl.contains(record.target))) {
+                    return false
+                }
                 if (record.target === this.renderer) {
                     return record.type !== 'attributes' || RENDERER_LAYOUT_ATTRS.has(record.attributeName)
                 }
@@ -315,9 +381,9 @@ export class FoliatePageSnapshots {
         this.refresh()
     }
 
-    refresh(delay = 100) {
+    refresh(delay = 40) {
         clearTimeout(this.timer)
-        if (!this.events.signal.aborted && !document.hidden) this.timer = setTimeout(() => this.prepare(), delay)
+        if (!this.needsLiveText && !this.events.signal.aborted && !document.hidden) this.timer = setTimeout(() => this.prepare(), delay)
     }
 
     prepareTurn(direction) {
@@ -332,23 +398,45 @@ export class FoliatePageSnapshots {
         this.refresh(0)
     }
 
+    clearCachedCanvases() {
+        for (const { canvas } of this.cache.values()) canvas.width = canvas.height = 0
+        this.cache.clear()
+    }
+
+    clearPages() {
+        this.source = null
+        this.clearCachedCanvases()
+    }
+
+    invalidateOverlayPages() {
+        // Annotation SVG changes do not alter chapter XHTML, CSS, or embedded fonts.
+        // Keep the serialized source and only re-rasterize affected page canvases.
+        this.controller?.abort()
+        this.controller = null
+        this.preparation = null
+        this.refreshAfterPreparation = false
+        this.clearCachedCanvases()
+        this.refresh(0)
+    }
+
     invalidate() {
         this.controller?.abort()
         this.controller = null
         this.preparation = null
         this.refreshAfterPreparation = false
         this.turnOffset = 0
-        this.source = null
+        this._overlayEl = null
+        this.clearPages()
+        this.needsLiveText = false
         this.observer.disconnect()
         this.documentEvents?.abort()
-        for (const value of this.cache.values()) value.canvas.width = value.canvas.height = 0
-        this.cache.clear()
         this.refresh()
     }
 
     get(direction) {
         const source = this.source
         if (!source || this.renderer.isNavBusy?.() || this.renderer.getContents?.()[0]?.doc !== source.doc) return null
+        if (source.density !== globalThis.devicePixelRatio) return null
         const visual = direction === 'next' ? 1 : direction === 'prev' ? -1 : 0
         const page = this.renderer.page + (source.direction === 'rtl' ? -visual : visual)
         return this.cache.get(page) || null
@@ -382,14 +470,15 @@ export class FoliatePageSnapshots {
     }
 
     async buildSnapshots(onlyCurrent) {
-        if (this.events.signal.aborted || document.hidden || this.renderer.isNavBusy?.()) return
+        if (this.needsLiveText || this.events.signal.aborted || document.hidden || this.renderer.isNavBusy?.()) return
         if (!onlyCurrent && !this.canPrepare()) {
             this.refresh()
             return
         }
         const context = this.renderer.getPageSnapshotContext?.('current', this.viewport)
         if (!context) return
-        const layout = JSON.stringify([context.width, context.height, context.frame.width, context.frame.height,
+        const density = globalThis.devicePixelRatio
+        const layout = JSON.stringify([density, context.width, context.height, context.frame.width, context.frame.height,
             context.frame.y, context.background, context.direction])
         const source = this.source
         if (source && (source.doc !== context.doc || source.layout !== layout)) {
@@ -406,33 +495,25 @@ export class FoliatePageSnapshots {
                 check(signal)
                 const xhtml = await serializeDocument(context.doc, signal)
                 check(signal)
-                this.source = { doc: context.doc, direction: context.direction, layout, encodedXhtml: encodeURIComponent(xhtml) }
+                this.source = { density, doc: context.doc, direction: context.direction, layout, ...xhtml }
             }
             const prepared = this.source
             const movement = context.page - (prepared.page ?? context.page)
             if (movement) prepared.visualDirection = Math.sign(movement) * (context.direction === 'rtl' ? -1 : 1)
             prepared.page = context.page
             const forward = this.turnOffset || prepared.visualDirection || (context.direction === 'rtl' ? -1 : 1)
-            const offsets = onlyCurrent ? [0]
-                : hasHighTextureBudget() ? [0, forward, -forward, 2 * forward] : [0, forward, -forward]
+            const { pages: capacity } = curlRaster(context.width, context.height)
+            const offsets = onlyCurrent ? [0] : [0, forward, -forward, 2 * forward]
             const wanted = offsets.map(offset => ({
                 offset, page: this.renderer.getPageSnapshotContext(offset, this.viewport)
-            })).filter(({ page }) => page?.doc === context.doc)
+            })).filter(({ page }) => page?.doc === context.doc).slice(0, capacity)
             const pages = new Set(wanted.map(({ page }) => page.page))
             for (const [key, value] of this.cache) {
-                if (onlyCurrent || pages.has(key)) continue
+                if (pages.has(key) || (onlyCurrent && this.cache.size < capacity)) continue
                 value.canvas.width = value.canvas.height = 0
                 this.cache.delete(key)
             }
 
-            let notified = false
-            const notifyPair = () => {
-                if (!notified && this.get('current') && (this.get('next') || this.get('prev'))) {
-                    notified = true
-                    this.onPrepared()
-                }
-            }
-            notifyPair()
             for (const { offset, page } of wanted) {
                 if (this.cache.has(page.page)) continue
                 if (!onlyCurrent && !this.canPrepare()) {
@@ -440,17 +521,27 @@ export class FoliatePageSnapshots {
                     break
                 }
                 if (this.turnOffset && offset && offset !== this.turnOffset) continue
-                const snapshot = await paintPage(page, prepared.encodedXhtml, signal)
-                if (signal.aborted) {
+                const started = performance.now()
+                const snapshot = await paintPage(page, prepared, signal)
+                if (signal.aborted || this.source !== prepared) {
                     snapshot.canvas.width = snapshot.canvas.height = 0
                     break
                 }
                 this.cache.set(page.page, snapshot)
-                notifyPair()
+                recordTurnCost('raster', started)
+                if (this.get('current') && (!offset || Math.abs(offset) === 1)) this.onPrepared()
             }
             if (!signal.aborted) this.lastError = null
         } catch (error) {
-            if (!signal.aborted && this.controller === controller) this.lastError = error.message
+            if (!signal.aborted && this.controller === controller) {
+                this.lastError = error.message
+                // Keep navigation in the live reader until a font/layout event or
+                // the next chapter invalidates this source. No per-swipe retry.
+                if (error instanceof SnapshotFontError) {
+                    this.needsLiveText = true
+                    this.clearPages()
+                }
+            }
         } finally {
             clearTimeout(timeout)
             if (this.controller === controller) {
@@ -461,11 +552,13 @@ export class FoliatePageSnapshots {
     }
 
     observe(context) {
+        this._overlayEl = context.overlay?.element || null
         this.observer.observe(context.doc.documentElement, { subtree: true, childList: true, attributes: true, attributeOldValue: true, characterData: true })
-        if (context.overlay?.element) this.observer.observe(context.overlay.element, { childList: true })
+        if (this._overlayEl) this.observer.observe(this._overlayEl, { childList: true, subtree: true })
         this.observer.observe(this.renderer, { attributes: true })
         this.documentEvents = new AbortController()
         context.doc.addEventListener('load', this.onChange, { capture: true, signal: this.documentEvents.signal })
+        context.doc.fonts?.addEventListener('loading', this.onChange, { signal: this.documentEvents.signal })
         context.doc.fonts?.addEventListener('loadingdone', this.onChange, { signal: this.documentEvents.signal })
     }
 

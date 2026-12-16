@@ -270,6 +270,68 @@ export class OcrService {
         this._onnxExecutionProvider = null
         this._onnxMsgSeq = 0
         this._onnxPending = new Map()
+        this._idleTimer = null
+        this._activeRecognitions = 0
+        this._isBatchRunning = false
+    }
+
+    _getIdleTimeoutMs() {
+        const profileMs = Number(globalThis.__LINDEN_MEMORY_PROFILE__?.ocrWorkerIdleMs)
+        return (Number.isFinite(profileMs) && profileMs > 0) ? profileMs : 45_000
+    }
+
+    _clearWorkerIdleTimer() {
+        if (this._idleTimer != null) {
+            clearTimeout(this._idleTimer)
+            this._idleTimer = null
+        }
+    }
+
+    _scheduleWorkerIdleTeardown(overrideMs = null) {
+        this._clearWorkerIdleTimer()
+        if (this._isBatchRunning || this._activeRecognitions > 0) return
+        if (!this._onnxWorker && !this._worker) return
+        const delay = (typeof overrideMs === 'number' && Number.isFinite(overrideMs) && overrideMs >= 0)
+            ? overrideMs
+            : this._getIdleTimeoutMs()
+        this._idleTimer = setTimeout(() => {
+            this._idleTimer = null
+            this.trimIdleWorkers('idle').catch(err => {
+                console.warn('[OCR] Idle worker teardown notice:', err)
+            })
+        }, delay)
+        this._idleTimer.unref?.()
+    }
+
+    async trimIdleWorkers(severity = 'moderate') {
+        this._clearWorkerIdleTimer()
+        if (this._isBatchRunning || this._activeRecognitions > 0) {
+            if (severity === 'critical' && this._activeAbortController?.signal?.aborted) {
+                await this.abort()
+                return true
+            }
+            return false
+        }
+        let trimmed = false
+        if (this._onnxWorker || this._onnxInitPromise) {
+            this._terminateOnnxWorker()
+            trimmed = true
+        }
+        if (this._worker) {
+            const w = this._worker
+            this._worker = null
+            this._workerInitializing = false
+            this._workerInitPromise = null
+            if (typeof w.terminate === 'function') {
+                try {
+                    await w.terminate()
+                } catch (err) {
+                    console.warn('[OCR] Worker terminate notice:', err)
+                }
+            }
+            trimmed = true
+        }
+        return trimmed
     }
 
     configure(opts = {}) {
@@ -319,6 +381,7 @@ export class OcrService {
      * Terminate active workers and cancel any running job
      */
     async abort() {
+        this._clearWorkerIdleTimer()
         this._abortEpoch++
         this._currentJobId++
         this._batchJobId++
@@ -502,46 +565,53 @@ export class OcrService {
     }
 
     async _recognizeCanvasWithOnnx(modelId, canvas, signal, opts = {}) {
-        const abortEpoch = this._abortEpoch
-        const worker = await this._ensureOnnxWorker(
-            modelId,
-            this._config.backend,
-            opts.onStageChange,
-            abortEpoch,
-            signal
-        )
-        if (signal?.aborted || abortEpoch !== this._abortEpoch) throw createCancelledError()
-
-        const scale = opts.scale || 1.0
-        const rotation = opts.rotation || 0
-        const originX = opts.originX || 0
-        const originY = opts.originY || 0
-        const direction = opts.direction || this._config.direction || 'auto'
-
-        const { rgbaBuffer, width, height } = extractRgbaForOnnx(canvas, rotation)
-        const activeSignal = signal || new AbortController().signal
-
-        const run = async () => {
-            if (activeSignal.aborted || abortEpoch !== this._abortEpoch) throw createCancelledError()
-            return await this._sendOnnxWorkerRpc(
-                worker,
-                'recognize',
-                { rgbaBuffer, width, height, direction, scale, originX, originY },
-                [rgbaBuffer],
-                activeSignal
+        this._clearWorkerIdleTimer()
+        this._activeRecognitions++
+        try {
+            const abortEpoch = this._abortEpoch
+            const worker = await this._ensureOnnxWorker(
+                modelId,
+                this._config.backend,
+                opts.onStageChange,
+                abortEpoch,
+                signal
             )
-        }
-        const next = this._recognizeChain.then(run, run)
-        this._recognizeChain = next.catch(() => {})
-        const res = await next
-        if (activeSignal.aborted || abortEpoch !== this._abortEpoch) throw createCancelledError()
-        return {
-            text: cleanOcrChineseSpaces(res?.text || ''),
-            spans: Array.isArray(res?.spans) ? res.spans : [],
-            direction: res?.direction || direction,
-            engine: res?.modelId || modelId,
-            executionProvider: res?.executionProvider || this._onnxExecutionProvider || 'wasm',
-            elapsedMs: res?.elapsedMs || 0
+            if (signal?.aborted || abortEpoch !== this._abortEpoch) throw createCancelledError()
+
+            const scale = opts.scale || 1.0
+            const rotation = opts.rotation || 0
+            const originX = opts.originX || 0
+            const originY = opts.originY || 0
+            const direction = opts.direction || this._config.direction || 'auto'
+
+            const { rgbaBuffer, width, height } = extractRgbaForOnnx(canvas, rotation)
+            const activeSignal = signal || new AbortController().signal
+
+            const run = async () => {
+                if (activeSignal.aborted || abortEpoch !== this._abortEpoch) throw createCancelledError()
+                return await this._sendOnnxWorkerRpc(
+                    worker,
+                    'recognize',
+                    { rgbaBuffer, width, height, direction, scale, originX, originY },
+                    [rgbaBuffer],
+                    activeSignal
+                )
+            }
+            const next = this._recognizeChain.then(run, run)
+            this._recognizeChain = next.catch(() => {})
+            const res = await next
+            if (activeSignal.aborted || abortEpoch !== this._abortEpoch) throw createCancelledError()
+            return {
+                text: cleanOcrChineseSpaces(res?.text || ''),
+                spans: Array.isArray(res?.spans) ? res.spans : [],
+                direction: res?.direction || direction,
+                engine: res?.modelId || modelId,
+                executionProvider: res?.executionProvider || this._onnxExecutionProvider || 'wasm',
+                elapsedMs: res?.elapsedMs || 0
+            }
+        } finally {
+            this._activeRecognitions = Math.max(0, this._activeRecognitions - 1)
+            this._scheduleWorkerIdleTeardown()
         }
     }
 
@@ -661,126 +731,133 @@ export class OcrService {
     }
 
     async _recognizeCanvasWithTesseract(canvas, signal = null, scaleOrOptions = 1.0) {
-        const abortEpoch = this._abortEpoch
-        const onStageChange = (scaleOrOptions && typeof scaleOrOptions === 'object') ? scaleOrOptions.onStageChange : null
-        const worker = await this._getWorker(onStageChange || null, abortEpoch, signal)
-        if (signal?.aborted || abortEpoch !== this._abortEpoch) throw createCancelledError()
-        const activeSignal = signal || new AbortController().signal
-        const ocrRes = await this._enqueueRecognize(worker, canvas, activeSignal)
-        if (activeSignal.aborted || abortEpoch !== this._abortEpoch) throw createCancelledError()
+        this._clearWorkerIdleTimer()
+        this._activeRecognitions++
+        try {
+            const abortEpoch = this._abortEpoch
+            const onStageChange = (scaleOrOptions && typeof scaleOrOptions === 'object') ? scaleOrOptions.onStageChange : null
+            const worker = await this._getWorker(onStageChange || null, abortEpoch, signal)
+            if (signal?.aborted || abortEpoch !== this._abortEpoch) throw createCancelledError()
+            const activeSignal = signal || new AbortController().signal
+            const ocrRes = await this._enqueueRecognize(worker, canvas, activeSignal)
+            if (activeSignal.aborted || abortEpoch !== this._abortEpoch) throw createCancelledError()
 
-        let scale = 1.0
-        let rotation = 0
-        let originX = 0
-        let originY = 0
-        if (typeof scaleOrOptions === 'number') {
-            scale = scaleOrOptions
-        } else if (scaleOrOptions && typeof scaleOrOptions === 'object') {
-            scale = scaleOrOptions.scale || 1.0
-            rotation = scaleOrOptions.rotation || 0
-            originX = scaleOrOptions.originX || 0
-            originY = scaleOrOptions.originY || 0
-        }
-        const safeScale = scale > 0 ? scale : 1.0
-
-        const mapPoint = (px, py) => {
-            let x = px / safeScale
-            let y = py / safeScale
-            if (rotation === 90) {
-                const ch = (canvas.height || 0) / safeScale
-                const nx = y
-                const ny = ch - x
-                x = nx
-                y = ny
-            } else if (rotation === 180) {
-                const cw = (canvas.width || 0) / safeScale
-                const ch = (canvas.height || 0) / safeScale
-                x = cw - x
-                y = ch - y
-            } else if (rotation === 270) {
-                const cw = (canvas.width || 0) / safeScale
-                const nx = cw - y
-                const ny = x
-                x = nx
-                y = ny
+            let scale = 1.0
+            let rotation = 0
+            let originX = 0
+            let originY = 0
+            if (typeof scaleOrOptions === 'number') {
+                scale = scaleOrOptions
+            } else if (scaleOrOptions && typeof scaleOrOptions === 'object') {
+                scale = scaleOrOptions.scale || 1.0
+                rotation = scaleOrOptions.rotation || 0
+                originX = scaleOrOptions.originX || 0
+                originY = scaleOrOptions.originY || 0
             }
-            return [x + originX, y + originY]
-        }
+            const safeScale = scale > 0 ? scale : 1.0
 
-        const mapBbox = (b) => {
-            const [x0, y0] = mapPoint(b.x0 ?? 0, b.y0 ?? 0)
-            const [x1, y1] = mapPoint(b.x1 ?? 0, b.y1 ?? 0)
-            return [Math.min(x0, x1), Math.min(y0, y1), Math.max(x0, x1), Math.max(y0, y1)]
-        }
+            const mapPoint = (px, py) => {
+                let x = px / safeScale
+                let y = py / safeScale
+                if (rotation === 90) {
+                    const ch = (canvas.height || 0) / safeScale
+                    const nx = y
+                    const ny = ch - x
+                    x = nx
+                    y = ny
+                } else if (rotation === 180) {
+                    const cw = (canvas.width || 0) / safeScale
+                    const ch = (canvas.height || 0) / safeScale
+                    x = cw - x
+                    y = ch - y
+                } else if (rotation === 270) {
+                    const cw = (canvas.width || 0) / safeScale
+                    const nx = cw - y
+                    const ny = x
+                    x = nx
+                    y = ny
+                }
+                return [x + originX, y + originY]
+            }
 
-        const spans = []
-        const lines = extractOcrLines(ocrRes?.data)
-        if (lines.length) {
-            lines.forEach((line, lineIdx) => {
-                if (line.words?.length) {
-                    line.words.forEach(w => {
-                        const text = w.text?.trim()
-                        if (!text) return
-                        if (Array.isArray(w.symbols) && w.symbols.length > 0) {
-                            for (const sym of w.symbols) {
-                                const st = sym.text?.trim()
-                                if (!st) continue
-                                const sb = sym.bbox || w.bbox || { x0: 0, y0: 0, x1: 0, y1: 0 }
+            const mapBbox = (b) => {
+                const [x0, y0] = mapPoint(b.x0 ?? 0, b.y0 ?? 0)
+                const [x1, y1] = mapPoint(b.x1 ?? 0, b.y1 ?? 0)
+                return [Math.min(x0, x1), Math.min(y0, y1), Math.max(x0, x1), Math.max(y0, y1)]
+            }
+
+            const spans = []
+            const lines = extractOcrLines(ocrRes?.data)
+            if (lines.length) {
+                lines.forEach((line, lineIdx) => {
+                    if (line.words?.length) {
+                        line.words.forEach(w => {
+                            const text = w.text?.trim()
+                            if (!text) return
+                            if (Array.isArray(w.symbols) && w.symbols.length > 0) {
+                                for (const sym of w.symbols) {
+                                    const st = sym.text?.trim()
+                                    if (!st) continue
+                                    const sb = sym.bbox || w.bbox || { x0: 0, y0: 0, x1: 0, y1: 0 }
+                                    spans.push({
+                                        text: st,
+                                        rect: mapBbox(sb),
+                                        line: lineIdx
+                                    })
+                                }
+                            } else {
+                                const b = w.bbox || { x0: 0, y0: 0, x1: 0, y1: 0 }
                                 spans.push({
-                                    text: st,
-                                    rect: mapBbox(sb),
+                                    text,
+                                    rect: mapBbox(b),
                                     line: lineIdx
                                 })
                             }
-                        } else {
-                            const b = w.bbox || { x0: 0, y0: 0, x1: 0, y1: 0 }
-                            spans.push({
-                                text,
-                                rect: mapBbox(b),
-                                line: lineIdx
-                            })
-                        }
-                    })
-                } else {
-                    const text = line.text?.trim()
+                        })
+                    } else {
+                        const text = line.text?.trim()
+                        if (!text) return
+                        const b = line.bbox || { x0: 0, y0: 0, x1: 0, y1: 0 }
+                        spans.push({
+                            text,
+                            rect: mapBbox(b),
+                            line: lineIdx
+                        })
+                    }
+                })
+            } else if (ocrRes?.data?.words?.length) {
+                ocrRes.data.words.forEach((word, wordIdx) => {
+                    const text = word.text?.trim()
                     if (!text) return
-                    const b = line.bbox || { x0: 0, y0: 0, x1: 0, y1: 0 }
+                    const b = word.bbox || { x0: 0, y0: 0, x1: 0, y1: 0 }
                     spans.push({
                         text,
                         rect: mapBbox(b),
-                        line: lineIdx
+                        line: wordIdx
                     })
-                }
-            })
-        } else if (ocrRes?.data?.words?.length) {
-            ocrRes.data.words.forEach((word, wordIdx) => {
-                const text = word.text?.trim()
-                if (!text) return
-                const b = word.bbox || { x0: 0, y0: 0, x1: 0, y1: 0 }
-                spans.push({
-                    text,
-                    rect: mapBbox(b),
-                    line: wordIdx
                 })
-            })
-        } else if (ocrRes?.data?.spans?.length) {
-            ocrRes.data.spans.forEach((s, idx) => {
-                const text = s.text?.trim()
-                if (!text) return
-                const r = s.rect || [0, 0, 0, 0]
-                const [x0, y0] = mapPoint(r[0], r[1])
-                const [x1, y1] = mapPoint(r[2], r[3])
-                spans.push({
-                    text,
-                    rect: [Math.min(x0, x1), Math.min(y0, y1), Math.max(x0, x1), Math.max(y0, y1)],
-                    line: s.line ?? idx
+            } else if (ocrRes?.data?.spans?.length) {
+                ocrRes.data.spans.forEach((s, idx) => {
+                    const text = s.text?.trim()
+                    if (!text) return
+                    const r = s.rect || [0, 0, 0, 0]
+                    const [x0, y0] = mapPoint(r[0], r[1])
+                    const [x1, y1] = mapPoint(r[2], r[3])
+                    spans.push({
+                        text,
+                        rect: [Math.min(x0, x1), Math.min(y0, y1), Math.max(x0, x1), Math.max(y0, y1)],
+                        line: s.line ?? idx
+                    })
                 })
-            })
-        }
+            }
 
-        const rawText = (ocrRes?.data?.text || spans.map(s => s.text).join('\n')).trim()
-        const text = cleanOcrChineseSpaces(rawText)
-        return { text, spans, engine: 'tesseract', executionProvider: 'wasm' }
+            const rawText = (ocrRes?.data?.text || spans.map(s => s.text).join('\n')).trim()
+            const text = cleanOcrChineseSpaces(rawText)
+            return { text, spans, engine: 'tesseract', executionProvider: 'wasm' }
+        } finally {
+            this._activeRecognitions = Math.max(0, this._activeRecognitions - 1)
+            this._scheduleWorkerIdleTeardown()
+        }
     }
 
     /**
@@ -842,6 +919,7 @@ export class OcrService {
         const abortEpoch = this._abortEpoch
         const controller = this._activeAbortController = new AbortController()
         const signal = controller.signal
+        this._isBatchRunning = true
 
         const results = []
         const total = pages.length
@@ -976,6 +1054,7 @@ export class OcrService {
                 error: err.message || String(err)
             }
         } finally {
+            this._isBatchRunning = false
             if (batchJobId === this._batchJobId && abortEpoch === this._abortEpoch) {
                 await this.abort()
             }
@@ -984,3 +1063,9 @@ export class OcrService {
 }
 
 export const ocrService = new OcrService()
+
+if (typeof globalThis !== 'undefined') {
+    if (globalThis.__LINDEN_OCR_CONFIG__) ocrService.configure(globalThis.__LINDEN_OCR_CONFIG__)
+    globalThis.__LINDEN_OCR_CONFIGURE__ = (opts) => ocrService.configure(opts)
+    globalThis.__LINDEN_TRIM_OCR__ = (severity = 'moderate') => ocrService.trimIdleWorkers(severity)
+}

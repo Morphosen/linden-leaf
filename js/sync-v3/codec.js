@@ -14,8 +14,8 @@ import {
 } from './kernel.js'
 import { checkedInkEvents, INK_SCHEMA_MINOR, needInkEvents, unionInkEvents } from './ink.js'
 
-export const PACK_MAGIC = 'LL3'
-export const SCHEMA_MAJOR = 1
+export const PACK_MAGIC = 'LL4'
+export const SCHEMA_MAJOR = 2
 export const SCHEMA_MINOR = 0
 export const VALID_LANES = Object.freeze(['hot', 'main', 'trans', 'ink'])
 
@@ -31,8 +31,8 @@ export const DEFAULT_PACK_LIMITS = Object.freeze({
 const SAFE_ASCII_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/
 const HEX128_OR_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/
-const PACK_FILENAME_RE = /^ll3-([a-z0-9][a-z0-9_-]{0,63})-e(\d+)-(hot|main|trans|ink)-h(\d+)-([a-z0-9][a-z0-9_-]{0,63})-s(\d+)-([0-9a-f]{64})\.pack$/
-const BLOB_FILENAME_RE = /^ll3-([a-z0-9][a-z0-9_-]{0,63})-e(\d+)-assets-([0-9a-f]{64})-([a-z0-9][a-z0-9_-]{0,31})\.blob$/
+const PACK_FILENAME_RE = /^ll4-([a-z0-9][a-z0-9_-]{0,63})-(hot|main|trans|ink)-h(\d+)-([a-z0-9][a-z0-9_-]{0,63})-s(\d+)-([0-9a-f]{64})\.pack$/
+const BLOB_FILENAME_RE = /^ll4-([a-z0-9][a-z0-9_-]{0,63})-assets-([0-9a-f]{64})-([a-z0-9][a-z0-9_-]{0,31})\.blob$/
 
 export class PackCodecError extends Error {
     constructor(message, code = 'PACK_CODEC_ERROR', details = {}) {
@@ -382,6 +382,18 @@ export function coverContainsObject(cover, obj, quarantinedStreams = new Set()) 
     return false
 }
 
+export function coverContainsExactObject(cover, obj) {
+    if (!cover || !obj) return false
+    const c = validateCoverObject(cover)
+    if (!Array.isArray(c.exact)) return false
+    for (const [sId, lane, seq, digest] of c.exact) {
+        if (sId === obj.streamId && lane === obj.lane && seq === obj.pubSeq && digest === obj.sha256) {
+            return true
+        }
+    }
+    return false
+}
+
 export function encodePackState(stateMap, codec = 'runs') {
     const entries = stateMap instanceof Map
         ? Array.from(stateMap.entries())
@@ -549,12 +561,9 @@ export function decodePackState(doc, limits = DEFAULT_PACK_LIMITS) {
     return out
 }
 
-export function buildPackObjectName({ libraryId, epoch, lane, height, streamId, pubSeq, digest }) {
+export function buildPackObjectName({ libraryId, lane, height, streamId, pubSeq, digest }) {
     if (!SAFE_ASCII_ID_RE.test(libraryId || '')) {
         throw new PackCodecError(`Invalid libraryId for object name: ${libraryId}`, 'INVALID_HEADER')
-    }
-    if (!Number.isSafeInteger(epoch) || epoch <= 0) {
-        throw new PackCodecError(`Invalid epoch: ${epoch}`, 'INVALID_HEADER')
     }
     if (!VALID_LANES.includes(lane)) {
         throw new PackCodecError(`Invalid lane: ${lane}`, 'INVALID_HEADER')
@@ -571,37 +580,32 @@ export function buildPackObjectName({ libraryId, epoch, lane, height, streamId, 
     if (!SHA256_HEX_RE.test(digest || '')) {
         throw new PackCodecError(`Invalid SHA-256 digest: ${digest}`, 'INVALID_HEADER')
     }
-    return `ll3-${libraryId}-e${epoch}-${lane}-h${height}-${streamId}-s${pubSeq}-${digest}.pack`
+    return `ll4-${libraryId}-${lane}-h${height}-${streamId}-s${pubSeq}-${digest}.pack`
 }
 
 export function parsePackObjectName(fileName) {
     const base = String(fileName || '').split('/').pop() || ''
     const m = PACK_FILENAME_RE.exec(base)
     if (!m) return null
-    const epoch = Number(m[2])
-    const height = Number(m[4])
-    const pubSeq = Number(m[6])
-    if (!Number.isSafeInteger(epoch) || epoch <= 0 || !Number.isSafeInteger(height) || height < 0 || !Number.isSafeInteger(pubSeq) || pubSeq <= 0) {
+    const height = Number(m[3])
+    const pubSeq = Number(m[5])
+    if (!Number.isSafeInteger(height) || height < 0 || !Number.isSafeInteger(pubSeq) || pubSeq <= 0) {
         return null
     }
     return {
         fileName: base,
         libraryId: m[1],
-        epoch,
-        lane: m[3],
+        lane: m[2],
         height,
-        streamId: m[5],
+        streamId: m[4],
         pubSeq,
-        sha256: m[7]
+        sha256: m[6]
     }
 }
 
-export function buildBlobObjectName({ libraryId, epoch, digest, unique }) {
+export function buildBlobObjectName({ libraryId, digest, unique }) {
     if (!SAFE_ASCII_ID_RE.test(libraryId || '')) {
         throw new PackCodecError(`Invalid libraryId for blob name: ${libraryId}`, 'INVALID_HEADER')
-    }
-    if (!Number.isSafeInteger(epoch) || epoch <= 0) {
-        throw new PackCodecError(`Invalid epoch for blob: ${epoch}`, 'INVALID_HEADER')
     }
     if (!SHA256_HEX_RE.test(digest || '')) {
         throw new PackCodecError(`Invalid digest for blob: ${digest}`, 'INVALID_HEADER')
@@ -609,26 +613,23 @@ export function buildBlobObjectName({ libraryId, epoch, digest, unique }) {
     if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(unique || '')) {
         throw new PackCodecError(`Invalid unique suffix for blob: ${unique}`, 'INVALID_HEADER')
     }
-    return `ll3-${libraryId}-e${epoch}-assets-${digest}-${unique}.blob`
+    return `ll4-${libraryId}-assets-${digest}-${unique}.blob`
 }
 
 export function parseBlobObjectName(fileName) {
     const base = String(fileName || '').split('/').pop() || ''
     const m = BLOB_FILENAME_RE.exec(base)
     if (!m) return null
-    const epoch = Number(m[2])
-    if (!Number.isSafeInteger(epoch) || epoch <= 0) return null
     return {
         fileName: base,
         libraryId: m[1],
-        epoch,
-        sha256: m[3],
-        unique: m[4]
+        sha256: m[2],
+        unique: m[3]
     }
 }
 
 const KNOWN_ENVELOPE_KEYS = new Set([
-    'magic', 'schemaMajor', 'schemaMinor', 'libraryId', 'epoch',
+    'magic', 'schemaMajor', 'schemaMinor', 'libraryId',
     'lane', 'streamId', 'pubSeq', 'height', 'cover', 'blobs', 'state'
 ])
 
@@ -655,7 +656,6 @@ function decodeInkEnvelope(wire, lane, schemaMinor, stateMap, limit = DEFAULT_PA
 
 export async function encodePack({
     libraryId,
-    epoch,
     lane,
     streamId,
     pubSeq,
@@ -670,9 +670,6 @@ export async function encodePack({
 }, options = {}) {
     if (!SAFE_ASCII_ID_RE.test(libraryId || '')) {
         throw new PackCodecError(`Invalid libraryId: ${libraryId}`, 'INVALID_HEADER')
-    }
-    if (!Number.isSafeInteger(epoch) || epoch <= 0) {
-        throw new PackCodecError(`Invalid epoch: ${epoch}`, 'INVALID_HEADER')
     }
     if (!VALID_LANES.includes(lane)) {
         throw new PackCodecError(`Invalid lane: ${lane}`, 'INVALID_HEADER')
@@ -701,7 +698,6 @@ export async function encodePack({
         schemaMajor: SCHEMA_MAJOR,
         schemaMinor: Number.isSafeInteger(schemaMinor) && schemaMinor >= 0 ? schemaMinor : SCHEMA_MINOR,
         libraryId,
-        epoch,
         lane,
         streamId,
         pubSeq,
@@ -729,7 +725,7 @@ export async function encodePack({
         throw new PackCodecError('Pack compressed size exceeds limit', 'LIMIT_EXCEEDED')
     }
     const sha256 = native?.sha256 || await sha256Hex(bytes)
-    const fileName = buildPackObjectName({ libraryId, epoch, lane, height, streamId, pubSeq, digest: sha256 })
+    const fileName = buildPackObjectName({ libraryId, lane, height, streamId, pubSeq, digest: sha256 })
 
     return {
         bytes,
@@ -742,7 +738,6 @@ export async function encodePack({
             schemaMajor: SCHEMA_MAJOR,
             schemaMinor: envelope.schemaMinor,
             libraryId,
-            epoch,
             lane,
             streamId,
             pubSeq,
@@ -821,9 +816,6 @@ export async function decodePack(bytes, options = {}) {
     if (!SAFE_ASCII_ID_RE.test(doc.libraryId || '')) {
         throw new PackCodecError(`Invalid libraryId: ${doc.libraryId}`, 'INVALID_HEADER')
     }
-    if (!Number.isSafeInteger(doc.epoch) || doc.epoch <= 0) {
-        throw new PackCodecError(`Invalid epoch: ${doc.epoch}`, 'INVALID_HEADER')
-    }
     if (!VALID_LANES.includes(doc.lane)) {
         throw new PackCodecError(`Unknown or invalid lane: ${doc.lane}`, 'UNKNOWN_LANE')
     }
@@ -840,9 +832,6 @@ export async function decodePack(bytes, options = {}) {
     if (options.expectedLibraryId && doc.libraryId !== options.expectedLibraryId) {
         throw new PackCodecError('Pack libraryId mismatch', 'LIBRARY_MISMATCH')
     }
-    if (options.expectedEpoch != null && doc.epoch !== options.expectedEpoch) {
-        throw new PackCodecError('Pack epoch mismatch', 'EPOCH_MISMATCH')
-    }
     if (options.expectedLane && doc.lane !== options.expectedLane) {
         throw new PackCodecError('Pack lane mismatch', 'LANE_MISMATCH')
     }
@@ -854,7 +843,6 @@ export async function decodePack(bytes, options = {}) {
         }
         if (
             hint.libraryId !== doc.libraryId ||
-            hint.epoch !== doc.epoch ||
             hint.lane !== doc.lane ||
             hint.height !== doc.height ||
             hint.streamId !== doc.streamId ||
@@ -895,7 +883,6 @@ export async function decodePack(bytes, options = {}) {
             schemaMajor: doc.schemaMajor,
             schemaMinor: doc.schemaMinor,
             libraryId: doc.libraryId,
-            epoch: doc.epoch,
             lane: doc.lane,
             streamId: doc.streamId,
             pubSeq: doc.pubSeq,

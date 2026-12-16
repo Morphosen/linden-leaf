@@ -29,6 +29,8 @@ void main() {
 const PAPER_FRAGMENT_SRC = `
 precision highp float;
 uniform sampler2D uTex;
+uniform vec4 uFold;
+uniform float uShadowStrength;
 uniform float uPass;
 uniform vec3 uPaperBackColor;
 uniform float uBleedAlpha;
@@ -38,6 +40,19 @@ uniform float uSpecularStrength;
 varying vec2 vUV;
 varying vec3 vNormal;
 void main() {
+    // Composite a narrow contact shadow directly over the exposed page.
+    if (uPass > 3.5) {
+        float distance = dot(vUV, uFold.xy) - uFold.z;
+        float opacity = uShadowStrength * (1.0 - smoothstep(0.0, uFold.w, distance));
+        gl_FragColor = vec4(0.0, 0.0, 0.0, distance >= 0.0 ? opacity : 0.0);
+        return;
+    }
+    // Paired curl: keep the stationary sheet transparent so the WebView
+    // continues to paint its own typeset text, annotations and images.
+    if (uPass > 2.5) {
+        gl_FragColor = vec4(0.0);
+        return;
+    }
     if (uPass > 1.5) {
         gl_FragColor = vec4(1.0);
         return;
@@ -57,7 +72,15 @@ void main() {
     vec3 H = normalize(L + vec3(0.0, 0.0, 1.0));
     float curveWeight = clamp(1.0 - abs(n.z), 0.0, 1.0);
     float spec = curveWeight * pow(max(dot(n, H), 0.0), 10.0) * uSpecularStrength;
-    vec3 paper = back ? mix(uPaperBackColor, tex, uBleedAlpha) : tex;
+    // Ink is visible through the sheet, strongest on the broad back.
+    // Paper scatters chroma and the tight bend reflects more incident light.
+    vec3 paper = tex;
+    if (back) {
+        float luma = dot(tex, vec3(0.2126, 0.7152, 0.0722));
+        vec3 ink = mix(tex, vec3(luma), 0.26);
+        float transmission = uBleedAlpha * (1.0 - 0.25 * curveWeight);
+        paper = mix(uPaperBackColor, ink, transmission);
+    }
     // Matte paper keeps its albedo at the lit crest; additive white light made
     // the short front-facing top edge look like a separate bright tab.
     vec3 lit = paper * clamp(shade + spec, 0.0, 1.0);
@@ -145,27 +168,27 @@ export function computeCurlThemeParams(bgColor, forceDark = null) {
                 Math.min(1, backBase[1] * 0.85 + 0.12),
                 Math.min(1, backBase[2] * 0.85 + 0.135),
             ],
-            bleedAlpha: 0.13,
+            bleedAlpha: 0.32,
             shadowColor: [0.0, 0.0, 0.0],
-            shadowMaxOpacity: 0.62,
-            ambientBase: 0.74,
-            diffuseGain: 0.26,
-            specularStrength: 0.09,
+            shadowMaxOpacity: 0.68,
+            ambientBase: 0.70,
+            diffuseGain: 0.30,
+            specularStrength: 0.12,
         }
     }
 
     return {
         isDark: false,
         clearColor: rgb,
-        // Both sides belong to the same sheet. Curvature and ink bleed provide
-        // contrast without an artificial yellow back / white front boundary.
-        paperBackColor: [...rgb],
-        bleedAlpha: 0.16,
-        shadowColor: [0.05, 0.055, 0.065],
-        shadowMaxOpacity: 0.24,
-        ambientBase: 0.78,
-        diffuseGain: 0.22,
-        specularStrength: 0.06,
+        // A small loss of reflected light separates the lifted sheet from
+        // blank margins without changing the selected paper hue.
+        paperBackColor: rgb.map(channel => channel * .932),
+        bleedAlpha: 0.36,
+        shadowColor: [0.045, 0.05, 0.06],
+        shadowMaxOpacity: 0.34,
+        ambientBase: 0.72,
+        diffuseGain: 0.28,
+        specularStrength: 0.10,
     }
 }
 
@@ -198,11 +221,17 @@ export class CurlRenderer {
         return _cachedWebGLSupport
     }
 
-    constructor({ container, onContextLost = null, onContextRestored = null, maxDpr = 2 } = {}) {
+    constructor({ container, onContextLost = null, onContextRestored = null, maxDpr = Infinity } = {}) {
         this.container = container || null
         this._onContextLost = onContextLost
         this._onContextRestored = onContextRestored
         this._maxDpr = maxDpr
+        // Local A/B switch, sampled once per renderer to avoid mid-drag changes.
+        this.profile = 'hybrid'
+        try {
+            const selected = globalThis.localStorage?.getItem('linden_curl_profile')
+            if (['flat', 'hybrid', 'full'].includes(selected)) this.profile = selected
+        } catch { /* Private storage is optional. */ }
         this._disposed = false
         this._contextLost = false
         this._cssW = 0
@@ -303,7 +332,7 @@ export class CurlRenderer {
 
         this._pLoc = {}
         for (const k of [
-            'uSize', 'uPass', 'uZScale', 'uShadowOffset', 'uTex',
+            'uFold', 'uShadowStrength', 'uSize', 'uPass', 'uZScale', 'uShadowOffset', 'uTex',
             'uPaperBackColor', 'uBleedAlpha', 'uAmbientBase', 'uDiffuseGain', 'uSpecularStrength',
         ]) {
             this._pLoc[k] = gl.getUniformLocation(this._paperProg, k)
@@ -359,10 +388,9 @@ export class CurlRenderer {
         const safeW = Math.max(1, Number(cssW) || 1)
         const safeH = Math.max(1, Number(cssH) || 1)
         const clampedDpr = G.clamp(Number(dpr) || 1, 1, this._maxDpr)
-        const pxW = Math.max(1, Math.round(safeW * clampedDpr))
-        const pxH = Math.max(1, Math.round(safeH * clampedDpr))
+        const { pixelWidth: pxW, pixelHeight: pxH } = G.curlRaster(safeW, safeH, clampedDpr)
 
-        if (pxW === this._pxW && pxH === this._pxH && Math.abs(safeW - this._cssW) < 0.01 && Math.abs(safeH - this._cssH) < 0.01 && this._mask) {
+        if (pxW === this._pxW && pxH === this._pxH && Math.abs(safeW - this._cssW) < 0.01 && Math.abs(safeH - this._cssH) < 0.01 && (this._mask || this.profile !== 'full')) {
             return true
         }
 
@@ -375,6 +403,7 @@ export class CurlRenderer {
 
         this._fullMesh = G.meshes(G.geometry(null, safeW, safeH)).flat
 
+        if (this.profile !== 'full') return true
         const maskW = Math.max(64, Math.round(pxW * 0.5))
         const maskH = Math.max(64, Math.round(pxH * 0.5))
         if (!this._mask || maskW !== this._maskW || maskH !== this._maskH) {
@@ -425,16 +454,16 @@ export class CurlRenderer {
 
     syncPageTextures(currentSnap, targetSnap) {
         if (this._disposed || this._contextLost) return false
-        const makeKey = (snap) => snap
-            ? `${snap.loadGeneration ?? 0}:${snap.pageIndex ?? ''}:${snap.visualVersion ?? 0}:${snap.width ?? 0}x${snap.height ?? 0}`
+        const makeKey = (snap, source) => snap
+            ? `${snap.loadGeneration ?? 0}:${snap.pageIndex ?? ''}:${snap.visualVersion ?? 0}:${source.width ?? snap.width}x${source.height ?? snap.height}`
             : ''
 
         const curSrc = currentSnap?.bitmap || currentSnap?.canvas
         const tgtSrc = targetSnap?.bitmap || targetSnap?.canvas
         if (!curSrc || (targetSnap && !tgtSrc)) return false
 
-        const currentKey = makeKey(currentSnap)
-        const targetKey = makeKey(targetSnap)
+        const currentKey = makeKey(currentSnap, curSrc)
+        const targetKey = makeKey(targetSnap, tgtSrc)
         if (this._slots.target?.key === currentKey || (targetSnap && this._slots.current?.key === targetKey)) {
             const previousCurrent = this._slots.current
             this._slots.current = this._slots.target
@@ -545,9 +574,13 @@ export class CurlRenderer {
 
         const gl = this.gl
         const theme = options.themeParams || computeCurlThemeParams(options.bgColor, options.isDark)
-        const g = G.geometry(pose, this._cssW, this._cssH)
-        const m = G.meshes(g)
-        const baseTex = pose ? targetTex : currentTex
+        const planar = this.profile === 'flat'
+        const g = G.geometry(planar && pose ? { ...pose, planar } : pose, this._cssW, this._cssH)
+        const steps = this.profile === 'full' ? 48 : Math.max(12, Math.ceil(Math.sqrt(g.R * this._pxW / this._cssW) * 3))
+        const m = G.meshes(g, steps)
+        const isPrevUnroll = Boolean(g.prevUnroll && !liveTarget && targetTex)
+        const baseTex = isPrevUnroll ? currentTex : (pose ? targetTex : currentTex)
+        const sheetTex = isPrevUnroll ? targetTex : currentTex
         const metrics = G.computeCurlMetrics(this._cssW, this._cssH)
 
         gl.bindFramebuffer(gl.FRAMEBUFFER, null)
@@ -561,26 +594,53 @@ export class CurlRenderer {
 
         this._setupPaperProgram(g, theme)
         if (!liveTarget) this._drawMesh(this._fullMesh, 0, baseTex)
-        this._drawMesh(m.flat, 0, currentTex)
+        // Paired next-turn keeps undeformed current page transparent so live WebView text stays native.
+        // Prev-unroll paints the incoming previous page's flat portion directly over current page.
+        const flatPass = (!isPrevUnroll && options.liveSource && !options.liveTarget) ? 3 : 0
+        this._drawMesh(m.flat, flatPass, sheetTex)
 
-        if (!g.flat && g.R > metrics.minRadius && m.bend.length && this._mask && this._softMask) {
+        let exitFade = 1
+        if (!g.flat && m.bend.length) {
+            const reflected = g.dir === 'prev' && !g.prevUnroll
+            let remain = 0
+            for (let i = 0; i < m.bend.length; i += 8) {
+                const vx = m.bend[i]
+                const distFromExit = reflected ? (g.W - vx) : vx
+                if (distFromExit > remain) remain = distFromExit
+            }
+            exitFade = G.smoothstep(0, Math.max(12, g.W * 0.12), remain)
+        }
+
+        if (!g.flat && this.profile !== 'full' && m.bend.length && exitFade > 1e-4) {
+            const { n, o, W, H, R } = g
+            const reflected = g.dir === 'prev' && !g.prevUnroll
+            const edge = n.x * (o.x - (reflected ? W : 0)) + n.y * o.y + R
+            const lift = Math.min(1, g.s / Math.max(12, R * 1.6))
+            gl.uniform4f(this._pLoc.uFold, (reflected ? -W : W) * n.x, H * n.y, edge, 6 + R * 0.8)
+            gl.uniform1f(this._pLoc.uShadowStrength, theme.shadowMaxOpacity * lift * exitFade * 0.8)
+            gl.enable(gl.BLEND)
+            gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
+            this._drawMesh(this._fullMesh, 4, sheetTex)
+            gl.disable(gl.BLEND)
+        }
+        if (!g.flat && g.R > metrics.minRadius && m.bend.length && exitFade > 1e-4 && this._mask && this._softMask) {
             gl.bindFramebuffer(gl.FRAMEBUFFER, this._mask.fb)
             gl.viewport(0, 0, this._maskW, this._maskH)
             gl.clearColor(0, 0, 0, 0)
             gl.clear(gl.COLOR_BUFFER_BIT)
             gl.disable(gl.BLEND)
-            this._drawMesh(m.bend, 2, currentTex)
+            this._drawMesh(m.bend, 2, sheetTex)
 
             gl.bindFramebuffer(gl.FRAMEBUFFER, this._softMask.fb)
             gl.clear(gl.COLOR_BUFFER_BIT)
-            const spread = 1.1 + g.R * 0.075
+            const spread = 1.4 + g.R * 0.085
             this._drawBlurPass(this._mask.texture, spread / this._maskW, 0, -1, theme.shadowColor)
 
             gl.bindFramebuffer(gl.FRAMEBUFFER, null)
             gl.viewport(0, 0, this._pxW, this._pxH)
             gl.enable(gl.BLEND)
             gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
-            const opacity = theme.shadowMaxOpacity * Math.min(1, g.R / Math.max(1.5, metrics.baseR * 0.45))
+            const opacity = theme.shadowMaxOpacity * Math.min(1, g.R / Math.max(2, metrics.baseR * 0.55)) * exitFade
             this._drawBlurPass(this._softMask.texture, 0, spread / this._maskH, opacity, theme.shadowColor)
             gl.disable(gl.BLEND)
             this._setupPaperProgram(g, theme)
@@ -590,7 +650,7 @@ export class CurlRenderer {
         gl.clear(gl.DEPTH_BUFFER_BIT)
         gl.enable(gl.DEPTH_TEST)
         gl.depthFunc(gl.LEQUAL)
-        this._drawMesh(m.bend, 1, currentTex)
+        this._drawMesh(m.bend, 1, sheetTex)
         gl.disable(gl.DEPTH_TEST)
         return g
     }

@@ -4,8 +4,10 @@ import { SYNC_STORAGE_KEYS } from './sync-config-contract.js'
 import { canonicalJson, fieldValues } from './sync-v3/kernel.js'
 import { normalizeTombstoneTypeCanonical, runIdbTx } from './sync-v3/repository.js'
 import {
+    buildSettingsPatch,
     makeBookKey, makeBookmarkKey, makeCustomListKey, makeHighlightKey, makeListMemberKey,
     makePdfDrawingKey, makePortalKey, makeProgressKey, makeReadingPresetKey, makeSessionKey, makeSettingsKey,
+    resolvePdfDrawingVersionKey,
 } from './sync-v3/domain.js'
 
 const idbRequest = request => new Promise((resolve, reject) => {
@@ -109,22 +111,37 @@ async function readRestoreSyncRows(tx, entries) {
 const isBookAliasTombstone = id => typeof id === 'string' && (id.startsWith('key:') || id.startsWith('docHash:'))
 
 const parsePdfDrawingDescriptor = (id, original) => {
-    const version = original?.blobRevision || original?.versionKey || null
+    const documentHash = original?.documentHash || null
+    const blobRevision = original?.blobRevision || null
+    const versionKeyFallback = original?.versionKey || null
     if (original?.bookId && original.pageIndex != null) {
-        return { bookId: original.bookId, blobRevision: version || 'default', pageIndex: original.pageIndex }
+        const verKey = resolvePdfDrawingVersionKey({ documentHash, blobRevision }) !== 'default'
+            ? resolvePdfDrawingVersionKey({ documentHash, blobRevision })
+            : (versionKeyFallback || 'default')
+        return { bookId: original.bookId, documentHash, blobRevision, versionKey: verKey, pageIndex: original.pageIndex }
     }
     const raw = typeof id === 'string' ? id : ''
     const pageMatch = raw.match(/^(.+)_(?:page|drawing)_(\d+)$/)
     if (!pageMatch) return null
     const pageIndex = Number(pageMatch[2])
     let prefix = pageMatch[1]
-    let blobRevision = version || 'default'
-    const revMatch = prefix.match(/^(.+)_orig_(.+?)_rev_(.+)$/) || prefix.match(/^(.+)_rev_(.+)$/)
-    if (revMatch) {
-        prefix = revMatch[1]
-        if (!version) blobRevision = revMatch[revMatch.length - 1]
+    let parsedDh = documentHash
+    let parsedRev = blobRevision
+    const dhMatch = prefix.match(/^(.+)_dh_(.+)$/)
+    if (dhMatch) {
+        prefix = dhMatch[1]
+        if (!parsedDh) parsedDh = dhMatch[2]
+    } else {
+        const revMatch = prefix.match(/^(.+)_orig_(.+?)_rev_(.+)$/) || prefix.match(/^(.+)_rev_(.+)$/)
+        if (revMatch) {
+            prefix = revMatch[1]
+            if (!parsedRev) parsedRev = revMatch[revMatch.length - 1]
+        }
     }
-    return prefix ? { bookId: prefix, blobRevision, pageIndex } : null
+    if (!prefix) return null
+    const resolved = resolvePdfDrawingVersionKey({ documentHash: parsedDh, blobRevision: parsedRev })
+    const versionKey = resolved !== 'default' ? resolved : (versionKeyFallback || 'default')
+    return { bookId: prefix, documentHash: parsedDh, blobRevision: parsedRev, versionKey, pageIndex }
 }
 
 const restoreEntityRemoval = (entityKey, keep = []) => ({
@@ -162,11 +179,11 @@ async function prepareRestoreSyncChanges(tx, journal, entries, rows, { buildBook
             const desc = parsePdfDrawingDescriptor(id, original)
             if (desc?.bookId && desc.pageIndex != null) {
                 operations.push({
-                    entityKey: makePdfDrawingKey(desc.bookId, desc.blobRevision || 'default', desc.pageIndex),
+                    entityKey: makePdfDrawingKey(desc.bookId, desc.versionKey, desc.pageIndex),
                     patch: { branch: ['put', { strokes: [], cleared: true }] }
                 })
                 const matches = (await getEntitiesForBookGen('pdf_drawing', desc.bookId))
-                    .filter(rec => rec.tuple[3] === String(desc.pageIndex) && rec.tuple[2] === (desc.blobRevision || 'default'))
+                    .filter(rec => rec.tuple[3] === String(desc.pageIndex) && rec.tuple[2] === desc.versionKey)
                 for (const rec of matches) {
                     operations.push({ entityKey: rec.tuple, patch: { branch: ['put', { strokes: [], cleared: true }] } })
                 }
@@ -259,7 +276,10 @@ async function prepareRestoreSyncChanges(tx, journal, entries, rows, { buildBook
     if (palette?.afterValue != null) shelf.customPalette = JSON.parse(palette.afterValue)
     if (Object.keys(shelf).length) operations.push({
         entityKey: makeSettingsKey('shelf'),
-        patch: state => ({ patch: { data: ['put', { ...fieldValues(state, 'data')[0]?.value, ...shelf }] } })
+        patch: state => {
+            const patch = buildSettingsPatch(state, shelf)
+            return patch ? { patch } : null
+        }
     })
     payload.bookSettingsOverrides = Object.fromEntries([...preferences].flatMap(([key, entry]) =>
         key.startsWith(SYNC_STORAGE_KEYS.bookSettingsPrefix) && entry.afterValue != null
@@ -293,7 +313,7 @@ export async function commitRestoreAuthority(database, journalKey, repo, builder
             const drawStore = tx.objectStore('pdf_drawings')
             const mutatedByKey = new Map((committed?.results || []).map(item => [item.entityKey, item]))
             for (const drawing of changes.payload.pdfDrawings) {
-                const pageKey = canonicalJson(makePdfDrawingKey(drawing.bookId, drawing.blobRevision || 'default', drawing.pageIndex))
+                const pageKey = canonicalJson(makePdfDrawingKey(drawing.bookId, resolvePdfDrawingVersionKey(drawing), drawing.pageIndex))
                 const preparedStrokes = mutations.get(pageKey)?.patch?.branch?.[1]?.strokes ?? drawing.strokes ?? []
                 const mutated = mutatedByKey.get(pageKey)
                 const nextDrawing = { ...drawing, syncStrokes: preparedStrokes }

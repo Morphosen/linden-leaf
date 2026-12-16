@@ -37,7 +37,7 @@ async function inspect(path) {
     const groups = new Map()
     for (const pack of packs) {
         const h = pack.header
-        const key = JSON.stringify([h.libraryId, h.epoch, h.lane, h.schemaMajor, h.schemaMinor])
+        const key = JSON.stringify([h.libraryId, h.lane, h.schemaMajor, h.schemaMinor])
         if (!groups.has(key)) groups.set(key, [])
         groups.get(key).push(pack)
     }

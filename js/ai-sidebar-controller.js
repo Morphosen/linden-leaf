@@ -461,6 +461,7 @@ export class AiSidebarController {
         if (this.dom.readerAiSidebar) this.dom.readerAiSidebar.style.display = 'flex'
         if (this.dom.aiSidebarResizer) this.dom.aiSidebarResizer.style.display = 'block'
         if (this.dom.readerView) this.dom.readerView.classList.add('ai-sidebar-open')
+        if (typeof document !== 'undefined') document.documentElement?.classList?.add('mobile-ai-sidebar-open')
         if (this.dom.btnToggleAiSidebar) this.dom.btnToggleAiSidebar.classList.add('active')
 
         // Ensure we have an active conversation for the current book
@@ -484,6 +485,7 @@ export class AiSidebarController {
         if (this.dom.readerAiSidebar) this.dom.readerAiSidebar.style.display = 'none'
         if (this.dom.aiSidebarResizer) this.dom.aiSidebarResizer.style.display = 'none'
         if (this.dom.readerView) this.dom.readerView.classList.remove('ai-sidebar-open')
+        if (typeof document !== 'undefined') document.documentElement?.classList?.remove('mobile-ai-sidebar-open')
         if (this.dom.btnToggleAiSidebar) this.dom.btnToggleAiSidebar.classList.remove('active')
 
         // Relayout reader restoring to the exact captured anchor

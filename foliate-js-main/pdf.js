@@ -110,6 +110,21 @@ if (typeof Object.groupBy !== 'function') {
         return result
     }
 }
+if (typeof Map.groupBy !== 'function') {
+    Map.groupBy = function (items, callback) {
+        if (items == null) throw new TypeError('Map.groupBy requires an iterable')
+        if (typeof callback !== 'function') throw new TypeError('Map.groupBy callback must be a function')
+        const result = new Map()
+        let i = 0
+        for (const item of items) {
+            const key = callback(item, i++)
+            const group = result.get(key)
+            if (group) group.push(item)
+            else result.set(key, [item])
+        }
+        return result
+    }
+}
 
 const pdfjsPath = path => new URL(`vendor/pdfjs/${path}`, import.meta.url).toString()
 

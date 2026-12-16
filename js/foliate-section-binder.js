@@ -1,3 +1,4 @@
+import { turnFromTap } from './reading-interaction.js'
 import { DomEvents } from './dom-events.js'
 import { tracker } from './tracker.js'
 import { platformBridge } from './platformBridge.js'
@@ -856,7 +857,7 @@ export class FoliateSectionBinder {
 
             this.app.armTouchTapSyntheticClickLock?.({ dismissed: false })
             this.app.cancelPendingReaderUIToggle()
-            this.app.requestToggleReaderUI(60)
+            if (!turnFromTap(this.app, touch, doc)) this.app.requestToggleReaderUI(60)
         }, { passive: true })
 
         // Click on page: Intercept footnotes/links; full-screen tap toggles reader toolbars

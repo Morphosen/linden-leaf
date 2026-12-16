@@ -845,6 +845,81 @@
     word-break: break-word;
   }
 
+  html:not(.is-mobile-viewport) .dset-recovery-body {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding-left: 18px;
+    border-left: 2px solid var(--border-subtle);
+  }
+
+  html:not(.is-mobile-viewport) .dset-recovery-card {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 12px 14px;
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    background: var(--paper-raised, var(--bg-card));
+  }
+
+  html:not(.is-mobile-viewport) .dset-recovery-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  html:not(.is-mobile-viewport) .dset-recovery-actions[hidden] {
+    display: none;
+  }
+
+  html:not(.is-mobile-viewport) .dset-recovery-confirm {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  html:not(.is-mobile-viewport) .dset-recovery-confirm-note {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.5;
+    color: var(--danger, #be2f45);
+  }
+
+  html:not(.is-mobile-viewport)[data-theme="dark"] .dset-recovery-confirm-note,
+  html:not(.is-mobile-viewport)[data-theme="black"] .dset-recovery-confirm-note {
+    color: #f19087;
+  }
+
+  html:not(.is-mobile-viewport) .dset-recovery-dismiss {
+    color: var(--text-muted);
+    background: transparent;
+  }
+
+  html:not(.is-mobile-viewport) .dset-recovery-footer {
+    display: flex;
+    align-items: center;
+    padding-top: 10px;
+  }
+
+  html:not(.is-mobile-viewport) .dset-recovery-backup-link {
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: var(--accent-text, var(--accent-primary, #da7756));
+    font-family: var(--font-ui);
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+
+  html:not(.is-mobile-viewport) .dset-recovery-backup-link:hover {
+    color: var(--accent-primary-hover, #c86645);
+  }
+
   html:not(.is-mobile-viewport) .dset-backup-list {
     margin-top: 16px;
     border-top: 1px solid var(--border-subtle);

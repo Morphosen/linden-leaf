@@ -186,6 +186,7 @@ export class FullTextSearchEngine {
         this.index = new Map() // bookId -> { meta, sections: Array<{ id, sectionIndex, sectionTitle, location, text, tokens }> }
         this.maxConcurrent = 2
         this.maxCacheEntries = 200
+        this.allowAutoFulltextIndex = true
         this.indexingState = {
             isIndexing: false,
             currentBookId: null,
@@ -199,7 +200,13 @@ export class FullTextSearchEngine {
      */
     setResourceBudget(budget = {}) {
         this.maxConcurrent = budget.maxConcurrent || (budget.isLowMemoryDevice ? 1 : 2)
-        this.maxCacheEntries = Number(budget.maxCacheEntries) || (budget.isLowMemoryDevice ? 60 : 200)
+        const defaultEntries = budget.tier === 'ultra_low' ? 16 : (budget.isLowMemoryDevice ? 40 : 200)
+        this.maxCacheEntries = Number(budget.maxCacheEntries) || defaultEntries
+        if (typeof budget.allowAutoFulltextIndex === 'boolean') {
+            this.allowAutoFulltextIndex = budget.allowAutoFulltextIndex
+        } else if (typeof globalThis.__LINDEN_MEMORY_PROFILE__?.allowAutoFulltextIndex === 'boolean') {
+            this.allowAutoFulltextIndex = globalThis.__LINDEN_MEMORY_PROFILE__.allowAutoFulltextIndex
+        }
         this._trimCache()
     }
 
@@ -227,8 +234,10 @@ export class FullTextSearchEngine {
      * @param {AbortSignal} [signal]
      * @returns {Promise<boolean>}
      */
-    async indexBook(bookId, signal) {
+    async indexBook(bookId, signal, options = {}) {
         if (!bookId) return false
+        const allowAuto = this.allowAutoFulltextIndex && globalThis.__LINDEN_MEMORY_PROFILE__?.allowAutoFulltextIndex !== false
+        if (options?.automatic && !allowAuto) return false
         const book = await this.db.getBook(bookId)
         if (!book) {
             await this.removeBookIndex(bookId)
@@ -327,9 +336,10 @@ export class FullTextSearchEngine {
 
         if (format === 'epub') {
             let epub = null
+            let loader = null
             try {
                 const { makeZipLoader } = await import('../foliate-js-main/view.js')
-                const loader = await makeZipLoader(snapshot.blob)
+                loader = await makeZipLoader(snapshot.blob)
                 const { EPUB } = await import('../foliate-js-main/epub.js')
                 epub = await new EPUB(loader).init()
 
@@ -376,6 +386,7 @@ export class FullTextSearchEngine {
                 console.warn('[FullTextSearch] EPUB spine index extract warning:', err)
             } finally {
                 epub?.destroy?.()
+                loader?.destroy?.()
             }
         } else if (format === 'txt' || format === 'md') {
             let txtBook = null
@@ -450,9 +461,10 @@ export class FullTextSearchEngine {
             }
         } else if (format === 'docx') {
             let docxBook = null
+            let loader = null
             try {
                 const { makeZipLoader } = await import('../foliate-js-main/view.js')
-                const loader = await makeZipLoader(snapshot.blob)
+                loader = await makeZipLoader(snapshot.blob)
                 const { makeDOCX } = await import('../foliate-js-main/docx.js')
                 docxBook = await makeDOCX(loader, snapshot.blob)
                 if (docxBook?.sections?.length) {
@@ -501,6 +513,7 @@ export class FullTextSearchEngine {
                 console.warn('[FullTextSearch] DOCX structured extract fallback:', docxErr)
             } finally {
                 docxBook?.destroy?.()
+                loader?.destroy?.()
             }
         } else if (format === 'mobi' || format === 'azw' || format === 'azw3') {
             let mobiBook = null
@@ -1170,7 +1183,9 @@ export class FullTextSearchEngine {
      * Load all valid persisted indexes from IndexedDB into memory cache
      * @returns {Promise<number>} count of loaded indexes
      */
-    async loadPersistedIndexes() {
+    async loadPersistedIndexes({ manual = false } = {}) {
+        const allowAuto = this.allowAutoFulltextIndex && globalThis.__LINDEN_MEMORY_PROFILE__?.allowAutoFulltextIndex !== false
+        if (!manual && !allowAuto) return 0
         try {
             if (!this.db.getAllBookSearchIndexes) return 0
             const allPersisted = await this.db.getAllBookSearchIndexes()
@@ -1277,3 +1292,4 @@ export class FullTextSearchEngine {
 }
 
 export const fullTextSearchEngine = new FullTextSearchEngine()
+if (typeof globalThis !== 'undefined') globalThis.__LINDEN_FULLTEXT_ENGINE__ = fullTextSearchEngine

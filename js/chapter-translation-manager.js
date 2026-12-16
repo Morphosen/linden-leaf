@@ -243,7 +243,7 @@ export class ChapterTranslationManager {
     handleToolbarClick() {
         if (!FEATURE_CHAPTER_TRANSLATION_ENABLED && this.app && !this.enabled) return
         const format = this.app?.currentBookData?.format || ''
-        if (format && format !== 'epub' && format !== 'txt') {
+        if (format && format !== 'epub' && format !== 'txt' && format !== 'md') {
             this.app?.showToast?.(t('chapterTrans.toast.unsupportedFormat'), 'info')
             return
         }

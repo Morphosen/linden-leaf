@@ -407,6 +407,27 @@ class View {
 
                     // Computed style needs a laid-out iframe in Chromium/WebKit.
                     this.#iframe.style.display = 'block'
+                    // Resolve the actual first paragraph before measuring columns. The
+                    // previous section remains visible while this iframe is pending.
+                    if (doc.fonts?.load && text.trim()) {
+                        const body = root.querySelector('p, li, blockquote') || root
+                        const css = doc.defaultView.getComputedStyle(body)
+                        const spec = css.fontStyle + ' ' + css.fontWeight + ' 18px ' + css.fontFamily
+                        const sample = text.trim().slice(0, 64) + (/[\u3400-\u9fff]/.test(text) ? '正文' : '')
+                        let timer
+                        try {
+                            if (!doc.fonts.check(spec, sample)) await Promise.race([
+                                doc.fonts.load(spec, sample),
+                                new Promise(resolve => { timer = setTimeout(resolve, 900) }),
+                            ])
+                        } catch (error) {
+                            console.warn('[Paginator] Could not prepare section font', error)
+                        } finally {
+                            clearTimeout(timer)
+                        }
+                        if (!this.#isCurrent(doc, generation))
+                            throw new DOMException('Section load superseded', 'AbortError')
+                    }
                     const { vertical, rtl } = getDirection(doc)
                     const background = getBackground(doc)
                     this.#iframe.style.display = 'none'
@@ -807,8 +828,13 @@ export class Paginator extends HTMLElement {
             height: calc(var(--safe-bottom, 0px) + var(--_margin-bottom));
             box-sizing: border-box;
         }
+        :host([margin-inline]) #header,
+        :host([margin-inline]) #footer {
+            padding-inline: var(--_margin-inline);
+        }
         #header, #footer {
             display: grid;
+            pointer-events: none;
         }
         :is(#header, #footer) > * {
             display: flex;
@@ -821,8 +847,17 @@ export class Paginator extends HTMLElement {
             white-space: nowrap;
             text-overflow: ellipsis;
             text-align: center;
-            font-size: .75em;
-            opacity: .6;
+            font-size: 11.5px;
+            line-height: 1.2;
+            opacity: .46;
+            color: var(--book-color, currentColor);
+        }
+        :host([margin-inline]) #header > * > * {
+            text-align: start;
+        }
+        :host([margin-inline]) #footer > * > * {
+            text-align: end;
+            font-variant-numeric: tabular-nums;
         }
         </style>
         <div id="top">
@@ -1446,6 +1481,16 @@ export class Paginator extends HTMLElement {
     #getTouchViewportPoint(touch, state) {
         const { clientX, clientY } = touch
         if (!state.hasFrameOffset) return { clientX, clientY }
+        // Use hardware screen delta when available to prevent 1-frame phase jitter
+        // caused by iframe clientX shifting against container.scrollLeft mutations.
+        if (Number.isFinite(touch.screenX) && Number.isFinite(touch.screenY)
+            && Number.isFinite(state.startScreenX) && Number.isFinite(state.startScreenY)
+            && (touch.screenX !== 0 || touch.screenY !== 0 || state.startScreenX !== 0 || state.startScreenY !== 0)) {
+            return {
+                clientX: state.startViewportX + (touch.screenX - state.startScreenX),
+                clientY: state.startViewportY + (touch.screenY - state.startScreenY),
+            }
+        }
         const scrollLeft = this.#container.scrollLeft - state.startScrollLeft
         const scrollTop = this.#container.scrollTop - state.startScrollTop
         return { clientX: state.frameOffsetLeft - scrollLeft + clientX,

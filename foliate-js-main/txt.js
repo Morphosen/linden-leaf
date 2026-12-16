@@ -3,6 +3,13 @@ import { runTxtRulesWorker } from '../js/txt-toc-worker.js'
 import { getLocale, t } from '../js/i18n.js'
 import { resolveBookTitle } from '../js/book-title.js'
 import { purifyTxtContent } from '../js/txt-purifier.js'
+import {
+    isMarkdownFile,
+    extractMarkdownFrontmatter,
+    renderMarkdownBlocksToXHTML,
+    splitMarkdownIntoSections,
+    buildMarkdownSectionXHTML
+} from './markdown.js'
 
 export const TXT_LAYOUT_VERSION = 2
 
@@ -105,7 +112,17 @@ const txtMetadata = (name, text) => {
 
 export const readTxtMetadata = async file => {
     const sample = file.slice(0, TEXT_SAMPLE_BYTES)
-    return txtMetadata(file.name, detectAndDecode(await sample.arrayBuffer(), sample.size < file.size))
+    const decoded = detectAndDecode(await sample.arrayBuffer(), sample.size < file.size)
+    if (isMarkdownFile(file, file?.name)) {
+        const { meta, body } = extractMarkdownFrontmatter(decoded)
+        const base = txtMetadata(file.name, body)
+        return {
+            title: meta.title || base.title,
+            author: meta.author || base.author,
+            language: base.language,
+        }
+    }
+    return txtMetadata(file.name, decoded)
 }
 
 // Generate an artistic clean SVG book cover
@@ -136,7 +153,7 @@ const generateCoverSVG = (title, author) => {
 export const isTXT = file => {
     const name = file.name ? file.name.toLowerCase() : ''
     const type = file.type || ''
-    return type === 'text/plain' || type === 'text/markdown' || name.endsWith('.txt') || name.endsWith('.md')
+    return type === 'text/plain' || isMarkdownFile(file, name) || name.endsWith('.txt')
 }
 
 // Chapter Heading Detector (supports Simplified, Traditional, and Formal/Financial Chinese numerals)
@@ -609,9 +626,105 @@ export const makeStreamingTXT = async (file, options = {}) => {
     }
 }
 
+const makeMarkdownBook = (rawText, { filename, legacyLayout }) => {
+    const { meta: fm, body } = extractMarkdownFrontmatter(rawText)
+    const parsedMeta = txtMetadata(filename, body)
+    const title = fm.title || parsedMeta.title
+    const author = fm.author || parsedMeta.author
+    const language = parsedMeta.language
+    const sectionsRaw = splitMarkdownIntoSections(body, title)
+    const urls = []
+
+    const sectionData = sectionsRaw.map((sec, index) => {
+        const subHeadings = []
+        const contentHtml = renderMarkdownBlocksToXHTML(sec.lines, {
+            language,
+            headingCollector: subHeadings,
+            headingIdPrefix: `md-s${index}-h`
+        })
+        const fullHtml = buildMarkdownSectionXHTML({
+            sectionTitle: sec.title,
+            rawTitle: sec.rawTitle,
+            headingLevel: sec.headingLevel,
+            isHeaderExplicit: sec.isHeaderExplicit,
+            contentHtml,
+            language
+        })
+        let cachedUrl = null
+        const section = {
+            id: index,
+            title: sec.title,
+            subHeadings,
+            size: Math.max(256, fullHtml.length * 2),
+            load: () => {
+                if (cachedUrl === null) {
+                    const blob = new Blob([fullHtml], { type: MIME.XHTML })
+                    section.size = blob.size
+                    cachedUrl = URL.createObjectURL(blob)
+                    urls.push(cachedUrl)
+                }
+                return cachedUrl
+            },
+            createDocument: () => new DOMParser().parseFromString(fullHtml, MIME.XHTML)
+        }
+        return section
+    })
+
+    const coverSvg = generateCoverSVG(title, author)
+    const coverBlob = new Blob([coverSvg], { type: MIME.SVG })
+
+    return {
+        metadata: {
+            title,
+            author,
+            language,
+            identifier: null
+        },
+        txtLayoutVersion: legacyLayout ? 1 : TXT_LAYOUT_VERSION,
+        isMarkdown: true,
+        tocPreviewLines: body.split(/\r\n?|\n/).slice(0, 1000),
+        sections: sectionData.map(s => ({
+            id: s.id,
+            load: s.load,
+            createDocument: s.createDocument,
+            get size() { return s.size }
+        })),
+        toc: sectionData.map((s, idx) => {
+            const item = { label: s.title, href: `${idx}#heading` }
+            if (s.subHeadings.length > 0) {
+                item.subitems = s.subHeadings.map(h => ({
+                    label: h.title,
+                    href: `${idx}#${h.id}`
+                }))
+            }
+            return item
+        }),
+        resolveHref: href => {
+            if (!href) return { index: 0 }
+            const [sectionIdx, anchorId] = href.split('#')
+            return {
+                index: parseInt(sectionIdx, 10) || 0,
+                anchor: doc => (anchorId ? doc.getElementById(anchorId) : null) || doc.body
+            }
+        },
+        splitTOCHref: href => {
+            if (!href) return []
+            const parts = href.split('#')
+            return [parseInt(parts[0], 10) || 0, parts[1] || '']
+        },
+        getTOCFragment: (doc, id) => id ? doc.getElementById(id) : null,
+        isExternal: uri => /^\w+:/i.test(uri),
+        getCover: () => coverBlob,
+        destroy: () => {
+            for (const u of urls) URL.revokeObjectURL(u)
+        }
+    }
+}
+
 export const makeTXT = async (file, { filename = file.name, legacyLayout = false, purifyConfig = txtPurifyConfig, disableStreaming = false } = {}) => {
+    const isMd = isMarkdownFile(file, filename)
     // Custom rules use the shared JavaScript regex worker, including flags and title capture groups.
-    if (!legacyLayout && !disableStreaming && !customTxtPatterns?.length && file?.nativePath && (file?.size || 0) > 4 * 1024 * 1024
+    if (!isMd && !legacyLayout && !disableStreaming && !customTxtPatterns?.length && file?.nativePath && (file?.size || 0) > 4 * 1024 * 1024
         && typeof window !== 'undefined' && window.platformBridge?.isTauri
         && typeof window.platformBridge.txtOpenStream === 'function') {
         try {
@@ -621,6 +734,9 @@ export const makeTXT = async (file, { filename = file.name, legacyLayout = false
         }
     }
     let rawText = detectAndDecode(await file.arrayBuffer())
+    if (isMd) {
+        return makeMarkdownBook(rawText, { filename, legacyLayout })
+    }
     if (!legacyLayout && purifyConfig?.enabled) {
         rawText = purifyTxtContent(rawText, purifyConfig)
     }

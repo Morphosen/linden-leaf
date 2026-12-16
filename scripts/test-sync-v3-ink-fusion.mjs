@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { decodePack, encodePack, gzipCompressBytes, normalizeSlotsToIntervals } from '../js/sync-v3/codec.js'
+import { decodePack, encodePack, gzipCompressBytes, normalizeSlotsToIntervals, SCHEMA_MAJOR } from '../js/sync-v3/codec.js'
 import { checkpointPlan, isDeletionWitness } from '../js/sync-v3/compactor.js'
 import { makePdfDrawingKey, projectPdfDrawingBranches } from '../js/sync-v3/domain.js'
 import { assembleInkClosure, checkedInkEvents, encodeInkBranch, INK_SCHEMA_MINOR, InkEventWriter,
@@ -20,8 +20,8 @@ const stateMap = (state, key = pageKey) => new Map([[key, state]])
 const noCover = { mode: 'intervals', intervals: [] }
 const pack = (stateMap, ink, pubSeq, height = 0, cover = noCover) => ({
     sha256: pubSeq.toString(16).padStart(64, '0'), canCompact: true, stateMap, ink,
-    header: { libraryId: 'test-library', epoch: 1, lane: 'ink', streamId: 'stream', pubSeq, height, cover,
-        schemaMajor: 1, schemaMinor: INK_SCHEMA_MINOR, blobs: [] }
+    header: { libraryId: 'test-library', lane: 'ink', streamId: 'stream', pubSeq, height, cover,
+        schemaMajor: SCHEMA_MAJOR, schemaMinor: INK_SCHEMA_MINOR, blobs: [] }
 })
 const checkpoint = (inputs, seq) => {
     const plan = checkpointPlan(inputs)
@@ -37,7 +37,7 @@ function product(packs) {
     return canonicalJson([[...stateMap].sort(), [...G].sort()])
 }
 
-test('ink product yields 128 physical states and 618 publish/delete transitions', () => {
+test('ink product yields 128 physical states and 588 direct-input publish/delete transitions', () => {
     const id = writer('1')
     const [a, b, c] = [0, 1, 2].map(i => id.create(page(i), pen))
     const atomic = (event, seq) => pack(stateMap(write(EMPTY_ENTITY, 'actor', [event]), event.pageKey), ink([event]), seq)
@@ -64,7 +64,9 @@ test('ink product yields 128 physical states and 618 publish/delete transitions'
         }
     }
     assert.equal(states, 128)
-    assert.equal(transitions, 618)
+    assert.equal(transitions, 588)
+    assert.equal(isDeletionWitness(catalog[3], A), false,
+        'direct-input checkpoint does not transitively witness grand-input A')
 
     const { stateMap: head } = B
     assert.equal(isDeletionWitness(pack(head, ink([b], [a]), 9, B.header.height, B.header.cover), A), false,
@@ -121,7 +123,10 @@ test('100 rounds of ten gestures and clear retain only the live clear event', as
         plan = await planInkPublication(stateMap(state), eventMap([clear]), new Set(), new Map(), gzipCompressBytes)
         packs.push(pack(stateMap(state), plan, round * 2 + 2))
     }
-    const result = checkpoint(packs, 201)
+    const c1 = checkpoint(packs.slice(0, 64), 201)
+    const c2 = checkpoint(packs.slice(64, 128), 202)
+    const c3 = checkpoint(packs.slice(128, 192), 203)
+    const result = checkpoint([c1, c2, c3, ...packs.slice(192)], 204)
     assert.equal(result.ink.G.size, 0)
     assert.equal(result.ink.I.size, 1)
     const rendered = projectPdfDrawingBranches(fieldValues([...result.stateMap.values()][0], 'branch'), {
@@ -147,7 +152,7 @@ test('ink runs preserve order and explicit gaps, reject malformed expansion and 
     const missing = stateMap(editEntity(EMPTY_ENTITY, 'artist', { branch: ['put', encoded] }).state)
     assert.equal(needInkEvents(missing).get(pageKey).size, 5)
     assert.equal(assembleInkClosure(missing, new Map(), new Map()), null)
-    const header = { libraryId: 'test-library', epoch: 1, lane: 'ink', streamId: 'stream', pubSeq: 1 }
+    const header = { libraryId: 'test-library', lane: 'ink', streamId: 'stream', pubSeq: 1 }
     await assert.rejects(encodePack({ ...header, stateMap: missing }), /Unexpected ink/)
     const legacy = await encodePack({ ...header, stateMap: stateMap(editEntity(EMPTY_ENTITY, 'legacy',
         { branch: ['put', { strokes: [pen] }] }).state) })
@@ -198,7 +203,7 @@ test('the actual gzip pack for the 1,001st pen gesture stays under 1.5 KB', asyn
     const thin = await planInkPublication(nextState, eventMap([...first, next]), confirmed, new Map(), gzipCompressBytes)
     assert.deepEqual([...thin.G], [[keyOfInkEvent(next), next]])
     assert.equal(thin.I.size, 0)
-    const header = { libraryId: 'test-library', epoch: 1, lane: 'ink', streamId: 'stream', pubSeq: 2,
+    const header = { libraryId: 'test-library', lane: 'ink', streamId: 'stream', pubSeq: 2,
         schemaMinor: INK_SCHEMA_MINOR, cover: { mode: 'intervals', intervals: normalizeSlotsToIntervals([]) } }
     const result = await encodePack({ ...header, stateMap: nextState, ink: thin })
     assert.ok(result.bytes.length < 1500, 'single gesture after 1,000 produced ' + result.bytes.length + ' compressed bytes')

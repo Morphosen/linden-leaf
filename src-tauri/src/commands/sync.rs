@@ -5,6 +5,11 @@ use std::path::{Path, PathBuf};
 use crate::commands::security::{decrypt_password, encrypt_password, is_allowed_server_url};
 use crate::commands::{is_en_locale, l10n};
 
+static WEBDAV_DIR_CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+fn webdav_dir_cache() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    WEBDAV_DIR_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncConfig {
@@ -12,47 +17,32 @@ pub struct SyncConfig {
     pub server_type: Option<String>,
     pub server_url: Option<String>,
     pub username: Option<String>,
-    #[serde(default)]
-    pub password: Option<String>,
-    #[serde(default)]
-    pub has_password: Option<bool>,
-    #[serde(default)]
-    pub _pwd_encrypted: Option<bool>,
+    #[serde(default)] pub password: Option<String>,
+    #[serde(default)] pub has_password: Option<bool>,
+    #[serde(default)] pub _pwd_encrypted: Option<bool>,
     pub remote_dir: Option<String>,
     pub auto_sync_on_startup: Option<bool>,
     pub auto_sync_on_book_close: Option<bool>,
     pub last_sync_time: Option<serde_json::Value>,
     pub last_sync_status: Option<serde_json::Value>,
-    #[serde(default)]
-    pub last_synced_endpoint: Option<String>,
-    #[serde(default)]
-    pub last_sync_summary: Option<serde_json::Value>,
-    #[serde(default)]
-    pub has_oauth_token: Option<bool>,
-    #[serde(default)]
-    pub credential_origin: Option<String>,
-    #[serde(default)]
-    pub provider_type: Option<String>,
-    #[serde(default)]
-    pub folder_path: Option<String>,
-    #[serde(default)]
-    pub account_id: Option<String>,
-    #[serde(default)]
-    pub client_id: Option<String>,
-    #[serde(default)]
-    pub disable_auto_sync: Option<bool>,
-    #[serde(default)]
-    pub confirmed_endpoint: Option<String>,
-    #[serde(default)]
-    pub confirmed_endpoints: Option<Vec<String>>,
-    #[serde(default)]
-    pub requires_review: Option<bool>,
-    #[serde(default)]
-    pub include_user_files: Option<bool>,
-    #[serde(default)]
-    pub sync_protocol: Option<String>,
-    #[serde(default)]
-    pub locale: Option<String>,
+    #[serde(default)] pub last_synced_endpoint: Option<String>,
+    #[serde(default)] pub last_sync_summary: Option<serde_json::Value>,
+    #[serde(default)] pub has_oauth_token: Option<bool>,
+    #[serde(default)] pub credential_origin: Option<String>,
+    #[serde(default)] pub provider_type: Option<String>,
+    #[serde(default)] pub folder_path: Option<String>,
+    #[serde(default)] pub account_id: Option<String>,
+    #[serde(default)] pub client_id: Option<String>,
+    #[serde(default)] pub disable_auto_sync: Option<bool>,
+    #[serde(default)] pub confirmed_endpoint: Option<String>,
+    #[serde(default)] pub confirmed_endpoints: Option<Vec<String>>,
+    #[serde(default)] pub requires_review: Option<bool>,
+    #[serde(default)] pub include_user_files: Option<bool>,
+    #[serde(default)] pub sync_protocol: Option<String>,
+    #[serde(default)] pub locale: Option<String>,
+    #[serde(default)] pub sync_state: Option<String>,
+    #[serde(default)] pub last_attempt_at: Option<serde_json::Value>,
+    #[serde(default)] pub last_complete_sync_at: Option<serde_json::Value>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -129,23 +119,10 @@ pub fn sync_get_config() -> SyncConfig {
         remote_dir: Some("LindenLeaf".to_string()),
         auto_sync_on_startup: Some(true),
         auto_sync_on_book_close: Some(true),
-        last_sync_time: None,
-        last_sync_status: None,
-        last_synced_endpoint: None,
-        last_sync_summary: None,
-        has_oauth_token: None,
-        credential_origin: None,
         provider_type: Some("webdav".to_string()),
-        folder_path: None,
-        account_id: None,
-        client_id: None,
         disable_auto_sync: if disable_sync { Some(true) } else { None },
-        confirmed_endpoint: None,
-        confirmed_endpoints: None,
-        requires_review: None,
-        include_user_files: None,
         sync_protocol: Some("sck_v3".to_string()),
-        locale: None,
+        ..Default::default()
     }
 }
 
@@ -1054,156 +1031,11 @@ async fn ensure_remote_dir_chain(
     }
 }
 
-fn percent_decode_utf8(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(h), Some(l)) = (
-                (bytes[i + 1] as char).to_digit(16),
-                (bytes[i + 2] as char).to_digit(16),
-            ) {
-                out.push(((h << 4) | l) as u8);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn extract_xml_tag_value(block: &str, local_name: &str) -> Option<String> {
-    let lower = block.to_ascii_lowercase();
-    let needle_close = format!("{}>", local_name.to_ascii_lowercase());
-    let mut search_idx = 0;
-    while let Some(lt) = lower[search_idx..].find('<') {
-        let abs_lt = search_idx + lt;
-        let rest = &lower[abs_lt + 1..];
-        if rest.starts_with('/') {
-            search_idx = abs_lt + 1;
-            continue;
-        }
-        if let Some(gt_rel) = rest.find('>') {
-            let open_inner = &rest[..gt_rel];
-            let tag_head = open_inner.split_whitespace().next().unwrap_or("");
-            let tag_local = tag_head.rsplit(':').next().unwrap_or(tag_head);
-            if tag_local == local_name.to_ascii_lowercase() && !open_inner.ends_with('/') {
-                let val_start = abs_lt + 1 + gt_rel + 1;
-                if let Some(end_rel) = lower[val_start..].find("</") {
-                    let close_start = val_start + end_rel + 2;
-                    if let Some(close_gt_rel) = lower[close_start..].find('>') {
-                        let close_tag = lower[close_start..close_start + close_gt_rel].trim();
-                        let close_local = close_tag.rsplit(':').next().unwrap_or(close_tag);
-                        if close_local == needle_close.trim_end_matches('>') {
-                            let raw = block[val_start..val_start + end_rel].trim();
-                            return Some(
-                                raw.replace("&amp;", "&")
-                                    .replace("&lt;", "<")
-                                    .replace("&gt;", ">")
-                                    .replace("&quot;", "\"")
-                                    .replace("&apos;", "'"),
-                            );
-                        }
-                    }
-                }
-            }
-            search_idx = abs_lt + 1 + gt_rel + 1;
-        } else {
-            break;
-        }
-    }
-    None
-}
-
-pub fn parse_webdav_propfind_xml(xml: &str, collection_path: &str, prefix: &str) -> Vec<serde_json::Value> {
-    let mut entries = Vec::new();
-    let norm_col = percent_decode_utf8(collection_path).trim_end_matches('/').to_string();
-    let norm_prefix = prefix.trim().trim_matches('/').to_string();
-    let lower = xml.to_ascii_lowercase();
-
-    let mut pos = 0;
-    while let Some(start_rel) = lower[pos..].find('<') {
-        let abs_start = pos + start_rel;
-        let after_lt = &lower[abs_start + 1..];
-        let is_response_open = if let Some(sp) = after_lt.find(|c: char| c == '>' || c.is_whitespace()) {
-            let tag_head = &after_lt[..sp];
-            !tag_head.starts_with('/') && tag_head.rsplit(':').next() == Some("response")
-        } else {
-            false
-        };
-        if !is_response_open {
-            pos = abs_start + 1;
-            continue;
-        }
-        // Find matching closing </...:response> or </response>
-        let mut end_abs = xml.len();
-        let mut scan = abs_start + 9;
-        while let Some(close_rel) = lower[scan..].find("</") {
-            let c_start = scan + close_rel + 2;
-            if let Some(c_gt) = lower[c_start..].find('>') {
-                let c_tag = lower[c_start..c_start + c_gt].trim();
-                if c_tag.rsplit(':').next() == Some("response") {
-                    end_abs = c_start + c_gt + 1;
-                    break;
-                }
-                scan = c_start + c_gt + 1;
-            } else {
-                break;
-            }
-        }
-        let block = &xml[abs_start..end_abs];
-        pos = end_abs;
-
-        let block_lower = block.to_ascii_lowercase();
-        let is_collection = block_lower.contains(":collection") || block_lower.contains("<collection");
-        if is_collection {
-            continue;
-        }
-        let Some(href_raw) = extract_xml_tag_value(block, "href") else {
-            continue;
-        };
-        let href_path = if let Ok(u) = reqwest::Url::parse(&href_raw) {
-            u.path().to_string()
-        } else {
-            href_raw
-        };
-        let decoded_href = percent_decode_utf8(&href_path).trim_end_matches('/').to_string();
-        if decoded_href == norm_col || decoded_href.is_empty() {
-            continue;
-        }
-        let rel_leaf = if !norm_col.is_empty() && decoded_href.starts_with(&norm_col) {
-            decoded_href[norm_col.len()..].trim_start_matches('/').to_string()
-        } else {
-            decoded_href.rsplit('/').next().unwrap_or("").to_string()
-        };
-        if rel_leaf.is_empty() || rel_leaf.starts_with('.') {
-            continue;
-        }
-        let full_rel_name = if norm_prefix.is_empty() {
-            rel_leaf
-        } else {
-            format!("{}/{}", norm_prefix, rel_leaf)
-        };
-        let etag = extract_xml_tag_value(block, "getetag")
-            .unwrap_or_default()
-            .trim_matches('"')
-            .to_string();
-        let size = extract_xml_tag_value(block, "getcontentlength")
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
-        entries.push(serde_json::json!({
-            "name": full_rel_name,
-            "etag": if etag.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(etag) },
-            "size": size,
-            "modifiedTime": 0,
-            "lastModified": extract_xml_tag_value(block, "getlastmodified")
-        }));
-    }
-    entries
-}
+pub use crate::commands::sync_webdav::parse_webdav_propfind_xml;
+use crate::commands::sync_webdav::{
+    classify_webdav_delete_status, extract_webdav_page_meta, resolve_next_webdav_page,
+    validate_conditional_delete_etag,
+};
 
 const MAX_SYNC_OBJECT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PACK_RAW_BYTES: usize = 16 * 1024 * 1024;
@@ -1302,7 +1134,23 @@ pub(crate) fn publish_no_replace(temp: &Path, final_path: &Path) -> std::io::Res
                 .map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xffff))
         }
         #[cfg(not(windows))]
-        Err(error) => Err(error),
+        Err(error) => {
+            if final_path.exists() {
+                return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, error));
+            }
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::Unsupported
+                    | std::io::ErrorKind::PermissionDenied
+                    | std::io::ErrorKind::CrossesDevices
+            ) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    format!("SYNC_LOCAL_ATOMIC_UNSUPPORTED: filesystem does not support atomic no-replace publish: {error}"),
+                ));
+            }
+            Err(error)
+        }
     }
 }
 
@@ -1313,7 +1161,7 @@ pub(crate) fn write_immutable_file(path: &Path, bytes: &[u8]) -> Result<bool, St
     let parent = path.parent().ok_or_else(|| "Missing object parent directory".to_string())?;
     let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default().as_nanos();
-    let part = parent.join(format!(".ll3-{}-{nonce}-{}.part", std::process::id(), NEXT_PART.fetch_add(1, Ordering::Relaxed)));
+    let part = parent.join(format!(".ll4-{}-{nonce}-{}.part", std::process::id(), NEXT_PART.fetch_add(1, Ordering::Relaxed)));
     let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&part).map_err(|e| e.to_string())?;
     let saved = (|| -> std::io::Result<()> {
         file.write_all(bytes)?;
@@ -1374,33 +1222,69 @@ pub async fn sync_webdav_list_dir(
     let client = create_http_client(30)?;
 
     let propfind_body = r#"<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/><D:getetag/><D:getcontentlength/><D:getlastmodified/></D:prop></D:propfind>"#;
-    let res = client
-        .request(reqwest::Method::from_bytes(b"PROPFIND").unwrap(), url.as_str())
-        .basic_auth(&user, Some(&pass))
-        .header("Depth", "1")
-        .header("Content-Type", "application/xml; charset=utf-8")
-        .body(propfind_body)
-        .send()
-        .await
-        .map_err(|e| format!("Network error listing WebDAV dir '{}': {}", valid_prefix, e))?;
+    let base_url = url.clone();
+    let mut current_url = url;
+    let mut page_token: Option<String> = None;
+    let mut seen_cursors = std::collections::HashSet::new();
+    let mut seen_names = std::collections::HashSet::new();
+    let mut all_files = Vec::new();
 
-    let status = res.status().as_u16();
-    if status == 404 || status == 410 {
+    for page in 0..200 {
+        let mut req = client
+            .request(reqwest::Method::from_bytes(b"PROPFIND").unwrap(), current_url.as_str())
+            .basic_auth(&user, Some(&pass))
+            .header("Depth", "1")
+            .header("Content-Type", "application/xml; charset=utf-8");
+        if let Some(tok) = page_token.as_deref() {
+            req = req.header("X-Page-Token", tok);
+        }
+        let res = req
+            .body(propfind_body)
+            .send()
+            .await
+            .map_err(|e| format!("Network error listing WebDAV dir '{}': {}", valid_prefix, e))?;
+
+        let status = res.status().as_u16();
+        if status == 404 || status == 410 {
+            if page > 0 {
+                return Err("Missing WebDAV continuation page".to_string());
+            }
+            break;
+        }
+        if !res.status().is_success() && status != 207 {
+            return Ok(webdav_object_failure(&res, "PROPFIND"));
+        }
+        let header_pairs: Vec<(String, String)> = res
+            .headers()
+            .iter()
+            .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.as_str().to_string(), s.to_string())))
+            .collect();
+        let bytes = read_response_body_limited(res, 8 * 1024 * 1024).await?;
+        let xml = String::from_utf8_lossy(&bytes);
+        if !xml.to_ascii_lowercase().contains("multistatus") {
+            return Err("Invalid WebDAV PROPFIND response".to_string());
+        }
+        for entry in parse_webdav_propfind_xml(&xml, &collection_path, &valid_prefix) {
+            if let Some(name) = entry.get("name").and_then(|v| v.as_str()) {
+                if seen_names.insert(name.to_string()) {
+                    all_files.push(entry);
+                }
+            }
+        }
+        let header_refs: Vec<(&str, &str)> = header_pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let meta = extract_webdav_page_meta(&xml, &header_refs);
+        match resolve_next_webdav_page(&base_url, &current_url, &meta, &mut seen_cursors)? {
+            Some((next_url, next_tok)) => {
+                current_url = next_url;
+                page_token = next_tok;
+            }
+            None => return Ok(serde_json::json!({ "success": true, "files": all_files })),
+        }
+    }
+    if all_files.is_empty() {
         return Ok(serde_json::json!({ "success": true, "files": [] }));
     }
-    if status == 401 || status == 403 {
-        return Ok(serde_json::json!({ "success": false, "error": format!("WebDAV authentication failed ({})", status) }));
-    }
-    if !res.status().is_success() && status != 207 {
-        return Ok(webdav_object_failure(&res, "PROPFIND"));
-    }
-    let bytes = read_response_body_limited(res, 8 * 1024 * 1024).await?;
-    let xml = String::from_utf8_lossy(&bytes);
-    if !xml.to_ascii_lowercase().contains("multistatus") {
-        return Err("Invalid WebDAV PROPFIND response".to_string());
-    }
-    let files = parse_webdav_propfind_xml(&xml, &collection_path, &valid_prefix);
-    Ok(serde_json::json!({ "success": true, "files": files }))
+    Err("WEBDAV_LISTING_TRUNCATED: WebDAV directory listing exceeded pagination limit".to_string())
 }
 
 #[tauri::command]
@@ -1426,9 +1310,6 @@ pub async fn sync_webdav_read_bytes(
     let status = res.status().as_u16();
     if status == 404 || status == 410 {
         return Ok(serde_json::json!({ "exists": false, "bytesBase64": "", "etag": serde_json::Value::Null }));
-    }
-    if status == 401 || status == 403 {
-        return Ok(serde_json::json!({ "error": format!("WebDAV authentication failed ({})", status) }));
     }
     if !res.status().is_success() {
         return Ok(webdav_object_failure(&res, "GET"));
@@ -1467,37 +1348,48 @@ pub async fn sync_webdav_write_bytes(
     let (user, pass) = get_credentials(Some(&app_handle), &config)?;
     let client = create_http_client(30)?;
     let parent_sub = clean_sub.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
-    ensure_remote_dir_chain(&client, &config, parent_sub, &user, &pass).await;
-
-    let mut req = client
-        .put(url.as_str())
-        .basic_auth(&user, Some(&pass))
-        .header("Content-Type", ct);
-
-    if if_none_match == Some(true) {
-        req = req.header(reqwest::header::IF_NONE_MATCH, "*");
-    } else if let Some(tag) = etag.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-        if tag.contains('\r') || tag.contains('\n') || tag.contains('\0') {
-            return Err("Invalid If-Match ETag header".to_string());
-        }
-        req = req.header("If-Match", tag);
+    let dir_key = format!("{}|{}|{}|{}", config.server_url.as_deref().unwrap_or(""), config.username.as_deref().unwrap_or(""), config.remote_dir.as_deref().unwrap_or(""), parent_sub);
+    let has_cached_dir = webdav_dir_cache().lock().map(|g| g.contains(&dir_key)).unwrap_or(false);
+    if !has_cached_dir {
+        ensure_remote_dir_chain(&client, &config, parent_sub, &user, &pass).await;
     }
 
-    let res = req
-        .body(bytes)
-        .send()
-        .await
-        .map_err(|e| format!("Network error writing remote bytes '{}': {}", clean_sub, e))?;
+    if let Some(tag) = etag.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        if if_none_match != Some(true) && (tag.contains('\r') || tag.contains('\n') || tag.contains('\0')) {
+            return Err("Invalid If-Match ETag header".to_string());
+        }
+    }
 
+    let mut res = None;
+    for attempt in 0..2 {
+        let mut req = client.put(url.as_str()).basic_auth(&user, Some(&pass)).header("Content-Type", &ct);
+        if if_none_match == Some(true) {
+            req = req.header(reqwest::header::IF_NONE_MATCH, "*");
+        } else if let Some(tag) = etag.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            req = req.header("If-Match", tag);
+        }
+        let resp = req.body(bytes.clone()).send().await
+            .map_err(|e| format!("Network error writing remote bytes '{}': {}", clean_sub, e))?;
+        let st = resp.status().as_u16();
+        if (st == 404 || st == 409) && attempt == 0 {
+            if let Ok(mut g) = webdav_dir_cache().lock() { g.remove(&dir_key); }
+            ensure_remote_dir_chain(&client, &config, parent_sub, &user, &pass).await;
+            continue;
+        }
+        res = Some(resp);
+        break;
+    }
+    let res = res.unwrap();
     let status = res.status().as_u16();
     if status == 412 {
         return Ok(serde_json::json!({ "success": false, "isConflict": true }));
     }
-    if status == 401 || status == 403 {
-        return Ok(serde_json::json!({ "success": false, "error": format!("WebDAV authentication failed ({})", status) }));
-    }
     if !res.status().is_success() {
         return Ok(webdav_object_failure(&res, "PUT"));
+    }
+    if let Ok(mut g) = webdav_dir_cache().lock() {
+        if g.len() > 2048 { g.clear(); }
+        g.insert(dir_key);
     }
     let new_etag = res.headers().get("etag").and_then(|v| v.to_str().ok()).map(|s| s.to_string());
     Ok(serde_json::json!({ "success": true, "etag": new_etag }))
@@ -1505,11 +1397,26 @@ pub async fn sync_webdav_write_bytes(
 
 fn webdav_object_failure(response: &reqwest::Response, operation: &str) -> serde_json::Value {
     let status = response.status().as_u16();
+    let error_kind = if status == 401 || status == 403 {
+        "auth"
+    } else if status == 429 {
+        "rate_limit"
+    } else if status >= 500 {
+        "transient"
+    } else {
+        "permanent"
+    };
+    let error = if status == 401 || status == 403 {
+        format!("WebDAV authentication failed ({})", status)
+    } else {
+        format!("WebDAV {operation} returned HTTP {status}")
+    };
     serde_json::json!({
         "success": false,
         "status": status,
+        "errorKind": error_kind,
         "retryAfter": response.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()),
-        "error": format!("WebDAV {operation} returned HTTP {status}")
+        "error": error
     })
 }
 
@@ -1521,21 +1428,21 @@ pub async fn sync_webdav_delete_path(
     etag: Option<String>,
 ) -> Result<bool, String> {
     let clean_sub = validate_sync_subpath(&sub_path)?;
+    let Some(strong_etag) = validate_conditional_delete_etag(etag.as_deref())? else {
+        return Ok(false);
+    };
     let url = get_sync_url(&config, &clean_sub)?;
     let (user, pass) = get_credentials(Some(&app_handle), &config)?;
     let client = create_http_client(20)?;
-    let mut request = client
+    let res = client
         .delete(url.as_str())
-        .basic_auth(&user, Some(&pass));
-    if let Some(tag) = etag {
-        request = request.header(reqwest::header::IF_MATCH, tag);
-    }
-    let res = request
+        .basic_auth(&user, Some(&pass))
+        .header(reqwest::header::IF_MATCH, strong_etag)
         .send()
         .await
         .map_err(|e| format!("Network error deleting remote path '{}': {}", clean_sub, e))?;
-    if res.status().is_success() || matches!(res.status().as_u16(), 404 | 410) {
-        return Ok(true);
+    if let Some(deleted) = classify_webdav_delete_status(res.status().as_u16()) {
+        return Ok(deleted);
     }
     Err(webdav_object_failure(&res, "DELETE").to_string())
 }
@@ -1564,7 +1471,7 @@ pub async fn sync_local_list_files(dir_path: String, prefix: String) -> Result<s
         for entry in std::fs::read_dir(&target_dir).map_err(|e| format!("Failed listing sync dir: {e}"))?.flatten() {
             let p = entry.path();
             if let Ok(sym) = std::fs::symlink_metadata(&p) {
-                if sym.file_type().is_symlink() || !sym.is_file() {
+                if sym.file_type().is_symlink() || !(sym.is_file() || (clean_prefix == "ll4" && sym.is_dir())) {
                     continue;
                 }
                 if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
@@ -1583,7 +1490,7 @@ pub async fn sync_local_list_files(dir_path: String, prefix: String) -> Result<s
                         .map(|d| d.as_millis() as u64)
                         .unwrap_or(0);
                     files.push(serde_json::json!({
-                        "name": rel_name,
+                        "name": rel_name, "isDir": sym.is_dir(),
                         "size": sym.len(),
                         "etag": format!("local_{}_{}", sym.len(), mod_ms),
                         "modifiedTime": mod_ms
@@ -2779,22 +2686,5 @@ mod tests {
         assert!(validate_sync_subpath("../escape.json").is_err());
         assert!(validate_sync_subpath("ll-sync-v3/.hidden.gz").is_err());
         assert!(validate_sync_subpath("ll-sync-v3/a%2fb.json").is_err());
-
-        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
-        <D:multistatus xmlns:D="DAV:">
-          <D:response>
-            <D:href>/dav/LindenLeaf/ll-sync-v3/replicas/</D:href>
-            <D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat>
-          </D:response>
-          <D:response>
-            <D:href>/dav/LindenLeaf/ll-sync-v3/replicas/act_pc%2D1.core.json.gz</D:href>
-            <D:propstat><D:prop><D:resourcetype/><D:getetag>"abc-123"</D:getetag><D:getcontentlength>4096</D:getcontentlength></D:prop></D:propstat>
-          </D:response>
-        </D:multistatus>"#;
-        let parsed = parse_webdav_propfind_xml(xml, "/dav/LindenLeaf/ll-sync-v3/replicas/", "ll-sync-v3/replicas");
-        assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0]["name"], "ll-sync-v3/replicas/act_pc-1.core.json.gz");
-        assert_eq!(parsed[0]["etag"], "abc-123");
-        assert_eq!(parsed[0]["size"], 4096);
     }
 }

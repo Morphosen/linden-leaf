@@ -316,16 +316,17 @@ html.is-mobile-viewport .leaf-book-card .card-info {
 html.is-mobile-viewport .leaf-book-card .card-title,
 html.is-mobile-viewport .leaf-book-card .leaf-book-title {
   order: 2;
+  font-family: var(--mobile-font-editorial);
   font-size: 13px;
   font-weight: 500;
   color: var(--mobile-text-main);
   text-align: left;
   display: -webkit-box;
-  -webkit-line-clamp: 1;
+  -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
-  line-height: 1.4;
-  min-height: 1.4em;
+  line-height: 1.42;
+  min-height: 2.84em;
   max-height: none;
   padding-bottom: 1px;
   margin-top: 7px;
@@ -641,7 +642,7 @@ html.is-mobile-viewport .cover-fallback-mono {
 html.is-mobile-viewport .cover-fallback-footer {
   text-align: left;
   padding-top: 5px;
-  border-top: 1px solid currentColor;
+  border-top: 1px solid rgba(128, 128, 128, 0.22);
   border-top-color: color-mix(in srgb, currentColor 22%, transparent);
 }
 
@@ -1937,6 +1938,7 @@ html.is-mobile-viewport[data-theme="sepia"] .mobile-note-card {
 }
 
 html.is-mobile-viewport .mobile-note-card:active {
+  background: rgba(128, 128, 128, 0.06);
   background: color-mix(in srgb, var(--mobile-text-main) 3%, transparent);
 }
 
@@ -3035,9 +3037,9 @@ html.is-mobile-viewport .global-modal-card {
   text-size-adjust: 100%;
 }
 html.is-mobile-viewport [hidden] { display: none !important; }
-html.is-mobile-viewport #mobile-shell-root button,
-html.is-mobile-viewport #mobile-shell-root input,
-html.is-mobile-viewport #mobile-shell-root select { font: inherit; }
+html.is-mobile-viewport button,
+html.is-mobile-viewport input,
+html.is-mobile-viewport select { font-family: inherit; }
 html.is-mobile-viewport :is(.mobile-header-title, .mobile-home-title, .mobile-notes-title) {
   font-family: var(--mobile-font-editorial) !important;
   font-size: 28px;
@@ -3122,6 +3124,8 @@ html.is-mobile-viewport #reader-view.active:not(.closing) {
     animation: none;
 }
 
+html.is-mobile-viewport.mobile-ai-sidebar-open .mobile-reader-top-bar,
+html.is-mobile-viewport.mobile-ai-sidebar-open .mobile-reader-bottom-bar { display: none; }
 html.is-mobile-viewport:has(#reader-view.ai-sidebar-open) :is(.mobile-reader-top-bar, .mobile-reader-bottom-bar) { display: none !important; }/* AI Sidebar & Left Drawer IME + Tablet Landscape Safety */
 
 
@@ -3251,41 +3255,9 @@ html.is-mobile-viewport .books-grid-layout.is-list-mode .mobile-book-author { di
 html.is-mobile-viewport .books-grid-layout.is-list-mode .mobile-book-info { display: block !important; grid-column: 2; grid-row: 3; font: 12px/1.5 var(--mobile-font-ui); color: var(--mobile-text-muted); align-self: start; }
 html.is-mobile-viewport .books-grid-layout.is-list-mode .leaf-book-meta-row { display: none !important; }
 html.is-mobile-viewport .books-grid-layout.is-list-mode .mobile-book-more-btn { grid-column: 3; grid-row: 1 / 4; position: static; width: 36px; height: 44px; align-self: center; background: transparent; color: var(--mobile-text-muted); box-shadow: none; }
-html.is-mobile-viewport .books-grid-layout.is-list-mode .mobile-reading-status-badge { display: none; }/* ==========================================================================
-   MOBILE SELECTION POPUP & "ME" VIEW LITERARY EDITORIAL TYPOGRAPHY
-   ========================================================================== *//* 1. Mobile Selection Popup Responsive Behavior (图 148) */
-
-
-
-
-html.is-mobile-viewport #selection-popup {
-  max-width: calc(100vw - 20px) !important;
-  overflow-x: auto !important;
-  -webkit-overflow-scrolling: touch !important;
-  scrollbar-width: none !important;
-  padding: 6px 10px !important;
-  gap: 7px !important;
-  border-radius: 14px !important;
-  box-sizing: border-box !important;
-  box-shadow: 0 10px 32px rgba(0, 0, 0, 0.25) !important;
-}
-html.is-mobile-viewport #selection-popup::-webkit-scrollbar {
-  display: none !important;
-}
-html.is-mobile-viewport #selection-popup .btn-tool {
-  min-width: 40px !important;
-  min-height: 44px !important;
-  border-radius: 10px !important;
-  flex-shrink: 0 !important;
-}
-html.is-mobile-viewport #selection-popup .color-dot {
-  flex-shrink: 0 !important;
-}
-html.is-mobile-viewport #selection-popup #popup-note {
-  color: var(--mobile-tab-active-color, #b34d2b) !important;
-  background: var(--mobile-primary-subtle, rgba(218, 119, 86, 0.13)) !important;
-  border-radius: 8px !important;
-}/* 2. Unified Literary Editorial Typography for Me Page */
+html.is-mobile-viewport .books-grid-layout.is-list-mode .mobile-reading-status-badge { display: none; }
+/* Mobile selection & highlight popups live in css/mobile-polish.css */
+/* 2. Unified Literary Editorial Typography for Me Page */
 
 
 html.is-mobile-viewport #mobile-me-view .mobile-header-title {
@@ -3728,7 +3700,7 @@ html.is-mobile-viewport body.mobile-ai-history-active .mobile-history-record {
 html.is-mobile-viewport body.mobile-ai-history-active .mobile-history-record + .mobile-history-record::before {
   content: ''; position: absolute; top: 0; left: 24px; right: 24px; height: 1px; background: var(--history-line);
 }
-html.is-mobile-viewport body.mobile-ai-history-active .mobile-history-record:active { background: color-mix(in srgb, var(--history-ink) 3%, transparent); }
+html.is-mobile-viewport body.mobile-ai-history-active .mobile-history-record:active { background: rgba(128, 128, 128, 0.06); background: color-mix(in srgb, var(--history-ink) 3%, transparent); }
 html.is-mobile-viewport body.mobile-ai-history-active .mobile-history-record-top {
   display: flex; justify-content: space-between; align-items: center; gap: 12px;
   font: 12px/1.5 var(--history-ui); color: var(--history-muted);
@@ -3774,6 +3746,7 @@ html.is-mobile-viewport body.mobile-ai-history-active .mobile-history-sec-label 
 html.is-mobile-viewport body.mobile-ai-history-active .mobile-history-jump {
   position: relative; border: 0; background: transparent; padding: 0 0 1px;
   font: 500 12.5px/1.4 var(--history-ui); color: var(--history-accent-ink);
+  border-bottom: 1px solid rgba(180, 110, 80, 0.4);
   border-bottom: 1px solid color-mix(in srgb, var(--history-accent-ink) 40%, transparent);
 }
 html.is-mobile-viewport body.mobile-ai-history-active .mobile-history-jump::after {
@@ -3823,6 +3796,7 @@ html.is-mobile-viewport body.mobile-ai-history-active .mobile-history-message.is
 }
 html.is-mobile-viewport body.mobile-ai-history-active .mobile-history-message.is-answer .ai-msg-content {
   font: 400 14.5px/1.82 var(--history-ui);
+  color: var(--history-ink);
   color: color-mix(in srgb, var(--history-ink) 90%, var(--history-paper));
   overflow-wrap: anywhere;
 }
@@ -3918,7 +3892,7 @@ html.is-mobile-viewport .reader-note-composer-card.is-mobile-sheet {
   border-left: 0;
   border-right: 0;
   border-bottom: 0;
-  padding-bottom: calc(10px + var(--safe-bottom, 0px));
+  padding-bottom: calc(10px + max(0px, var(--safe-bottom, 0px) - var(--ime-bottom, 0px)));
   box-shadow: 0 -10px 30px rgba(20, 18, 15, 0.16);
   z-index: 2400;
 }

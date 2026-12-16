@@ -1,7 +1,9 @@
 package com.lindenleaf.reader
 
 import android.app.Activity
+import android.app.ActivityManager
 import android.content.ContentValues
+import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -11,6 +13,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.util.Base64
 import androidx.core.content.FileProvider
+import androidx.webkit.WebViewCompat
 import app.tauri.annotation.Command
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
@@ -702,6 +705,67 @@ class LindenPlugin(private val activity: Activity) : Plugin(activity) {
             insets.put("ime", MainActivity.lastInsetsIme.toDouble())
             insets.put("keyboardOpen", MainActivity.lastInsetsIme > 50)
             invoke.resolve(insets)
+        } catch (e: Exception) {
+            invoke.reject(e.message ?: e.toString())
+        }
+    }
+
+    @Command
+    fun setImmersiveStatusBar(invoke: Invoke) {
+        try {
+            val hidden = invoke.getArgs().optBoolean("hidden", false)
+            (activity as? MainActivity)?.setImmersiveStatusBar(hidden)
+            invoke.resolve(JSObject().put("hidden", hidden))
+        } catch (e: Exception) {
+            invoke.reject(e.message ?: e.toString())
+        }
+    }
+
+    @Command
+    fun getMemoryProfile(invoke: Invoke) {
+        try {
+            val am = activity.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            var totalRamMb = 0
+            var availRamMb = 0
+            var lowMemory = false
+            var isLowRamDevice = false
+            var memoryClassMb = 0
+            var largeMemoryClassMb = 0
+            if (am != null) {
+                val memInfo = ActivityManager.MemoryInfo()
+                am.getMemoryInfo(memInfo)
+                totalRamMb = (memInfo.totalMem / (1024L * 1024L)).toInt().coerceAtLeast(0)
+                availRamMb = (memInfo.availMem / (1024L * 1024L)).toInt().coerceAtLeast(0)
+                lowMemory = memInfo.lowMemory
+                isLowRamDevice = am.isLowRamDevice
+                memoryClassMb = am.memoryClass
+                largeMemoryClassMb = am.largeMemoryClass
+            }
+            var webviewMajorVersion = 0
+            var webviewPackage = ""
+            try {
+                val pkgInfo = WebViewCompat.getCurrentWebViewPackage(activity)
+                if (pkgInfo != null) {
+                    webviewPackage = pkgInfo.packageName ?: ""
+                    val versionName = pkgInfo.versionName ?: ""
+                    webviewMajorVersion = versionName.substringBefore('.').takeWhile { it.isDigit() }.toIntOrNull() ?: 0
+                }
+            } catch (_: Throwable) {
+                // Ignore WebView package lookup errors on non-standard ROMs
+            }
+            // Tier thresholds are owned exclusively by JS memory-profile.js to avoid drift.
+            val res = JSObject()
+            res.put("totalRamMb", totalRamMb)
+            res.put("availRamMb", availRamMb)
+            res.put("lowMemory", lowMemory)
+            res.put("isLowRamDevice", isLowRamDevice)
+            res.put("memoryClassMb", memoryClassMb)
+            res.put("largeMemoryClassMb", largeMemoryClassMb)
+            res.put("sdkInt", Build.VERSION.SDK_INT)
+            res.put("webviewMajorVersion", webviewMajorVersion)
+            res.put("webviewPackage", webviewPackage)
+            res.put("tier", "")
+            invoke.resolve(res)
         } catch (e: Exception) {
             invoke.reject(e.message ?: e.toString())
         }

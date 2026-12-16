@@ -1,3 +1,4 @@
+import { trackPdfEdge } from './reading-interaction.js'
 // Independent PDF viewport shared by PDF.js and native Rust PDF engine.
 // Rendering is virtualized/cancellable; PDF.js owns its TextLayer, while
 // native selection is based on engine character geometry in page coordinates.
@@ -13,16 +14,24 @@ import {
     getHighlightInkColor,
     getHighlightStrokeHex,
 } from './highlight-palette.js'
+import { createMarker, paintMarker, calibrateHighlightOpacity, markerContextFromAnnotation } from '../foliate-js-main/marker.js'
+import { curlRaster } from './curl-geometry.js'
 import { resolvePdfPageFilter } from './pdf-color-filter.js'
 import { platformBridge, safeExternalUrl } from './platformBridge.js'
+import {
+    PdfRangeEditor,
+    PDF_RANGE_EDITOR_CSS,
+    buildSquigglySvgPath,
+    createSquigglySvgWave,
+    paintSquigglyCanvasLine,
+    quadBounds,
+    quadArea,
+    pointToQuadDistanceSq
+} from './pdf-range-editor.js'
+export { buildSquigglySvgPath }
 
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v))
 const sleepFrame = () => new Promise(requestAnimationFrame)
-
-const quadBounds = q => {
-    const xs = [q[0], q[2], q[4], q[6]], ys = [q[1], q[3], q[5], q[7]]
-    return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]
-}
 
 /**
  * Convert normalized OCR spans (horizontal, vertical, or explicit charRects)
@@ -95,53 +104,6 @@ export function buildOcrCharEntries(normalizedSpans) {
     }
     return chars
 }
-
-function pointToSegmentDistanceSq(px, py, x1, y1, x2, y2) {
-    const dx = x2 - x1, dy = y2 - y1
-    const lenSq = dx * dx + dy * dy
-    if (lenSq === 0) return (px - x1) * (px - x1) + (py - y1) * (py - y1)
-    let t = ((px - x1) * dx + (py - y1) * dy) / lenSq
-    t = Math.max(0, Math.min(1, t))
-    const nx = x1 + t * dx, ny = y1 + t * dy
-    return (px - nx) * (px - nx) + (py - ny) * (py - ny)
-}
-
-function quadArea(q) {
-    if (!q || q.length < 8) return 0
-    for (let i = 0; i < 8; i++) {
-        if (!Number.isFinite(q[i])) return 0
-    }
-    const x0 = q[0], y0 = q[1]
-    const x1 = q[2], y1 = q[3]
-    const x2 = q[6], y2 = q[7]
-    const x3 = q[4], y3 = q[5]
-    return 0.5 * Math.abs((x0*y1 - y0*x1) + (x1*y2 - y1*x2) + (x2*y3 - y2*x3) + (x3*y0 - y3*x0))
-}
-
-function isPointInQuad(px, py, q) {
-    const x0 = q[0], y0 = q[1]
-    const x1 = q[2], y1 = q[3]
-    const x2 = q[6], y2 = q[7]
-    const x3 = q[4], y3 = q[5]
-
-    const c0 = (x1 - x0) * (py - y0) - (y1 - y0) * (px - x0)
-    const c1 = (x2 - x1) * (py - y1) - (y2 - y1) * (px - x1)
-    const c2 = (x3 - x2) * (py - y2) - (y3 - y2) * (px - x2)
-    const c3 = (x0 - x3) * (py - y3) - (y0 - y3) * (px - x3)
-    const hasNeg = (c0 < -1e-5 || c1 < -1e-5 || c2 < -1e-5 || c3 < -1e-5)
-    const hasPos = (c0 > 1e-5 || c1 > 1e-5 || c2 > 1e-5 || c3 > 1e-5)
-    return !(hasNeg && hasPos)
-}
-
-function pointToQuadDistanceSq(px, py, q) {
-    if (isPointInQuad(px, py, q)) return 0
-    const d0 = pointToSegmentDistanceSq(px, py, q[0], q[1], q[2], q[3])
-    const d1 = pointToSegmentDistanceSq(px, py, q[2], q[3], q[6], q[7])
-    const d2 = pointToSegmentDistanceSq(px, py, q[6], q[7], q[4], q[5])
-    const d3 = pointToSegmentDistanceSq(px, py, q[4], q[5], q[0], q[1])
-    return Math.min(d0, d1, d2, d3)
-}
-
 
 export class PdfViewport {
     constructor(container, options = {}) {
@@ -259,39 +221,25 @@ export class PdfViewport {
         }
     }
 
-    /**
-     * Configure runtime resource budget (concurrency, pixel limit, cache memory)
-     * @param {object} [budget]
-     * @param {number} [budget.renderConcurrency]
-     * @param {number} [budget.maxCanvasPixels]
-     * @param {number} [budget.bitmapCacheLimitBytes]
-     * @param {number} [budget.bufferPages]
-     * @param {boolean} [budget.isLowMemoryDevice]
-     */
+    /** Configure runtime resource budget (concurrency, pixel limit, DPR cap, cache memory). */
     setResourceBudget(budget = {}) {
+        if (typeof budget.maxDpr === 'number' && budget.maxDpr > 0) this.options.maxDpr = budget.maxDpr
+        if (typeof budget.maxCompositePixels === 'number' && budget.maxCompositePixels > 0) this.options.maxCompositePixels = budget.maxCompositePixels
+        if (typeof budget.maxCompositeViewportFactor === 'number' && budget.maxCompositeViewportFactor > 0) this.options.maxCompositeViewportFactor = budget.maxCompositeViewportFactor
         if (typeof budget.renderConcurrency === 'number' && budget.renderConcurrency > 0) {
-            this._budgetRenderConcurrency = budget.renderConcurrency
-            this._updateRenderConcurrency()
+            this._budgetRenderConcurrency = budget.renderConcurrency; this._updateRenderConcurrency()
         }
-        if (typeof budget.maxCanvasPixels === 'number' && budget.maxCanvasPixels > 0) {
-            this.options.maxCanvasPixels = budget.maxCanvasPixels
-        }
-        if (typeof budget.bitmapCacheLimitBytes === 'number' && budget.bitmapCacheLimitBytes > 0) {
-            this._bitmapCacheLimitBytes = budget.bitmapCacheLimitBytes
-            this.options.bitmapCacheLimitBytes = budget.bitmapCacheLimitBytes
-            this._pruneBitmapCache(0)
-        }
-        if (typeof budget.bufferPages === 'number' && budget.bufferPages >= 0) {
-            this.options.bufferPages = budget.bufferPages
-        }
+        if (typeof budget.maxCanvasPixels === 'number' && budget.maxCanvasPixels > 0) this.options.maxCanvasPixels = budget.maxCanvasPixels
+        if (typeof budget.bufferPages === 'number' && budget.bufferPages >= 0) this.options.bufferPages = budget.bufferPages
         if (budget.isLowMemoryDevice) {
-            this._budgetRenderConcurrency = 1
-            this._renderConcurrency = 1
-            this.options.bufferPages = 1
-            this._bitmapCacheLimitBytes = 16 * 1024 * 1024
-            this.options.bitmapCacheLimitBytes = 16 * 1024 * 1024
-            this.options.maxCanvasPixels = 4_000_000
-            this._pruneBitmapCache(0)
+            this._budgetRenderConcurrency = 1; this._renderConcurrency = 1
+            if (typeof budget.bufferPages !== 'number') this.options.bufferPages = 1
+            if (typeof budget.maxCanvasPixels !== 'number') this.options.maxCanvasPixels = Math.min(this.options.maxCanvasPixels, 4_000_000)
+        }
+        const limitBytes = (typeof budget.bitmapCacheLimitBytes === 'number' && budget.bitmapCacheLimitBytes > 0)
+            ? budget.bitmapCacheLimitBytes : (budget.isLowMemoryDevice ? 16 * 1024 * 1024 : 0)
+        if (limitBytes > 0) {
+            this._bitmapCacheLimitBytes = limitBytes; this.options.bitmapCacheLimitBytes = limitBytes; this._pruneBitmapCache(0)
         }
     }
 
@@ -339,10 +287,14 @@ export class PdfViewport {
         .pdf-highlight-layer,.pdf-native-selection-layer,.pdf-multi-select-layer,.pdf-locate-pulse-layer{position:absolute;inset:0;pointer-events:none}
         .pdf-highlight-layer{z-index:3}.pdf-multi-select-layer{z-index:4}.pdf-native-selection-layer{z-index:5}.pdf-locate-pulse-layer{z-index:9}
         .pdf-native-selection-layer svg,.pdf-multi-select-layer svg,.pdf-locate-pulse-layer svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible;pointer-events:none}
-        .pdf-native-selection-layer polygon{fill:rgba(37,99,235,.28)}
-        .pdf-native-sel-handle{position:absolute;width:26px;height:26px;transform:translate(-50%,-2px);pointer-events:auto;touch-action:none;z-index:6;display:flex;align-items:flex-start;justify-content:center;cursor:grab}
-        .pdf-native-sel-handle::after{content:"";width:13px;height:13px;border-radius:50% 50% 50% 0;background:var(--accent-color,#2563eb);border:2px solid #fff;box-shadow:0 2px 6px rgba(0,0,0,.28);transform:rotate(-45deg);margin-top:2px}
-        .pdf-native-sel-handle[data-handle="start"]::after{border-radius:50% 50% 0 50%;transform:rotate(45deg)}
+        .pdf-native-selection-layer polygon{fill:rgba(218,119,86,.24)}
+        .pdf-native-sel-handle{position:absolute;width:44px;height:44px;transform:translate(-50%,0);pointer-events:auto;touch-action:none;z-index:6;display:flex;align-items:flex-start;justify-content:center;cursor:grab}
+        .pdf-native-sel-handle::after{content:"";width:15px;height:15px;border-radius:0 50% 50% 50%;background:var(--accent-primary,#da7756);border:2px solid #fff;box-shadow:0 2px 6px rgba(0,0,0,.28);transform:rotate(45deg);margin-top:4px}
+        .pdf-native-sel-handle[data-handle="start"]{transform:translate(-50%,-100%);align-items:flex-end}
+        .pdf-native-sel-handle[data-handle="start"]::after{border-radius:50% 50% 0 50%;transform:rotate(45deg);margin-top:0;margin-bottom:4px}
+        .pdf-native-sel-handle[data-handle="start"][data-flipped="below"]{transform:translate(-50%,0);align-items:flex-start}
+        .pdf-native-sel-handle[data-handle="start"][data-flipped="below"]::after{border-radius:0 50% 50% 50%;margin-bottom:0;margin-top:4px}
+        ${PDF_RANGE_EDITOR_CSS}
         .pdf-multi-select-layer polygon{fill:rgba(37,99,235,.26)}
         .pdf-multi-select-rect{position:absolute;background:rgba(37,99,235,.26);border-radius:2px;pointer-events:none}
         .pdf-locate-pulse-item{position:absolute;border-radius:2px;pointer-events:none;mix-blend-mode:multiply}
@@ -403,12 +355,12 @@ export class PdfViewport {
             if (this.interactionMode === 'draw') return
             const isAdditive = Boolean(e.ctrlKey || e.metaKey || this._ctrlSelectHeld)
             if (this.driver?.kind !== 'mupdf' && !this._onPdfDomSelectionChange) {
-                if (this._handleDomSelection(isAdditive)) this._hasPdfDomSelection = true
+                if (this._handleDomSelection(isAdditive)) this._suppressSelectionClick = true
             }
         })
         const captureDismissalState = (e) => {
             if (this.interactionMode === 'draw') return
-            if (e?.target?.closest?.('.pdf-native-sel-handle')) return
+            if (e?.target?.closest?.('.pdf-native-sel-handle, .pdf-hl-range-handle')) return
             if (e && (e.ctrlKey || e.metaKey)) this._ctrlSelectHeld = true
             const now = performance.now()
             const sel = window.getSelection?.()
@@ -447,6 +399,7 @@ export class PdfViewport {
         window.addEventListener('blur', this._modifierBlur)
         this.scrollArea.addEventListener('pointerdown', e => {
             if (this.driver?.kind !== 'mupdf') {
+                this._suppressSelectionClick = false
                 this._domSelectionDragId = (this._domSelectionDragId || 0) + 1
                 if (e.ctrlKey || e.metaKey) this._ctrlSelectHeld = true
             }
@@ -458,9 +411,9 @@ export class PdfViewport {
         })
         this.scrollArea.addEventListener('pointermove', e => this._nativePointerMove(e))
         this.scrollArea.addEventListener('pointerup', e => this._nativePointerUp(e))
-        this.scrollArea.addEventListener('pointercancel', () => {
+        this.scrollArea.addEventListener('pointercancel', e => {
             // Android cancels the page pointer when WebView begins a text selection.
-            if (this._nativeDrag) this.clearSelection()
+            if (this._nativeDrag?.pointerId === e.pointerId) this.clearSelection()
         })
         if (this.options.deferPdfTextLayer) {
             this._onPdfDomSelectionChange = () => {
@@ -483,6 +436,7 @@ export class PdfViewport {
         this.scrollArea.addEventListener('touchcancel', () => this._handleTouchCancel())
 
         this.scrollArea.addEventListener('click', async e => {
+            if (e?.target?.closest?.('.pdf-hl-range-handle')) return
             // pointerup is followed by click, even after a captured drag. Consume
             // that gesture's click; the next pointerdown arms normal dismissal.
             if (this._suppressSelectionClick) {
@@ -1069,8 +1023,12 @@ export class PdfViewport {
     }
 
     _findVisibleRange(bufferPages = this.options.bufferPages) {
+        if (!this.pageOffsets?.length || !this.scrollArea) {
+            const p = Number.isFinite(this.currentPage) ? this.currentPage : 0
+            return { first: p, last: p, start: p, end: p }
+        }
         const rows = this._ensureLayoutRows()
-        if (!this.pageOffsets.length || !rows.length) return { first: 0, last: 0, start: 0, end: 0 }
+        if (!rows.length) return { first: 0, last: 0, start: 0, end: 0 }
         const top = this.scrollArea.scrollTop, bottom = top + this.scrollArea.clientHeight
         const firstRow = Math.min(rows.length - 1, this._firstRowAt(top))
         let lastRow = firstRow
@@ -1373,25 +1331,21 @@ export class PdfViewport {
         }
     }
 
-    _unmountSlot(page, slot, { remounting = false } = {}) {
+    _unmountSlot(page, slot, { remounting = false, discardCanvas = false } = {}) {
         this.options.onSlotUnmount?.(page, slot)
         slot.renderAbort?.abort()
         if (slot.geometryIdleId != null) window.cancelIdleCallback?.(slot.geometryIdleId)
         if (slot.geometryTimer != null) clearTimeout(slot.geometryTimer)
-        if (!remounting) this._parkPageCanvas(page, slot)
-        try {
-            const canvases = slot.querySelectorAll('canvas')
-            for (const cvs of canvases) {
-                cvs.width = 0
-                cvs.height = 0
-            }
-        } catch (e) {}
+        if (!remounting && !discardCanvas) this._parkPageCanvas(page, slot)
+        if (discardCanvas) {
+            for (const r of [slot._fullRaster, slot._previewRaster]) { if (r?.canvas) { r.canvas.width = 0; r.canvas.height = 0; r.canvas.remove?.() } }
+            slot._fullRaster = null; slot._previewRaster = null
+        }
+        try { for (const cvs of slot.querySelectorAll('canvas')) { cvs.width = 0; cvs.height = 0 } } catch (e) {}
         slot.remove()
         this.activeSlots.delete(page)
         const inFlight = this._inFlightRenders.get(page)
-        if (inFlight && inFlight.slot === slot) {
-            this._inFlightRenders.delete(page)
-        }
+        if (inFlight && inFlight.slot === slot) this._inFlightRenders.delete(page)
         this._renderQueue = this._renderQueue.filter(x => x.page !== page || x.slot !== slot)
         this._activeRenders = Math.max(this._activeDriverTasks.size, this._inFlightRenders.size)
         if (!remounting) this._failPageReadyWaiters(page)
@@ -1614,7 +1568,8 @@ export class PdfViewport {
 
     _renderScale(page, forClippedViewport = false) {
         const size = this.pageSizes[page] || { width: 595, height: 842 }
-        let scale = this.scale * Math.min(window.devicePixelRatio || 1, 2)
+        const dprCap = (typeof this.options.maxDpr === 'number' && this.options.maxDpr > 0) ? this.options.maxDpr : 2
+        let scale = this.scale * Math.min(window.devicePixelRatio || 1, dprCap)
         if (forClippedViewport && this.driver?.kind === 'mupdf') {
             return scale
         }
@@ -1770,9 +1725,11 @@ export class PdfViewport {
                     let clipScale = unthrottledScale
                     const rawClipDevW = clipCssW * (clipScale / this.scale)
                     const rawClipDevH = clipCssH * (clipScale / this.scale)
-                    const maxCompositePixels = hasMobileTilePlanner
-                        ? Math.max(this.options.maxCanvasPixels, 8_000_000)
-                        : this.options.maxCanvasPixels
+                    const maxCompositePixels = this._computeMaxCompositePixels(
+                        this.scrollArea?.clientWidth || sWidth,
+                        this.scrollArea?.clientHeight || visHeight,
+                        hasMobileTilePlanner
+                    )
                     const edgeFactor = Math.min(1, (this.options.maxCanvasEdge - 2) / Math.max(1, rawClipDevW, rawClipDevH))
                     const pixelFactor = Math.min(1, Math.sqrt((maxCompositePixels * 0.98) / Math.max(1, rawClipDevW * rawClipDevH)))
                     clipScale *= Math.min(edgeFactor, pixelFactor)
@@ -2181,22 +2138,23 @@ export class PdfViewport {
         }
 
         const theme = typeof document !== 'undefined' ? (document.documentElement?.getAttribute?.('data-theme') || '') : ''
-        const isDark = theme === 'dark' || theme === 'black'
-
+        const isDark = theme === 'dark' || theme === 'black' || this.pageAppearance === 'night'
+        const calibratedOpacity = calibrateHighlightOpacity(this.options?.getMarkerOpacity?.() ?? 0.35, theme, isDark)
         for (const hl of highlights) {
             const segment = this._highlightSegment(hl, page)
             if (!segment) continue
-            const rawColor = hl.color || '#facc15'
-            const style = hl.style || 'highlight'
+            const rawColor = hl.color || '#facc15', style = hl.style || 'highlight'
             const strokeColor = getHighlightStrokeHex(rawColor, isDark)
-            const inkFill = getHighlightInkColor(rawColor, isDark, 0.38)
-
-            // Prefer accurate page-space quads when present
+            const inkFill = getHighlightInkColor(rawColor, isDark, calibratedOpacity)
+            const segs = Array.isArray(hl?.pdfTarget?.segments) ? hl.pdfTarget.segments : null
+            const firstSeg = !segs || segs[0]?.page === page, lastSeg = !segs || segs[segs.length - 1]?.page === page
             if (segment.quads && segment.quads.length > 0) {
-                const s = ensureSvg()
-                for (const q of segment.quads) {
-                    const poly = document.createElementNS('http://www.w3.org/2000/svg', 'polygon')
-                    poly.setAttribute('points', `${q[0]},${q[1]} ${q[2]},${q[3]} ${q[6]},${q[7]} ${q[4]},${q[5]}`)
+                const s = ensureSvg(), marker = style === 'highlight' && this.options?.useMarkerPen?.()
+                for (const [index, q] of segment.quads.entries()) {
+                    const poly = marker
+                        ? createMarker(q, index, 1, markerContextFromAnnotation(hl, { theme, isDark, isFirst: firstSeg && index === 0, isLast: lastSeg && index === segment.quads.length - 1 }))
+                        : document.createElementNS('http://www.w3.org/2000/svg', 'polygon')
+                    if (!marker) poly.setAttribute('points', `${q[0]},${q[1]} ${q[2]},${q[3]} ${q[6]},${q[7]} ${q[4]},${q[5]}`)
                     poly.setAttribute('class', `pdf-highlight-poly pdf-style-${style}`)
                     poly.dataset.id = hl.id
                     poly.style.pointerEvents = 'auto'
@@ -2238,15 +2196,8 @@ export class PdfViewport {
                         s.append(line)
                     } else if (style === 'squiggly') {
                         poly.setAttribute('fill', 'transparent')
-                        const line = document.createElementNS('http://www.w3.org/2000/svg', 'line')
-                        line.setAttribute('x1', q[4]); line.setAttribute('y1', q[5])
-                        line.setAttribute('x2', q[6]); line.setAttribute('y2', q[7])
-                        line.setAttribute('stroke', strokeColor)
-                        line.setAttribute('stroke-width', '2')
-                        line.setAttribute('stroke-dasharray', '2,2')
-                        line.setAttribute('vector-effect', 'non-scaling-stroke')
-                        line.style.pointerEvents = 'none'
-                        s.append(line)
+                        const wave = createSquigglySvgWave(q[4], q[5], q[6], q[7], strokeColor)
+                        if (wave) s.append(wave)
                     } else {
                         poly.setAttribute('fill', inkFill)
                     }
@@ -2271,26 +2222,17 @@ export class PdfViewport {
                     if (style === 'underline') el.style.borderBottom = `2.5px solid ${strokeColor}`
                     else if (style === 'dashed') el.style.borderBottom = `2px dashed ${strokeColor}`
                     else if (style === 'strikethrough') { el.style.borderBottom = `2px solid ${strokeColor}`; el.style.height = `${Math.max(0, y2 - y1) * 50}%` }
-                    else if (style === 'squiggly') { el.style.borderBottom = `2px dotted ${strokeColor}` }
+                    else if (style === 'squiggly') {
+                        const x0 = size.x0 || 0, y0 = size.y0 || 0
+                        const wave = createSquigglySvgWave(x0 + x1 * size.width, y0 + y2 * size.height, x0 + x2 * size.width, y0 + y2 * size.height, strokeColor)
+                        if (wave) ensureSvg().append(wave)
+                    }
                     else el.style.backgroundColor = inkFill
                     el.addEventListener('click', e => { e.stopPropagation(); this.options.onHighlightClick?.(hl, e, el.getBoundingClientRect()) })
                     layer.append(el)
                 }
             }
         }
-    }
-
-    _toRgba(color, alpha = .38) {
-        if (!color) return `rgba(250, 204, 21, ${alpha})`
-        if (color.startsWith('rgba')) return color
-        if (color.startsWith('rgb(')) return color.replace('rgb(', 'rgba(').replace(')', `, ${alpha})`)
-        const named = { yellow:[250, 204, 21], green:[34, 197, 94], blue:[59, 130, 246], pink:[236, 72, 153], purple:[168, 85, 247], red:[239, 68, 68], orange:[249, 115, 22], gray:[148, 163, 184] }
-        if (named[color.toLowerCase?.()]) return `rgba(${named[color.toLowerCase()].join(', ')}, ${alpha})`
-        if (/^#[0-9a-f]{3,6}$/i.test(color)) {
-            let c = color.slice(1); if (c.length === 3) c = c.split('').map(x => x + x).join('')
-            const n = parseInt(c, 16); return `rgba(${n>>16&255}, ${n>>8&255}, ${n&255}, ${alpha})`
-        }
-        return color
     }
 
     _handleDomSelection(isAdditive = false) {
@@ -2630,15 +2572,18 @@ export class PdfViewport {
 
     async _nativePointerDown(e) {
         if (this.interactionMode === 'draw' || this.driver?.kind !== 'mupdf' || e.button !== 0 || e.pointerType === 'touch') return
+        if (e?.target?.closest?.('.pdf-hl-range-handle')) return
         this._suppressSelectionClick = false
         this._nativeClickOnText = false
         const epoch = ++this._nativeGestureEpoch
-        this._nativeDrag = null
+        if (this._nativeDrag) this._releaseMouseDrag(this._nativeDrag)
         const hit = this._slotForPoint(e.clientX, e.clientY)
         if (!hit) return
         const isInsideSlot = e.clientX >= hit.rect.left && e.clientX <= hit.rect.right &&
             e.clientY >= hit.rect.top && e.clientY <= hit.rect.bottom
         if (!isInsideSlot) return
+        // MuPDF owns selection. Keep WebView from starting a second DOM drag.
+        if (!e.target?.closest?.('a,button,input')) e.preventDefault?.()
         const point = this._clientToPage(hit, e.clientX, e.clientY)
         // Register the gesture before the first async hit test. A fast release
         // must await it, rather than leave a drag alive after the button is up.
@@ -2660,19 +2605,28 @@ export class PdfViewport {
         }
         drag.ready = this._hitNativeChar(hit.page, point, 16).then(ch => {
             if (this._nativeDrag !== drag || epoch !== this._nativeGestureEpoch || this._destroyed) return false
-            if (!ch || this.interactionMode === 'draw') {
-                this._nativeDrag = null
+            // A press in the margin can still enter a text line while held.
+            if (this.interactionMode === 'draw') {
+                this._releaseMouseDrag(drag)
                 return false
             }
+            if (!ch) return true
             this._nativeClickOnText = true
             drag.anchor = { page: hit.page, index: ch.index, point }
             drag.focus = { ...drag.anchor }
             return true
-        }).catch(() => {
-            if (this._nativeDrag === drag) this._nativeDrag = null
+        }).catch(err => {
+            if (this._nativeDrag === drag) this._releaseMouseDrag(drag)
+            console.warn('[PDF] text hit test failed:', err)
             return false
         })
         await drag.ready
+    }
+
+    _releaseMouseDrag(drag) {
+        if (this._nativeDrag !== drag) return
+        this._nativeDrag = null
+        try { this.scrollArea.releasePointerCapture?.(drag.pointerId) } catch (_) {}
     }
 
     async _nativePointerMove(e) {
@@ -2680,10 +2634,6 @@ export class PdfViewport {
         const drag = this._nativeDrag
         if (!drag || drag.released || e.pointerId !== drag.pointerId) return
         if (e.pointerType === 'mouse' && (e.buttons & 1) === 0) {
-            this.clearSelection()
-            return
-        }
-        if (e.pointerType === 'mouse' && e.buttons !== 1) {
             this.clearSelection()
             return
         }
@@ -2717,7 +2667,7 @@ export class PdfViewport {
         const hit = this._slotForPoint(e.clientX, e.clientY)
         if (!hit) return
         const point = this._clientToPage(hit, e.clientX, e.clientY)
-        const hitPromise = this._hitNativeChar(hit.page, point, 36)
+        const hitPromise = this._hitNativeChar(hit.page, point, drag.anchor ? 36 : 8)
         drag.pendingHitPromise = hitPromise
         let ch = null
         try {
@@ -2728,6 +2678,11 @@ export class PdfViewport {
         if (!ch || this._nativeDrag !== drag || drag.epoch !== this._nativeGestureEpoch || this.interactionMode === 'draw') return
         if (drag.appliedMoveSeq && moveSeq <= drag.appliedMoveSeq) return
         drag.appliedMoveSeq = moveSeq
+        if (!drag.anchor) {
+            drag.anchor = { page: hit.page, index: ch.index, point }
+            drag.focus = drag.anchor
+            return
+        }
         if (drag.focus.page === hit.page && drag.focus.index === ch.index) return
         drag.focus = { page: hit.page, index: ch.index, point }
         if (!drag.released) this._scheduleNativePreview()
@@ -2747,6 +2702,10 @@ export class PdfViewport {
         // Incorporate latest move sample if still pending
         if (drag.pendingHitPromise) {
             try { await drag.pendingHitPromise } catch (_) {}
+        }
+        if (!drag.anchor) {
+            if (this._nativeDrag === drag) this._nativeDrag = null
+            return
         }
         // Sample final release position when coordinates moved OR no move hit was ever applied
         const finalX = e.clientX ?? drag.lastClientX
@@ -2807,6 +2766,7 @@ export class PdfViewport {
         this._touchHandleDrag = null
         this._touchNativeRange = null
         this._touchSelectionActive = false
+        this.endHighlightRangeEdit?.()
         if (this.scrollArea?.style?.touchAction === 'none') {
             this.scrollArea.style.touchAction = ''
         }
@@ -2887,6 +2847,7 @@ export class PdfViewport {
                 this._cancelPinch()
             }
             const touch = e.touches[0]
+            if (this._hlRangeEditor?._editing && e.target?.closest?.('.pdf-hl-range-handle')) return
             const handleEl = e.target?.closest?.('.pdf-native-sel-handle')
             if (handleEl && this.driver?.kind === 'mupdf' && this.interactionMode !== 'draw' && this._touchNativeRange) {
                 if (e.cancelable) e.preventDefault()
@@ -2902,13 +2863,16 @@ export class PdfViewport {
                 const epoch = ++this._nativeGestureEpoch
                 if (this.scrollArea?.style) this.scrollArea.style.touchAction = 'none'
                 this._touchSelectionActive = true
+                const flippedBelow = handleEl.dataset.flipped === 'below'
+                const yOffset = role === 'start' ? (flippedBelow ? -16 : 18) : -18
                 this._touchHandleDrag = {
                     role,
                     epoch,
                     anchor,
                     focus,
+                    yOffset,
                     lastClientX: touch.clientX,
-                    lastClientY: touch.clientY,
+                    lastClientY: touch.clientY + yOffset,
                     moved: true,
                     moveSeq: 0,
                     appliedMoveSeq: 0,
@@ -2967,7 +2931,11 @@ export class PdfViewport {
         if (activeTouchDrag && e.touches.length === 1) {
             if (e.cancelable) e.preventDefault()
             const touch = e.touches[0]
-            this._updateTouchNativeDrag(touch.clientX, touch.clientY)
+            const yOffset = this._touchHandleDrag ? (this._touchHandleDrag.yOffset || 0) : 0
+            const update = () => this._updateTouchNativeDrag(touch.clientX, touch.clientY + yOffset)
+            trackPdfEdge(this.scrollArea, activeTouchDrag, touch.clientY,
+                () => !this._destroyed && !activeTouchDrag.released && (this._touchHandleDrag || this._touchNativeDrag) === activeTouchDrag, update)
+            update()
             return
         }
         if (this._singleTouchStart && e.touches.length === 1) {
@@ -3114,7 +3082,7 @@ export class PdfViewport {
                             this.clearSelection()
                             return
                         }
-                        this.options.onTap()
+                        this.options.onTap({ clientX: touch.clientX, clientY: touch.clientY })
                     }, 330)
                 }
             }
@@ -3296,7 +3264,7 @@ export class PdfViewport {
         }
         const touch = e?.changedTouches?.[0]
         if (touch && drag.moved) {
-            const finalPos = await this._touchPointToPageChar(touch.clientX, touch.clientY, 42).catch(() => null)
+            const finalPos = await this._touchPointToPageChar(touch.clientX, touch.clientY + (drag.yOffset || 0), 42).catch(() => null)
             if (finalPos && drag.epoch === this._nativeGestureEpoch) {
                 if (drag === this._touchNativeDrag) {
                     if (this._compareNativePos(finalPos, drag.originStart) < 0) {
@@ -3474,7 +3442,7 @@ export class PdfViewport {
 
     async _updateNativePreview() {
         const drag = this._touchHandleDrag || this._touchNativeDrag || this._nativeDrag
-        if (!drag || drag.released) return
+        if (!drag?.anchor || !drag.focus || drag.released) return
         const previewSeq = (drag.previewSeq = (drag.previewSeq || 0) + 1)
         const epoch = drag.epoch
         const isCurrentDrag = () => (this._touchHandleDrag || this._touchNativeDrag || this._nativeDrag) === drag
@@ -3517,39 +3485,54 @@ export class PdfViewport {
         for (const [page, slot] of this.activeSlots) this._renderNativePreviewForPage(page, slot.querySelector('.pdf-native-selection-layer'))
     }
 
+    _getHlRangeEditor() { return this._hlRangeEditor || (this._hlRangeEditor = new PdfRangeEditor(this)) }
+    beginHighlightRangeEdit(hl) { return this._getHlRangeEditor().begin(hl) }
+    refreshHighlightRangeEdit(hl) { return this._hlRangeEditor?.refresh(hl) }
+    endHighlightRangeEdit() { return this._hlRangeEditor?.end() }
+
     _renderNativePreviewForPage(page, layer) {
         if (!layer) return
         const segment = this._nativePreview?.find(x => x.page === page)
         if (!segment?.quads?.length) {
+            if (this._hlRangeEditor?.renderForPage(page, layer)) return
             if (layer.firstChild) layer.replaceChildren()
             return
         }
         const size = this.pageSizes[page] || { width: 595, height: 842, x0: 0, y0: 0 }
         const x0 = size.x0 || 0, y0 = size.y0 || 0
         const pageW = Math.max(0.001, size.width), pageH = Math.max(0.001, size.height)
-        const svg = document.createElementNS('http://www.w3.org/2000/svg','svg')
+        // Keep the selection surface mounted as the focus crosses lines and pages.
+        const svg = layer.querySelector('svg[data-selection]') ||
+            document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+        svg.setAttribute('data-selection', '')
         svg.setAttribute('viewBox', `${x0} ${y0} ${size.width} ${size.height}`)
-        for (const q of segment.quads) {
-            const poly = document.createElementNS('http://www.w3.org/2000/svg','polygon')
-            poly.setAttribute('points', `${q[0]},${q[1]} ${q[2]},${q[3]} ${q[6]},${q[7]} ${q[4]},${q[5]}`)
-            svg.append(poly)
-        }
+        segment.quads.forEach((q, i) => {
+            const poly = svg.children[i] || document.createElementNS(svg.namespaceURI, 'polygon')
+            const points = `${q[0]},${q[1]} ${q[2]},${q[3]} ${q[6]},${q[7]} ${q[4]},${q[5]}`
+            if (poly.getAttribute('points') !== points) poly.setAttribute('points', points)
+            if (!poly.parentNode) svg.append(poly)
+        })
+        while (svg.childElementCount > segment.quads.length) svg.lastElementChild.remove()
+        if (!this._touchSelectionActive && layer.firstChild === svg && !svg.nextSibling) return
         const nodes = [svg]
         if (this._touchSelectionActive) {
             const nonEmpty = this._nativePreview.filter(seg => seg?.quads?.length)
             const firstSeg = nonEmpty[0]
             const lastSeg = nonEmpty[nonEmpty.length - 1]
-            const makeHandle = (role, px, py) => {
+            const makeHandle = (role, px, py, flippedBelow = false) => {
                 const handle = document.createElement('div')
                 handle.className = 'pdf-native-sel-handle'
                 handle.dataset.handle = role
+                if (flippedBelow) handle.dataset.flipped = 'below'
                 handle.style.left = `${clamp(((px - x0) / pageW) * 100, 0, 100)}%`
                 handle.style.top = `${clamp(((py - y0) / pageH) * 100, 0, 100)}%`
                 return handle
             }
             if (firstSeg?.page === page) {
                 const q = firstSeg.quads[0]
-                nodes.push(makeHandle('start', q[4] ?? q[0], q[5] ?? q[3]))
+                const topY = q[1] ?? q[3] ?? 0
+                const flipBelow = (topY - y0) < Math.min(26, pageH * 0.035)
+                nodes.push(makeHandle('start', flipBelow ? (q[4] ?? q[0]) : (q[0] ?? q[4]), flipBelow ? (q[5] ?? q[3]) : topY, flipBelow))
             }
             if (lastSeg?.page === page) {
                 const q = lastSeg.quads[lastSeg.quads.length - 1]
@@ -3754,6 +3737,7 @@ export class PdfViewport {
         this._currentPdfFilter = filterVal || ''
         this.visualVersion = (this.visualVersion || 0) + 1
         this._refreshAllImagePreservation()
+        this.repaintHighlights()
     }
 
     setPreserveImagesInDarkMode(enabled) {
@@ -4360,19 +4344,14 @@ export class PdfViewport {
         const t = this.getPageViewportTransform(pageIndex, options)
         const vw = t.viewportWidth
         const vh = t.viewportHeight
-        const deviceDpr = (typeof window !== 'undefined' ? window.devicePixelRatio : 1) || 1
-        const dpr = clamp(
-            deviceDpr,
-            1,
-            options.maxDpr || Math.min(Math.max(deviceDpr, 2), 3)
-        )
-
+        const { pixelWidth, pixelHeight, dpr } = curlRaster(vw, vh, Math.min(
+            globalThis.devicePixelRatio || 1, options.maxDpr || this.options?.maxDpr || Infinity))
         const outCanvas = document.createElement('canvas')
-        outCanvas.width = Math.max(1, Math.round(vw * dpr))
-        outCanvas.height = Math.max(1, Math.round(vh * dpr))
+        outCanvas.width = pixelWidth
+        outCanvas.height = pixelHeight
         const ctx = outCanvas.getContext?.('2d')
         if (!ctx) return null
-        ctx.scale(dpr, dpr)
+        ctx.scale(pixelWidth / vw, pixelHeight / vh)
 
         const containerStyle = (typeof Element !== 'undefined' && this.container instanceof Element && typeof getComputedStyle === 'function')
             ? getComputedStyle(this.container)
@@ -4431,23 +4410,25 @@ export class PdfViewport {
         const pageHighlights = this.highlightsByPage?.get(pageIndex)
         if (pageHighlights?.length && t.pageWidth > 0 && t.pageHeight > 0) {
             const theme = document.documentElement?.getAttribute?.('data-theme') || ''
-            const hlBlend = (theme === 'dark' || theme === 'black' || this.pageAppearance === 'night')
-                ? 'screen'
-                : 'multiply'
+            const isDark = theme === 'dark' || theme === 'black' || this.pageAppearance === 'night'
+            const calibratedOpacity = calibrateHighlightOpacity(this.options?.getMarkerOpacity?.() ?? 0.35, theme, isDark)
+            const hlBlend = isDark ? 'screen' : 'multiply'
             ctx.save()
             for (const hl of pageHighlights) {
-                const seg = this._highlightSegment?.(hl, pageIndex)
-                const color = hl.color || '#facc15'
-                const style = hl.style || 'highlight'
+                const seg = this._highlightSegment?.(hl, pageIndex), color = hl.color || '#facc15', style = hl.style || 'highlight'
+                const segs = Array.isArray(hl?.pdfTarget?.segments) ? hl.pdfTarget.segments : null
+                const firstSeg = !segs || segs[0]?.page === pageIndex, lastSeg = !segs || segs[segs.length - 1]?.page === pageIndex
                 if (seg?.quads?.length) {
-                    for (const q of seg.quads) {
-                        const p0 = t.pageToViewportPoint(q[0], q[1])
-                        const p1 = t.pageToViewportPoint(q[2], q[3])
-                        const p2 = t.pageToViewportPoint(q[6], q[7])
-                        const p3 = t.pageToViewportPoint(q[4], q[5])
+                    for (const [index, q] of seg.quads.entries()) {
+                        const p0 = t.pageToViewportPoint(q[0], q[1]), p1 = t.pageToViewportPoint(q[2], q[3])
+                        const p2 = t.pageToViewportPoint(q[6], q[7]), p3 = t.pageToViewportPoint(q[4], q[5])
                         if (style === 'highlight') {
                             ctx.globalCompositeOperation = hlBlend
-                            ctx.fillStyle = this._toRgba(color, 0.38)
+                            ctx.fillStyle = getHighlightInkColor(color, isDark, calibratedOpacity)
+                            if (this.options?.useMarkerPen?.()) {
+                                paintMarker(ctx, [p0.x, p0.y, p1.x, p1.y, p3.x, p3.y, p2.x, p2.y], index, markerContextFromAnnotation(hl, { theme, isDark, isFirst: firstSeg && index === 0, isLast: lastSeg && index === seg.quads.length - 1 }))
+                                continue
+                            }
                             ctx.beginPath()
                             ctx.moveTo(p0.x, p0.y)
                             ctx.lineTo(p1.x, p1.y)
@@ -4455,11 +4436,13 @@ export class PdfViewport {
                             ctx.lineTo(p3.x, p3.y)
                             ctx.closePath()
                             ctx.fill()
+                        } else if (style === 'squiggly') {
+                            paintSquigglyCanvasLine(ctx, p3.x, p3.y, p2.x, p2.y, getHighlightStrokeHex(color, isDark))
                         } else {
                             ctx.globalCompositeOperation = 'source-over'
-                            ctx.strokeStyle = style === 'dashed' && color === '#facc15' ? '#64748b' : color
+                            ctx.strokeStyle = getHighlightStrokeHex(color, isDark)
                             ctx.lineWidth = style === 'underline' ? 2.5 : 2
-                            ctx.setLineDash(style === 'dashed' ? [4, 3] : style === 'squiggly' ? [2, 2] : [])
+                            ctx.setLineDash(style === 'dashed' ? [4, 3] : [])
                             ctx.beginPath()
                             if (style === 'strikethrough') {
                                 ctx.moveTo((p0.x + p3.x) / 2, (p0.y + p3.y) / 2)
@@ -4477,13 +4460,15 @@ export class PdfViewport {
                         const box = t.normalizedToViewportRect(rect[0], rect[1], rect[2], rect[3])
                         if (style === 'highlight') {
                             ctx.globalCompositeOperation = hlBlend
-                            ctx.fillStyle = this._toRgba(color, 0.38)
+                            ctx.fillStyle = getHighlightInkColor(color, isDark, this.options?.getMarkerOpacity?.() ?? 0.35)
                             ctx.fillRect(box.x, box.y, box.width, box.height)
+                        } else if (style === 'squiggly') {
+                            paintSquigglyCanvasLine(ctx, box.x, box.y + box.height, box.x + box.width, box.y + box.height, getHighlightStrokeHex(color, isDark))
                         } else {
                             ctx.globalCompositeOperation = 'source-over'
-                            ctx.strokeStyle = style === 'dashed' && color === '#facc15' ? '#64748b' : color
+                            ctx.strokeStyle = getHighlightStrokeHex(color, isDark)
                             ctx.lineWidth = style === 'underline' ? 2.5 : 2
-                            ctx.setLineDash(style === 'dashed' ? [4, 3] : style === 'squiggly' ? [2, 2] : [])
+                            ctx.setLineDash(style === 'dashed' ? [4, 3] : [])
                             ctx.beginPath()
                             const ly = style === 'strikethrough' ? (box.y + box.height * 0.5) : (box.y + box.height)
                             ctx.moveTo(box.x, ly)
@@ -4508,6 +4493,7 @@ export class PdfViewport {
 
         return {
             canvas: outCanvas,
+            textureDpr: dpr,
             width: vw,
             height: vh,
             bgColor,
@@ -4732,6 +4718,10 @@ export class PdfViewport {
                 this.highlightsByPage.get(page).push(hl)
             }
         }
+        this.repaintHighlights()
+    }
+
+    repaintHighlights() {
         for (const [page, slot] of this.activeSlots) this._renderHighlightsForPage(page, slot.querySelector('.pdf-highlight-layer'))
     }
 
@@ -4997,72 +4987,82 @@ export class PdfViewport {
         if (wasActive) this._emitAutoScrollState()
     }
 
+    _computeMaxCompositePixels(vpWidth, vpHeight, hasMobileTilePlanner = false) {
+        const cap = this.options.maxCompositePixels || this.options.maxCanvasPixels
+        if (!hasMobileTilePlanner) return Math.min(this.options.maxCanvasPixels, cap)
+        const effDpr = Math.min((typeof window !== 'undefined' ? window.devicePixelRatio : 1) || 1, (typeof this.options.maxDpr === 'number' && this.options.maxDpr > 0) ? this.options.maxDpr : 2)
+        const vpPx = Math.max(1, (vpWidth || 800) * (vpHeight || 600))
+        return Math.min(cap, Math.max(Math.min(cap, 1_500_000), Math.round(vpPx * effDpr * effDpr * (this.options.maxCompositeViewportFactor || 2.2))))
+    }
+    trimMemory(severity = 'moderate') {
+        if (this._destroyed) return
+        clearTimeout(this._prefetchTimer); this._prefetchTimer = null
+        const keepPages = new Set()
+        const vis = typeof this._findVisibleRange === 'function' ? this._findVisibleRange(0) : null
+        if (vis && Number.isFinite(vis.first) && Number.isFinite(vis.last) && vis.last >= vis.first) {
+            for (let p = vis.first; p <= vis.last; p++) keepPages.add(p)
+        }
+        if (Number.isFinite(this.currentPage)) keepPages.add(this.currentPage)
+        this._renderQueue = (this._renderQueue || []).filter(item => keepPages.has(item.page))
+        for (const [page, task] of Array.from((this._inFlightRenders || new Map()).entries())) {
+            if (!keepPages.has(page)) { task.abortController?.abort(); this._inFlightRenders.delete(page) }
+        }
+        if (severity === 'critical' || severity === 'background') {
+            for (const [page, slot] of Array.from(this.activeSlots.entries())) {
+                if (!keepPages.has(page)) this._unmountSlot(page, slot, { discardCanvas: true })
+            }
+            this._clearBitmapCache()
+            if (severity === 'critical') { this._nativeGeometry.clear(); this._nativeGeometryUse.clear() }
+        } else {
+            for (const [key, entry] of Array.from(this._bitmapCache.entries())) {
+                if (keepPages.has(entry.page)) continue
+                const canvas = this._takePageCanvas(key); if (canvas) canvas.width = canvas.height = 0
+            }
+        }
+    }
+    resumeFromBackground() {
+        if (this._destroyed || !this.pageOffsets?.length) return
+        this._renderVisibleSlots?.(false)
+    }
+    async destroyAsync() { const d = this.driver; this.destroy(); return await d?.destroyAsync?.() }
+
     destroy() {
         if (this._destroyed) return
         this._destroyed = true
         if (this._onPdfDomSelectionChange) document.removeEventListener('selectionchange', this._onPdfDomSelectionChange)
-        clearTimeout(this._pdfTextTimer)
-        this._pdfTextTimer = null
-        clearTimeout(this._pdfTextPressTimer)
-        this._pdfTextPressTimer = null
-        clearTimeout(this._prefetchTimer)
-        this._prefetchTimer = null
-        clearTimeout(this._zoomRefineTimer)
-        this._zoomRefineTimer = null
-        clearTimeout(this._scrollPositionTimer)
-        this._scrollPositionTimer = null
-        clearTimeout(this._navigationRenderTimer)
-        this._navigationRenderTimer = null
-        this._navigationRenderPending = null
-        this._navigationBurstCount = 0
-        this._cancelAllPageReadyWaiters(false)
-        this._notifyNavIdle(false)
-        this.clearLocatePulse()
+        clearTimeout(this._pdfTextTimer); this._pdfTextTimer = null
+        clearTimeout(this._pdfTextPressTimer); this._pdfTextPressTimer = null
+        clearTimeout(this._prefetchTimer); this._prefetchTimer = null
+        clearTimeout(this._zoomRefineTimer); this._zoomRefineTimer = null
+        clearTimeout(this._scrollPositionTimer); this._scrollPositionTimer = null
+        clearTimeout(this._navigationRenderTimer); this._navigationRenderTimer = null
+        this._navigationRenderPending = null; this._navigationBurstCount = 0
+        this._cancelAllPageReadyWaiters(false); this._notifyNavIdle(false)
+        this.clearLocatePulse(); this.endHighlightRangeEdit?.()
         if (this._modifierKeyDown) window.removeEventListener('keydown', this._modifierKeyDown)
         if (this._navigationKeyUp) window.removeEventListener('keyup', this._navigationKeyUp)
         if (this._modifierBlur) window.removeEventListener('blur', this._modifierBlur)
-        this.stopAutoScroll?.()
-        this._resizeObserver?.disconnect()
-        clearTimeout(this._singleTapTimer)
-        this._cancelPinch?.()
+        this.stopAutoScroll?.(); this._resizeObserver?.disconnect()
+        clearTimeout(this._singleTapTimer); this._cancelPinch?.()
         this._nativeGestureEpoch++
         this._loadGeneration = (this._loadGeneration || 0) + 1
         this.visualVersion = (this.visualVersion || 0) + 1
-        this._geometryAbort?.abort()
-        this._geometryQueue.length = 0
-        this._geometryQueued.clear()
+        this._geometryAbort?.abort(); this._geometryQueue.length = 0; this._geometryQueued.clear()
         if (this._outlineTimer != null) clearTimeout(this._outlineTimer)
         this._renderQueue.length = 0
         for (const inflight of this._inFlightRenders.values()) inflight.abortController?.abort()
-        this._inFlightRenders.clear()
-        this._activeDriverTasks.clear()
-        this._activeRenders = 0
-        for (const [page, slot] of Array.from(this.activeSlots.entries())) {
-            this._unmountSlot(page, slot)
-        }
-        this.activeSlots.clear()
-        this.highlightsByPage.clear()
-        this._clearBitmapCache()
-        this._nativeGeometry.clear()
-        this._nativeGeometryUse.clear()
-        this._pageOcrData?.clear()
-        this._pageOcrSpans?.clear()
-        this._hasPdfDomSelection = false
-        this._gestureHadPdfSelection = false
-        this._multiSelections = []
-        this._lastSingleSelection = null
-        this._ctrlSelectHeld = false
-        this._nativeDrag = null
-        this._touchNativeDrag = null
-        this._touchHandleDrag = null
-        this._touchNativeRange = null
-        this._touchSelectionActive = false
-        this._nativePreview = null
+        this._inFlightRenders.clear(); this._activeDriverTasks.clear(); this._activeRenders = 0
+        for (const [page, slot] of Array.from(this.activeSlots.entries())) this._unmountSlot(page, slot, { discardCanvas: true })
+        this.activeSlots.clear(); this.highlightsByPage.clear(); this._clearBitmapCache()
+        this._nativeGeometry.clear(); this._nativeGeometryUse.clear()
+        this._pageOcrData?.clear(); this._pageOcrSpans?.clear()
+        this._hasPdfDomSelection = false; this._gestureHadPdfSelection = false
+        this._multiSelections = []; this._lastSingleSelection = null; this._ctrlSelectHeld = false
+        this._nativeDrag = null; this._touchNativeDrag = null; this._touchHandleDrag = null
+        this._touchNativeRange = null; this._touchSelectionActive = false; this._nativePreview = null
         if (this._previewRaf) cancelAnimationFrame(this._previewRaf)
-        this._previewRaf = null
-        this._isClearingSelection = false
-        this.driver?.destroy?.()
-        this.driver = null
+        this._previewRaf = null; this._isClearingSelection = false
+        this.driver?.destroy?.(); this.driver = null
         this.container.innerHTML = ''
     }
 }

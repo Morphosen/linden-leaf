@@ -493,6 +493,22 @@ await runAsyncTest('M03: Async drag move sequence, pending pointerup, and stale 
     await doublePending
     assert.strictEqual(staleDoubleEmitted, false, 'Cancelled doubleclick must never emit stale selection')
 
+    // A press outside the text should acquire an anchor on entering the line.
+    const margin = make()
+    margin._slotForPoint = () => ({ page: 0, rect: { left: 0, top: 0, right: 200, bottom: 100 } })
+    margin._hitNativeChar = async (_page, [x]) => x < 30 ? null : { index: x }
+    margin._clearNativePreview = () => {}
+    margin._redrawMultiSelections = () => {}
+    let selectedRange
+    margin._finalizeNativeSelection = async (a, b) => { selectedRange = [a.index, b.index] }
+    await margin._nativePointerDown({ ...event(5), button: 0 })
+    await margin._nativePointerMove(event(30))
+    await margin._nativePointerMove(event(60))
+    await margin._nativePointerUp(event(60))
+    assert.deepStrictEqual(selectedRange, [30, 60])
+    assert.strictEqual(margin._nativeDrag, null)
+    assert.strictEqual(margin._suppressSelectionClick, true)
+
     // Sub-test 4: Right click cancels drag
     const rc = make()
     rc._nativeDrag = drag()
@@ -2306,9 +2322,14 @@ await runAsyncTest('PDF settings: Android preference and bounded legacy snapshot
     }
     try {
         assert.strictEqual(await bridge.hasNativePdfBackend(), true)
-        assert.strictEqual(bridge.getAndroidPdfEngine(), 'pdfjs')
+        assert.strictEqual(bridge.getAndroidPdfEngine(), 'mupdf')
+        assert.strictEqual(bridge.hasExplicitAndroidPdfEnginePreference(), false)
+        assert.strictEqual(await bridge.isNativePdfAvailable(), true)
+        assert.strictEqual(bridge.getPdfParallelRendering(), false)
+        bridge.setAndroidPdfEngine('pdfjs')
+        assert.strictEqual(prefs.get('linden_android_pdf_engine'), 'pdfjs')
+        assert.strictEqual(bridge.hasExplicitAndroidPdfEnginePreference(), true)
         assert.strictEqual(await bridge.isNativePdfAvailable(), false)
-        assert.strictEqual(calls.length, 1, 'PDF.js does not invoke the native engine or stage a copy')
         bridge.setAndroidPdfEngine('mupdf')
         assert.strictEqual(prefs.get('linden_android_pdf_engine'), 'mupdf')
         assert.strictEqual(await bridge.isNativePdfAvailable(), true)
@@ -2382,6 +2403,36 @@ await runAsyncTest('PDF switching reuses a native-only book and falls back on na
         assert.strictEqual(fallback.kind, 'pdfjs')
         fallback.destroy()
         assert.deepStrictEqual(calls, ['mupdf', 'pdfjs', 'mupdf', 'pdfjs'])
+
+        // db.getBookFileSnapshot reconstructs a linked file without the
+        // transient directReadOnly option, even on the first external open.
+        const path = 'E:/中文目录/linked file.pdf'
+        const linked = {
+            nativePath: path, nativeSnapshotPath: null, nativeSnapshotOnly: true,
+            nativeSnapshotSize: blob.size, blob, sourceDescriptor: { kind: 'linked-file', path }
+        }
+        const opens = []
+        MuPdfTauriDriver.prototype.open = async args => { opens.push(args); return { numPages: 135 } }
+        const direct = new AdaptivePdfDriver({ snapshot: linked })
+        await direct.open({ blob, nativePath: path, directReadOnly: false })
+        assert.strictEqual(direct.kind, 'mupdf')
+        assert.strictEqual(opens[0].directReadOnly, true)
+        assert.strictEqual(opens[0].nativePath, path)
+        assert.strictEqual(opens[0].expectedSize, blob.size)
+        direct.destroy()
+
+        const cached = new AdaptivePdfDriver({ snapshot: { ...linked, ...snapshot } })
+        await cached.open({})
+        assert.strictEqual(opens[1].nativePath, snapshot.nativeSnapshotPath)
+        assert.ok(!opens[1].directReadOnly, 'Private snapshots must keep snapshot validation')
+        cached.destroy()
+
+        nativeRequested = false
+        const web = new AdaptivePdfDriver({ snapshot: linked })
+        await web.open({})
+        assert.strictEqual(web.kind, 'pdfjs')
+        assert.strictEqual(opens.length, 2, 'Unavailable native backend must not receive a linked path')
+        web.destroy()
     } finally {
         MuPdfTauriDriver.isAvailable = original.availability
         MuPdfTauriDriver.prototype.open = original.nativeOpen
@@ -2401,8 +2452,10 @@ await runAsyncTest('PDF settings respect a one-thread Windows budget and survive
     })
     try {
         bridge.setResourceBudget({ isLowMemoryDevice: false, maxConcurrent: 2 })
-        assert.strictEqual(bridge.getAndroidPdfEngine(), 'pdfjs')
+        assert.strictEqual(bridge.getAndroidPdfEngine(), 'mupdf')
         assert.strictEqual(bridge.getPdfParallelRendering(), false)
+        bridge.setAndroidPdfEngine('pdfjs')
+        assert.strictEqual(bridge.getAndroidPdfEngine(), 'pdfjs')
         bridge.setAndroidPdfEngine('mupdf')
         bridge.setPdfParallelRendering(true)
         assert.strictEqual(bridge.getAndroidPdfEngine(), 'mupdf')
@@ -3019,6 +3072,36 @@ await runAsyncTest('R5: Foliate texture neighbors follow physical page identity 
     assert.equal(cache.get('current'), null)
 })
 
+await runAsyncTest('Page curl: match fractional display density, bound large rasters and preserve ink on the reverse', async () => {
+    const { curlRaster } = await import('../js/curl-geometry.js')
+    const { computeCurlThemeParams } = await import('../js/curl-webgl.js')
+    const phone = curlRaster(390, 844, 3.5)
+    assert.deepEqual([phone.pixelWidth, phone.pixelHeight], [1365, 2954])
+    const fractional = curlRaster(411, 829, 2.625)
+    assert.equal(fractional.pixelHeight, Math.round(829 * 2.625))
+    const tablet = curlRaster(1536, 2048, 4)
+    assert.ok(tablet.pixelHeight * tablet.pixelWidth <= 6000000)
+    assert.equal(tablet.pages, 2)
+    for (const paper of ['#faf9f5', '#151515']) {
+        const theme = computeCurlThemeParams(paper)
+        assert.ok(theme.bleedAlpha >= .28 && theme.bleedAlpha < .5)
+    }
+})
+
+await runAsyncTest('Marker: stable pigment layers for short, vertical and skewed lines', async () => {
+    const { markerLayers } = await import('../foliate-js-main/marker.js')
+    for (const quad of [[1, 0, 3, 0, 1, 20, 3, 20], [10, 0, 10, 80, 0, 0, 0, 80], [1, 1, 120, 3, 2, 16, 121, 18]]) {
+        const layers = markerLayers(quad, 1)
+        assert.deepEqual(layers, markerLayers(quad, 1))
+        assert.ok(layers.length > 1)
+        for (const layer of layers) {
+            assert.doesNotMatch(layer.path, /NaN|Infinity/)
+            assert.ok(layer.density > 0 && layer.density <= 1)
+        }
+    }
+    assert.deepEqual(markerLayers([0, 0, 0, 0, 0, 10, 0, 10]), [])
+})
+
 await runAsyncTest('R7: completed Foliate curl uses exactly one paginator commit', async () => {
     const { FoliatePageTurnAdapter, PageTurnController } = await import('../js/page-turn-controller.js')
     const calls = []
@@ -3391,11 +3474,11 @@ test('R4: reader-style-builder defaults, mobile migration preservation, and lega
 
     const desktopDefaults = getDefaultReaderSettings({ isMobile: false, viewportWidth: 1440, viewportHeight: 900 })
     const mobileDefaults = getDefaultReaderSettings({ isMobile: true, viewportWidth: 390, viewportHeight: 844 })
-    assert.strictEqual(desktopDefaults.preserveOriginalStyles, true, 'Desktop default preserveOriginalStyles must be true')
-    assert.strictEqual(mobileDefaults.preserveOriginalStyles, true, 'Mobile default preserveOriginalStyles must be true')
+    assert.strictEqual(desktopDefaults.preserveOriginalStyles, false, 'Default desktop typography prioritizes custom serif over raw publisher styles')
+    assert.strictEqual(mobileDefaults.preserveOriginalStyles, false, 'Default mobile typography prioritizes custom serif over raw publisher styles')
     assert.strictEqual(desktopDefaults.margin, 48)
     assert.strictEqual(desktopDefaults.columnCount, '2')
-    assert.strictEqual(mobileDefaults.margin, 20)
+    assert.strictEqual(mobileDefaults.margin, 24)
     assert.strictEqual(mobileDefaults.columnCount, '1')
 
     const explicitDesktopSavedOnMobile = migrateLegacyReaderSettings(
@@ -5090,6 +5173,7 @@ await runAsyncTest('U17: PdfViewport touch long-press selects word and drag exte
             children: [],
             listeners: {},
             setAttribute(k, v) { this[k] = v },
+            getAttribute(k) { return this[k] ?? null },
             addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn) },
             removeEventListener() {},
             append(...args) { for (const a of args) { if (a && typeof a === 'object') a.parentElement = this; this.children.push(a) } },

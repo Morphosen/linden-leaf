@@ -32,8 +32,8 @@
   .ui-empty-icon > .ui-icon { width: 26px; height: 26px; flex-basis: 26px; }
   .btn-tag-action { display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 30px; }
   .btn-tag-action .ui-icon { width: 16px; height: 16px; flex-basis: 16px; }
-  .header-category-title {
-    font-family: "Lora", "Noto Serif SC", "Source Han Serif SC", "Songti SC", Georgia, serif;
+  html:not(.is-mobile-viewport) .header-category-title {
+    font-family: var(--font-serif);
     font-size: 20px;
     font-weight: 500;
     line-height: 28px;
@@ -87,32 +87,36 @@
   #bookshelf-view #modern-shelf-divider {
     display: none !important;
   }
-  .books-grid-layout {
+  html:not(.is-mobile-viewport) .books-grid-layout {
     padding: 6px 28px 56px;
   }
-  .leaf-book-card .leaf-cover-box {
+  html:not(.is-mobile-viewport) .leaf-book-card .leaf-cover-box {
     order: 1;
   }
-  .leaf-book-title {
+  html:not(.is-mobile-viewport) .leaf-book-title {
     order: 2;
-    font-family: var(--font-serif, var(--font-ui));
+    font-family: var(--font-serif);
     font-size: 14px;
-    font-weight: 500;
-    line-height: 1.42;
-    min-height: 2lh;
+    font-weight: 400;
+    line-height: 1.5;
+    letter-spacing: 0;
+    min-height: 0;
     max-height: none;
-    margin-top: 10px;
+    margin-top: 9px;
     padding-bottom: 0;
   }
   .leaf-book-meta-row {
     order: 3;
     height: auto;
-    min-height: 18px;
-    margin-top: 3px;
+    min-height: 0;
+    margin-top: 4px;
     font-size: 11.5px;
-    letter-spacing: -0.01em;
+    letter-spacing: 0;
     gap: 3px;
     overflow: hidden;
+  }
+  .leaf-book-meta-row:empty {
+    display: none;
   }
   .leaf-book-meta-row :is(.leaf-meta-badge-finished, .leaf-meta-badge-want, .leaf-meta-badge-hold, .leaf-meta-badge-new) {
     background: transparent !important;
@@ -140,8 +144,8 @@
     color: var(--text-muted) !important;
   }
   .leaf-book-meta-row .leaf-meta-progress {
-    color: var(--text-main);
-    font-weight: 600;
+    color: color-mix(in srgb, var(--text-main) 68%, var(--text-muted));
+    font-weight: 500;
     font-variant-numeric: tabular-nums;
   }
   .leaf-book-meta-row .leaf-meta-time {
@@ -569,7 +573,7 @@
   #modal-manage-book-lists, #modal-batch-add-to-list { z-index: 100010 !important; }
   #modal-create-list, #modal-ai-replace-preset { z-index: 100020 !important; }
   /* Desktop Book Details — Right-Side Warm Inspector Drawer */
-  #modal-book-details {
+  html:not(.is-mobile-viewport) #modal-book-details {
     justify-content: flex-end !important;
     align-items: stretch !important;
     padding: 0 !important;
@@ -577,7 +581,7 @@
     backdrop-filter: blur(1.5px) !important;
     -webkit-backdrop-filter: blur(1.5px) !important;
   }
-  #modal-book-details .book-details-modal-card {
+  html:not(.is-mobile-viewport) #modal-book-details .book-details-modal-card {
     width: min(468px, 42vw) !important;
     max-width: 468px !important;
     height: 100vh !important;
@@ -593,11 +597,11 @@
     flex-direction: column !important;
     overflow: hidden !important;
   }
-  #modal-book-details .global-modal-header {
+  html:not(.is-mobile-viewport) #modal-book-details .global-modal-header {
     padding: 18px 24px 14px !important;
     border-bottom: 1px solid var(--border-subtle) !important;
   }
-  #modal-book-details #book-details-body {
+  html:not(.is-mobile-viewport) #modal-book-details #book-details-body {
     flex: 1 1 auto !important;
     min-height: 0 !important;
     padding: 20px 24px 0 !important;
@@ -636,13 +640,13 @@
   @media (max-width: 1120px) {
     .ai-history-sidebar-pane { width: 252px; min-width: 224px; }
   }
-  #ai-history-workspace-view .ai-history-search-row {
+  html:not(.is-mobile-viewport) #ai-history-workspace-view .ai-history-search-row {
     margin: 0; height: 52px; padding: 0 14px; border: 0;
     border-bottom: 1px solid var(--border-subtle); border-radius: 0;
     background: transparent; box-sizing: border-box;
     transition: border-color 0.14s ease, box-shadow 0.14s ease, background-color 0.14s ease;
   }
-  #ai-history-workspace-view .ai-history-search-row:focus-within {
+  html:not(.is-mobile-viewport) #ai-history-workspace-view .ai-history-search-row:focus-within {
     background: color-mix(in srgb, var(--paper-raised, #ffffff) 72%, transparent);
     border-bottom-color: var(--accent-primary, #da7756);
     box-shadow: inset 0 -1px 0 var(--accent-primary, #da7756);
@@ -1552,12 +1556,12 @@ html:not(.is-mobile-viewport)[data-theme="dark"] #btn-pdf-pen-red .icon,
 html:not(.is-mobile-viewport)[data-theme="black"] #btn-pdf-pen-red .icon { color: #e58a80; }
 
 @media (min-width: 768px) {
-  #quote-card-backdrop { background: rgba(26, 23, 20, 0.36); backdrop-filter: blur(2px); -webkit-backdrop-filter: blur(2px); }
-  [data-theme] .quote-modal-dialog { background: var(--bg-sidebar-hover); border: 1px solid var(--border-color); border-radius: 12px; box-shadow: 0 14px 40px rgba(20, 18, 15, 0.16); }
-  [data-theme] .quote-card-preview-viewport { border-radius: 12px 0 0 12px; }
-  [data-theme] .quote-controls-column { background: var(--bg-card); padding: 0; gap: 0; overflow: hidden; min-height: 0; }
-  .quote-controls-scroll { display: flex; flex-direction: column; gap: 15px; flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 16px 20px; overscroll-behavior: contain; }
-  .quote-action-buttons { flex-shrink: 0; padding: 14px 20px; margin: 0 !important; gap: 8px; border-top: 1px solid var(--border-subtle); background: var(--bg-card); }
+  html:not(.is-mobile-viewport) #quote-card-backdrop { background: rgba(26, 23, 20, 0.36); backdrop-filter: blur(2px); -webkit-backdrop-filter: blur(2px); }
+  html:not(.is-mobile-viewport)[data-theme] .quote-modal-dialog { background: var(--bg-sidebar-hover); border: 1px solid var(--border-color); border-radius: 12px; box-shadow: 0 14px 40px rgba(20, 18, 15, 0.16); }
+  html:not(.is-mobile-viewport)[data-theme] .quote-card-preview-viewport { border-radius: 12px 0 0 12px; }
+  html:not(.is-mobile-viewport)[data-theme] .quote-controls-column { background: var(--bg-card); padding: 0; gap: 0; overflow: hidden; min-height: 0; }
+  html:not(.is-mobile-viewport) .quote-controls-scroll { display: flex; flex-direction: column; gap: 15px; flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 16px 20px; overscroll-behavior: contain; }
+  html:not(.is-mobile-viewport) .quote-action-buttons { flex-shrink: 0; padding: 14px 20px; margin: 0 !important; gap: 8px; border-top: 1px solid var(--border-subtle); background: var(--bg-card); }
   [data-theme] .quote-swatch-card { background: transparent; border: 0; color: var(--text-main); border-radius: 8px; box-shadow: none; }
   [data-theme] .quote-swatch-card.active { background: transparent; border: 0; color: var(--text-main); box-shadow: none; }
   [data-theme] .quote-text-input, [data-theme] .quote-textarea { background: var(--bg-input); color: var(--text-main); border-color: var(--border-color); font-size: 13px; line-height: 1.6; border-radius: 7px; }
@@ -2563,47 +2567,6 @@ html:not(.is-mobile-viewport)[data-theme="black"] #btn-pdf-pen-red .icon { color
 .reader-toolbar-overflow-item.is-customize-action {
   color: var(--accent-primary, #da7756);
   font-weight: 600;
-}
-
-.reader-topbar-discover-tip {
-  position: fixed;
-  top: 52px;
-  right: 14px;
-  z-index: 600;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 10px;
-  border-radius: 8px;
-  border: 1px solid var(--border-color);
-  background: var(--bg-secondary);
-  color: var(--text-main);
-  font-size: 0.76rem;
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.16);
-}
-
-.reader-topbar-discover-tip[hidden] {
-  display: none;
-}
-
-.reader-topbar-tip-link {
-  border: none;
-  background: transparent;
-  padding: 0;
-  color: var(--accent-primary, #da7756);
-  font-size: 0.76rem;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.reader-topbar-tip-close {
-  border: none;
-  background: transparent;
-  color: var(--text-muted);
-  cursor: pointer;
-  font-size: 0.9rem;
-  line-height: 1;
-  padding: 0 2px;
 }
 
 #reader-toolbar-settings-section.is-highlight-focus {

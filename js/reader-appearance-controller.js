@@ -1,5 +1,6 @@
 import { DomEvents } from './dom-events.js'
 import { setMuPdfStoreLimit } from './pdf-driver.js'
+import { resolveAndroidPdfEngineControlState } from './memory-profile.js'
 import { platformBridge } from './platformBridge.js'
 import {
     getAiConfig,
@@ -88,7 +89,6 @@ export class ReaderAppearanceController {
             readingRulerSwitch: document.getElementById('setting-reading-ruler'),
             focusDimmingSwitch: document.getElementById('setting-focus-dimming'),
             privacyBlurSwitch: document.getElementById('setting-privacy-blur-unfocus'),
-            pdfOpenModeSelect: document.getElementById('setting-pdf-open-mode'),
             comicModeSwitch: document.getElementById('setting-comic-mode'),
             btnResetTypography: document.getElementById('btn-reset-typography'),
             paletteBgPrimary: document.getElementById('palette-bg-primary'),
@@ -302,7 +302,7 @@ export class ReaderAppearanceController {
         this.events.on(this.dom.settingRealisticPen, 'change', async e => {
             this.app.setSetting('realisticPen', e.target.checked)
             await this.app.saveSettings()
-            await this.app.annotations.reloadAnnotations()
+            this.app.repaintAnnotations()
             this.app.dialogs.showToast(this.app.settings.realisticPen ? t('appearance.toast.realisticPenOn') : t('appearance.toast.realisticPenOff'))
         });
         this.events.on(this.dom.settingFullscreenAutohide, 'change', async e => {
@@ -361,11 +361,6 @@ export class ReaderAppearanceController {
             this.app.setSetting('privacyBlurOnUnfocus', enabled)
             await this.app.saveSettings()
             this.ergonomics?.setPrivacyBlurOnUnfocus?.(enabled)
-        });
-        this.events.on(this.dom.pdfOpenModeSelect, 'change', async e => {
-            const mode = ['direct', 'ephemeral', 'snapshot'].includes(e.target.value) ? e.target.value : 'direct'
-            this.app.setSetting('pdfOpenMode', mode)
-            await this.app.saveSettings()
         });
         this.ergonomics?.init?.()
         this.events.on(this.dom.settingDirectShelfLanding, 'change', async e => {
@@ -985,14 +980,21 @@ export class ReaderAppearanceController {
         }
         const select = this.dom.settingAndroidPdfEngine
         if (!select || this.dom.androidPdfEngineSection.hidden) return
-        const canUseNative = this.nativePdfAvailable === true
-        const preferred = platformBridge.getAndroidPdfEngine()
-        const switching = this.switchingPdfEngine === true
-        select.value = canUseNative ? preferred : 'pdfjs'
-        select.disabled = !canUseNative || switching
-        this.dom.androidPdfEngineUnavailable.hidden = this.nativePdfAvailable !== false
-        this.dom.androidPdfEngineFallback.hidden =
-            !canUseNative || switching || preferred !== 'mupdf' || this.app.pdfDriver?.kind !== 'pdfjs'
+        const pdfBudget = platformBridge.getPdfRenderBudget?.()
+        const state = resolveAndroidPdfEngineControlState({
+            isTauri: Boolean(platformBridge.isTauri),
+            isAndroid: Boolean(platformBridge.isAndroid),
+            nativeAvailable: this.nativePdfAvailable,
+            preferNativePdfOnly: Boolean(pdfBudget?.preferNativePdfOnly),
+            explicitEnginePreference: platformBridge.getExplicitAndroidPdfEnginePreference?.() ?? null,
+            effectiveEngine: platformBridge.getAndroidPdfEngine(),
+            switching: this.switchingPdfEngine === true,
+            activeDriverKind: this.app.pdfDriver?.kind || null,
+        })
+        select.value = state.selectValue
+        select.disabled = state.selectDisabled
+        this.dom.androidPdfEngineUnavailable.hidden = !state.showUnavailableHint
+        this.dom.androidPdfEngineFallback.hidden = !state.showFallbackHint
     }
 
     updateSettingsUI() {
@@ -1075,9 +1077,6 @@ export class ReaderAppearanceController {
         }
         if (this.dom.privacyBlurSwitch) {
             this.dom.privacyBlurSwitch.checked = !!this.app.settings.privacyBlurOnUnfocus
-        }
-        if (this.dom.pdfOpenModeSelect) {
-            this.dom.pdfOpenModeSelect.value = this.app.settings.pdfOpenMode || 'direct'
         }
         this.ergonomics?.setReadingRuler?.(Boolean(this.app.settings.readingRuler))
         this.ergonomics?.setFocusDimming?.(Boolean(this.app.settings.focusDimming))
@@ -1897,6 +1896,7 @@ export class ReaderAppearanceController {
             })
         } catch (_) {}
         this.applySettingsToReader()
+        this.app.repaintAnnotations?.()
 
         // Diagnostics export
         window.__getReaderThemeDiagnostics = () => {

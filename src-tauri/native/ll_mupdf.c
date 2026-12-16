@@ -168,7 +168,9 @@ static ll_page *get_page_internal(ll_doc *d, int number, int *hit, int priority,
         list_dev = fz_new_list_device(d->ctx, entry->list);
         fz_run_page(d->ctx, page, list_dev, fz_identity,
                     cancel ? &cancel->cookie : NULL);
-        fz_close_device(d->ctx, list_dev);
+        if (!ll_cancel_is_aborted(cancel)) {
+            fz_close_device(d->ctx, list_dev);
+        }
     }
     fz_always(d->ctx) {
         fz_drop_device(d->ctx, list_dev);
@@ -348,7 +350,7 @@ static ll_quad quad_out(fz_quad q) {
 static uint32_t g_max_store_mb = 256;
 
 void ll_set_max_store_mb(uint32_t max_mb) {
-    if (max_mb < 32) max_mb = 32;
+    if (max_mb < 8) max_mb = 8;
     if (max_mb > 1024) max_mb = 1024;
     g_max_store_mb = max_mb;
 }
@@ -373,6 +375,8 @@ static void ll_unlock(void *user, int lock) {
 
 ll_doc *ll_open_with_options(const char *path, const char *password, char *error, size_t n,
                              uint32_t max_store_mb, int parallel) {
+    if (max_store_mb < 8) max_store_mb = 8;
+    if (max_store_mb > 1024) max_store_mb = 1024;
     ll_doc *d = calloc(1, sizeof(*d));
     fz_var(d);
     if (!d) {
@@ -430,6 +434,16 @@ void ll_close(ll_doc *d) {
     }
 #endif
     free(d);
+}
+
+void ll_trim_memory(ll_doc *d, int aggressive) {
+    if (!d || !d->ctx) return;
+    if (aggressive) {
+        for (int i = 0; i < CACHE_PAGES; ++i) {
+            drop_page(d, &d->pages[i]);
+        }
+    }
+    fz_empty_store(d->ctx);
 }
 
 int ll_page_count(ll_doc *d) {
@@ -718,7 +732,9 @@ static int rasterize(fz_context *ctx, const ll_render_plan *plan, ll_cancel *can
         dev = fz_new_draw_device(ctx, fz_identity, pix);
         fz_run_display_list(ctx, plan->list, dev, plan->matrix, plan->box,
                             cancel ? &cancel->cookie : NULL);
-        fz_close_device(ctx, dev);
+        if (!ll_cancel_is_aborted(cancel)) {
+            fz_close_device(ctx, dev);
+        }
         timings->raster_time_us = ll_now_us() - raster_start;
 
         if (!ll_cancel_is_aborted(cancel)) {

@@ -7,6 +7,7 @@ import { performWebSearch } from './search-config.js'
 import { isAiReady, getAiConfig, getAiApiKey, requestAiCompletion, createTranslationPrompt, createExplainPrompt, createQuestionPrompt, renderSafeMarkdown, SYSTEM_PROMPTS } from './reading-ai-assistant.js'
 import { resolveExcerptSource } from './excerpt-source-resolver.js'
 import { DEFAULT_READER_NAME, escapeHTML } from './ui-format.js'
+import { positionFloatingPopup } from './mobile-selection-bar.js'
 
 /** Owns cards UI state, DOM queries and bindings. App supplies shared reading/session coordination. */
 const FOOTNOTE_ALLOWED_TAGS = new Set([
@@ -503,7 +504,7 @@ export class ReaderCardsController {
             } else if (result && result.corrupted) {
                 this.dom.dictCardBody.innerHTML = `
                     <div class="dict-state-container dict-corrupted" style="padding:4px 0;">
-                        <div class="dict-state-title" style="font-weight:600;font-size:13px;margin-bottom:4px;color:var(--danger-color,#b91c1c);">${escapeHTML(t('cards.dict.corruptedTitle'))}</div>
+                        <div class="dict-state-title" style="font-weight:600;font-size:13px;margin-bottom:4px;color:var(--danger,#dc2626);">${escapeHTML(t('cards.dict.corruptedTitle'))}</div>
                         <div class="dict-state-desc" style="font-size:12px;color:var(--text-secondary,#6e6b65);line-height:1.4;margin-bottom:8px;">${escapeHTML(t('cards.dict.corruptedDesc'))}</div>
                         <div class="dict-state-actions" style="display:flex;gap:6px;margin-top:6px;">
                             <button type="button" class="dict-btn-import" id="btn-dict-repair-import" style="padding:5px 12px;font-size:12px;background:var(--accent-primary,#da7756);color:#fff;border:none;border-radius:8px;cursor:pointer;font-weight:600;">${escapeHTML(t('cards.dict.reimportBtn'))}</button>
@@ -522,32 +523,24 @@ export class ReaderCardsController {
             }
         }
 
-        // Position card near selection or center with collision flip
+        // Position card near selection or center with collision flip & safe-area bounds
         const rect = selectionInfo.rect
-        card.style.display = 'flex'
         if (rect && rect.top != null && rect.left != null) {
-            const cardWidth = card.offsetWidth || Math.min(290, window.innerWidth - 24)
-            const cardHeight = card.offsetHeight || 190
-            const rectHeight = rect.height || 24
-            const rectBottom = (rect.bottom != null && !isNaN(rect.bottom)) ? rect.bottom : (rect.top + rectHeight)
-            const spaceAbove = rect.top
-
-            let top
-            // If there is enough room above the word, place card above; otherwise flip below
-            if (spaceAbove >= cardHeight + 14) {
-                top = rect.top - cardHeight - 10
-            } else {
-                top = rectBottom + 10
-            }
-            top = Math.max(10, Math.min(window.innerHeight - cardHeight - 10, top))
-
-            let left = rect.left + ((rect.width || 0) / 2) - (cardWidth / 2)
-            left = Math.max(12, Math.min(window.innerWidth - cardWidth - 12, left))
-
             card.style.transform = 'none'
-            card.style.left = `${left}px`
-            card.style.top = `${top}px`
+            positionFloatingPopup(card, {
+                top: rect.top,
+                left: rect.left,
+                width: rect.width || 0,
+                height: rect.height || ((rect.bottom != null && !isNaN(rect.bottom)) ? (rect.bottom - rect.top) : 24)
+            }, {
+                display: 'flex',
+                fallbackWidth: Math.min(290, window.innerWidth - 24),
+                fallbackHeight: 190,
+                aboveGap: 10,
+                belowGap: 14
+            })
         } else {
+            card.style.display = 'flex'
             card.style.left = '50%'
             card.style.top = '30%'
             card.style.transform = 'translate(-50%, -50%)'
@@ -684,20 +677,19 @@ export class ReaderCardsController {
         if (!card || card.style.display === 'none') return
         const rect = this._paraTransSelectionRect
         if (rect && rect.top != null && rect.left != null) {
-            const cardWidth = card.offsetWidth || Math.min(380, window.innerWidth - 20)
-            const cardHeight = card.offsetHeight || 160
-            const rectHeight = rect.height || 24
-            const rectBottom = (rect.bottom != null && !isNaN(rect.bottom)) ? rect.bottom : (rect.top + rectHeight)
-            let left = rect.left + ((rect.width || 0) / 2) - (cardWidth / 2)
-            left = Math.max(10, Math.min(window.innerWidth - cardWidth - 10, left))
-            let top = rectBottom + 8
-            if (top + cardHeight > window.innerHeight - 10) {
-                const aboveTop = rect.top - cardHeight - 8
-                top = aboveTop >= 10 ? aboveTop : Math.max(10, window.innerHeight - cardHeight - 10)
-            }
             card.style.transform = 'none'
-            card.style.left = `${left}px`
-            card.style.top = `${top}px`
+            positionFloatingPopup(card, {
+                top: rect.top,
+                left: rect.left,
+                width: rect.width || 0,
+                height: rect.height || ((rect.bottom != null && !isNaN(rect.bottom)) ? (rect.bottom - rect.top) : 24)
+            }, {
+                display: 'flex',
+                fallbackWidth: Math.min(380, window.innerWidth - 20),
+                fallbackHeight: 160,
+                aboveGap: 8,
+                belowGap: 10
+            })
         } else {
             card.style.left = '50%'
             card.style.top = '50%'
@@ -928,27 +920,19 @@ export class ReaderCardsController {
             }
         }
 
-        this.dom.footnotePopup.style.display = 'block'
         this.dom.footnotePopup.style.opacity = '1'
-
-        const popupWidth = this.dom.footnotePopup.offsetWidth || 340
-        const popupHeight = this.dom.footnotePopup.offsetHeight || 120
-
-        // Calculate best top/left position near rect
-        let left = (rect?.left || (window.innerWidth / 2)) + ((rect?.width || 0) / 2) - (popupWidth / 2)
-        let top = (rect?.top || (window.innerHeight / 2)) - popupHeight - 14 // above the anchor
-
-        if (top < 70) {
-            // If too close to top bar, place below anchor
-            top = (rect?.top || 100) + (rect?.height || 20) + 14
-        }
-
-        // Clamp within viewport
-        left = Math.max(16, Math.min(window.innerWidth - popupWidth - 16, left))
-        top = Math.max(60, Math.min(window.innerHeight - popupHeight - 20, top))
-
-        this.dom.footnotePopup.style.left = `${left}px`
-        this.dom.footnotePopup.style.top = `${top}px`
+        positionFloatingPopup(this.dom.footnotePopup, {
+            top: rect?.top ?? (window.innerHeight / 2),
+            left: rect?.left ?? (window.innerWidth / 2),
+            width: rect?.width ?? 0,
+            height: rect?.height ?? 20
+        }, {
+            display: 'block',
+            fallbackWidth: 340,
+            fallbackHeight: 120,
+            aboveGap: 14,
+            belowGap: 14
+        })
     }
 
     hideFootnotePopup() {

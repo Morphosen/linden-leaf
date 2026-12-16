@@ -219,7 +219,8 @@ export class PdfDrawingController {
         const snap = snapshot || this.app._currentSnapshot || {}
         const rev = snap.blobRevision || ''
         const origin = snap.revisionOrigin || ''
-        return `${bookId}:${pageIdx}:${rev}:${origin}`
+        const dh = snap.documentHash || ''
+        return `${bookId}:${pageIdx}:${rev}:${origin}:${dh}`
     }
 
     _getOrInitPageStrokes(bookId, pageIdx, snapshot = null) {

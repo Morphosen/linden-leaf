@@ -1,3 +1,4 @@
+import { trackSelectionEdge, releaseSelectionEdge } from './reading-interaction.js'
 /**
  * epub-range-editor.js
  * Interactive EPUB/TXT highlight range editing:
@@ -347,6 +348,7 @@ export class EpubRangeEditor {
             this._commitRange(pending)
         }
         this._nudgePendingRange = null
+        releaseSelectionEdge(this._dragState)
         this._dragState = null
         this._unbindDocListeners()
         if (this._overlayHost) {
@@ -595,6 +597,7 @@ export class EpubRangeEditor {
             this._dragState = {
                 role,
                 pointerId: e.pointerId,
+                touch: e.pointerType === 'touch', active: true, pages: 0,
                 fixed,
                 previewRange: this._session.currentRange.cloneRange(),
             }
@@ -605,13 +608,20 @@ export class EpubRangeEditor {
             e.preventDefault()
             e.stopPropagation()
             this._updateDrag(doc, e.clientX, e.clientY)
+            const drag = this._dragState
+            drag.resumed = false
+            trackSelectionEdge(drag, doc, e.clientX, e.clientY, (x, y) => {
+                drag.resumed = true
+                this._updateDrag(doc, x, y)
+            })
         })
 
         const finishDrag = e => {
             if (!this._dragState || this._dragState.pointerId !== e.pointerId) return
             e.preventDefault()
             e.stopPropagation()
-            this._updateDrag(doc, e.clientX, e.clientY)
+            if (!this._dragState.resumed) this._updateDrag(doc, e.clientX, e.clientY)
+            releaseSelectionEdge(this._dragState)
             const nextRange = this._dragState.previewRange
             this._dragState = null
             this._session.releaseClick = { x: e.clientX, y: e.clientY, pointerId: e.pointerId, time: performance.now() }
@@ -628,6 +638,7 @@ export class EpubRangeEditor {
             if (!this._dragState || this._dragState.pointerId !== e.pointerId) return
             e.preventDefault()
             e.stopPropagation()
+            releaseSelectionEdge(this._dragState)
             this._dragState = null
             try { handle.releasePointerCapture(e.pointerId) } catch {}
             if (this._session?.currentRange) {

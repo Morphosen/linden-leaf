@@ -58,8 +58,12 @@ export const calculateIntervalUnionSeconds = (intervals = []) => {
 
 export const buildPdfDrawingKey = (bookId, pageIndex, versionMeta = {}) => {
     if (!bookId || pageIndex == null) return null
+    const documentHash = versionMeta?.documentHash || null
     const blobRevision = versionMeta?.blobRevision || null
     const revisionOrigin = versionMeta?.revisionOrigin || null
+    if (documentHash) {
+        return `${bookId}_dh_${documentHash}_page_${pageIndex}`
+    }
     if (blobRevision) {
         return revisionOrigin
             ? `${bookId}_orig_${revisionOrigin}_rev_${blobRevision}_page_${pageIndex}`
@@ -71,10 +75,18 @@ export const buildPdfDrawingKey = (bookId, pageIndex, versionMeta = {}) => {
 export const remapPdfDrawingId = (drawing, targetBookId) => {
     if (!drawing || !targetBookId) return drawing?.id || null
     let pageIndex = drawing.pageIndex
+    let documentHash = drawing.documentHash || null
     let blobRevision = drawing.blobRevision || null
     let revisionOrigin = drawing.revisionOrigin || null
 
     if (drawing.id && typeof drawing.id === 'string') {
+        if (!documentHash) {
+            const dhMatch = drawing.id.match(/_dh_(.+?)_page_(\d+)$/)
+            if (dhMatch) {
+                documentHash = dhMatch[1]
+                if (pageIndex == null) pageIndex = parseInt(dhMatch[2], 10)
+            }
+        }
         if (!blobRevision) {
             const revMatch = drawing.id.match(/_rev_(.+?)_page_(\d+)$/)
             if (revMatch) {
@@ -94,10 +106,11 @@ export const remapPdfDrawingId = (drawing, targetBookId) => {
 
     // Preserve and backfill structured identity fields
     if (pageIndex != null) drawing.pageIndex = pageIndex
+    if (documentHash) drawing.documentHash = documentHash
     if (blobRevision) drawing.blobRevision = blobRevision
     if (revisionOrigin) drawing.revisionOrigin = revisionOrigin
 
-    return buildPdfDrawingKey(targetBookId, pageIndex != null ? pageIndex : 0, { blobRevision, revisionOrigin })
+    return buildPdfDrawingKey(targetBookId, pageIndex != null ? pageIndex : 0, { blobRevision, revisionOrigin, documentHash })
 }
 
 

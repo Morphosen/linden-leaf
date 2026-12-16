@@ -19,7 +19,7 @@ export const DEFAULT_DESKTOP_READER_SETTINGS = Object.freeze({
     layout: 'paginated',
     paperTexture: 'none',
     pageTurnMode: 'slide',
-    preserveOriginalStyles: true,
+    preserveOriginalStyles: false,
     chineseQuotes: false,
     chineseScriptMode: 'original',
     readingRuler: false,
@@ -39,8 +39,13 @@ export const DEFAULT_DESKTOP_READER_SETTINGS = Object.freeze({
 
 export const DEFAULT_MOBILE_READER_SETTINGS = Object.freeze({
     ...DEFAULT_DESKTOP_READER_SETTINGS,
-    margin: 20,
+    font: 'serif',
+    fontSize: 18,
+    lineHeight: 1.65,
+    paraMarginBottom: 0.85,
+    margin: 24,
     columnCount: '1',
+    preserveOriginalStyles: false,
 })
 
 const clampNumber = (value, min, max, fallback) => {
@@ -105,7 +110,8 @@ export function getDefaultReaderSettings(env = {}) {
     const base = resolved.isMobile
         ? DEFAULT_MOBILE_READER_SETTINGS
         : DEFAULT_DESKTOP_READER_SETTINGS
-    return { ...base }
+    const memTurn = globalThis.__LINDEN_MEMORY_PROFILE__?.defaultPageTurnEffect
+    return memTurn ? { ...base, pageTurnMode: memTurn } : { ...base }
 }
 
 /**
@@ -138,10 +144,10 @@ export function resolveEffectiveReaderLayout(settings = {}, env = {}) {
     const marginInline = resolvedEnv.isMobile && !isVertical ? margin : null
     const isScrolledLayout = settings?.layout === 'scrolled'
     const marginTop = resolvedEnv.isMobile
-        ? Math.max(12, Math.min(28, Math.round(margin * 0.85)))
+        ? Math.max(24, Math.min(36, Math.round(margin * 1.15)))
         : (isScrolledLayout ? margin : Math.max(58, margin))
     const marginBottom = resolvedEnv.isMobile
-        ? Math.max(24, Math.min(44, margin + 8))
+        ? Math.max(28, Math.min(44, margin + 10))
         : (isScrolledLayout ? margin : Math.max(54, margin))
     const paginatorMargin = resolvedEnv.isMobile
         ? Math.max(marginTop, marginBottom)
@@ -359,9 +365,12 @@ export const buildContentCSS = (settings) => {
         warm:  { text: '#292524', link: '#da7756', bg: '#FAF9F5', selection: 'rgba(218, 119, 86,  0.22)' }
     }
 
+    const lowRamFonts = Boolean(globalThis.__LINDEN_MEMORY_PROFILE__?.preferSystemFontsForUi)
     const FONT_PRESETS = {
         serif: '"Lora", "Noto Serif SC", "Noto Serif CJK SC", "Source Han Serif SC", "Source Han Serif CJK SC", "思源宋体", "Songti SC", "SimSun-ExtB", "STSong", "SimSun", serif',
-        sans:  '"Plus Jakarta Sans", "Noto Sans SC", "Noto Sans CJK SC", "Source Han Sans SC", "思源黑体", "Microsoft YaHei", "微软雅黑", "PingFang SC", "SimHei", sans-serif',
+        sans: lowRamFonts
+            ? '-apple-system, BlinkMacSystemFont, Roboto, "Helvetica Neue", Arial, sans-serif'
+            : '"Plus Jakarta Sans", "Noto Sans SC", "Noto Sans CJK SC", "Source Han Sans SC", "思源黑体", "Microsoft YaHei", "微软雅黑", "PingFang SC", "SimHei", sans-serif',
         kaiti: '"LXGW WenKai Screen", "LXGW WenKai", "霞鹜文楷", "STKaiti", "Kaiti SC", "KaiTi", "楷体", serif',
         mono:  '"Cascadia Code", "Fira Code", Consolas, Menlo, Monaco, "Courier New", monospace'
     }
@@ -488,6 +497,8 @@ export const buildContentCSS = (settings) => {
             text-indent: ${paraIndentSize || '2em'};
             margin-top: ${paraMarginTop != null ? paraMarginTop : 0}em !important;
             margin-bottom: ${paraMarginBottom != null ? paraMarginBottom : 0.65}em !important;
+            line-break: strict;
+            text-wrap: pretty;
             orphans: 2 !important;
             widows: 2 !important;
         }
@@ -717,6 +728,13 @@ export const buildContentCSS = (settings) => {
             height: auto !important;
             object-fit: contain !important;
             page-break-inside: avoid !important;
+            ${isDark ? 'filter: brightness(0.86) contrast(1.03);' : (theme === 'sepia' ? 'mix-blend-mode: multiply;' : '')}
+        }
+        ${isDark ? `
+        img[src$=".svg" i], img[src^="data:image/svg" i] {
+            filter: invert(0.88) hue-rotate(180deg);
+        }
+        ` : ''}
             break-inside: avoid !important;
         }
 

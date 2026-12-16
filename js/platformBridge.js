@@ -1,6 +1,7 @@
 // js/platformBridge.js - Universal Cross-Platform Bridge for Linden Leaf
 // Unifies Tauri 2.0 Rust commands and Web/Browser fallback into a clean Promise-based API.
 import { getLocale, t } from './i18n.js'
+import { resolveMemoryProfile, applyMemoryProfileToDocument } from './memory-profile.js'
 
 const withLocale = (cfg) => ({ ...(cfg || {}), locale: cfg?.locale || getLocale() })
 
@@ -155,20 +156,10 @@ class PlatformBridge {
         });
     }
 
-    /**
-     * Set runtime memory and cache budget
-     * @param {object} budget
-     * @param {number} [budget.maxMemoryMb]
-     * @param {number} [budget.maxCacheMb]
-     * @param {number} [budget.maxConcurrentTasks]
-     */
+    /** Set runtime memory and cache budget. */
     setResourceBudget(budget = {}) {
-        const isWin = this.getOS() === 'windows';
-        const isAndroid = this.isAndroid || this.getOS() === 'android';
-        const isConstrained = Boolean(
-            isAndroid ||
-            (typeof navigator !== 'undefined' && typeof navigator.deviceMemory === 'number' && navigator.deviceMemory <= 6)
-        );
+        const isWin = this.getOS() === 'windows', isAndroid = this.isAndroid || this.getOS() === 'android';
+        const isConstrained = Boolean(isAndroid || (typeof navigator !== 'undefined' && typeof navigator.deviceMemory === 'number' && navigator.deviceMemory <= 6));
         this._resourceBudget = {
             maxMemoryMb: budget.maxMemoryMb || (isConstrained ? 512 : (isWin ? 1024 : 384)),
             maxCacheMb: budget.maxCacheMb || (isConstrained ? 64 : (isWin ? 256 : 128)),
@@ -176,27 +167,53 @@ class PlatformBridge {
             maxConcurrent: budget.maxConcurrent || (isConstrained ? 1 : (isAndroid ? 1 : 2)),
             coverMaxConcurrent: budget.coverMaxConcurrent || 1,
             isLowMemoryDevice: budget.isLowMemoryDevice !== undefined ? budget.isLowMemoryDevice : isConstrained,
+            _explicitLowMemory: budget.isLowMemoryDevice !== undefined ? Boolean(budget.isLowMemoryDevice) : undefined,
             ...budget
         };
         return this._resourceBudget;
     }
 
-    getResourceBudget() {
-        if (!this._resourceBudget) {
-            this.setResourceBudget();
+    getResourceBudget() { return this._resourceBudget || this.setResourceBudget(); }
+
+    getMemoryProfile() {
+        const isAndroid = Boolean(this.isAndroid || this.getOS() === 'android');
+        this._memoryProfile = resolveMemoryProfile({
+            nativeProfile: this._nativeMemoryProfile || null,
+            os: isAndroid ? 'android' : this.getOS(), isAndroid,
+            deviceMemory: typeof navigator !== 'undefined' ? navigator.deviceMemory : undefined,
+        });
+        return this._memoryProfile;
+    }
+
+    async initMemoryProfile() {
+        const isAndroid = Boolean(this.isAndroid || this.getOS() === 'android');
+        if (this.isTauri && isAndroid && !this._nativeMemoryProfile) {
+            try {
+                const raw = await this._invokeTauri('android_get_memory_profile');
+                if (raw && typeof raw === 'object') this._nativeMemoryProfile = raw;
+            } catch (err) { console.warn('[PlatformBridge] android_get_memory_profile unavailable:', err); }
         }
-        return this._resourceBudget;
+        const profile = this.getMemoryProfile();
+        this.setResourceBudget({ isLowMemoryDevice: profile.isLowMemoryDevice, maxConcurrent: profile.renderConcurrency });
+        applyMemoryProfileToDocument(profile);
+        return profile;
     }
 
     getPdfRenderBudget() {
-        const budget = this.getResourceBudget()
-        const isLowMemoryDevice = this.getOS() !== 'windows' || Boolean(budget.isLowMemoryDevice)
-        return {
-            isLowMemoryDevice,
-            bitmapCacheLimitBytes: isLowMemoryDevice ? 32 * 1024 * 1024 : Math.round(budget.maxCacheMb * 1024 * 1024 / 2),
-            bufferPages: isLowMemoryDevice ? 1 : 2,
-            renderConcurrency: isLowMemoryDevice ? 1 : Math.min(budget.maxConcurrent || 2, 2),
-        }
+        const p = this.getMemoryProfile(), b = this._resourceBudget;
+        const explicitLow = b && b._explicitLowMemory !== undefined ? b._explicitLowMemory : null;
+        const isLow = explicitLow !== null ? explicitLow : p.isLowMemoryDevice;
+        const renderConcurrency = isLow ? 1 : (b?.maxConcurrent ? Math.min(b.maxConcurrent, p.renderConcurrency, 2) : p.renderConcurrency);
+        const bitmapCacheLimitBytes = (explicitLow === false && b?.maxCacheMb)
+            ? Math.round(b.maxCacheMb * 1024 * 1024 / 2)
+            : (isLow ? Math.min(p.bitmapCacheLimitBytes, 32 * 1024 * 1024) : p.bitmapCacheLimitBytes);
+        return { ...p, isLowMemoryDevice: isLow, bitmapCacheLimitBytes, bufferPages: isLow ? 1 : p.bufferPages, renderConcurrency };
+    }
+
+    async trimMuPdfMemory(aggressive = true) {
+        if (!this.isTauri) return 0;
+        try { return Number(await this._invokeTauri('mupdf_trim_memory', { aggressive: Boolean(aggressive) })) || 0; }
+        catch (err) { console.warn('[PlatformBridge] mupdf_trim_memory unavailable:', err); return 0; }
     }
 
     canUseParallelPdfRendering() {
@@ -350,15 +367,23 @@ class PlatformBridge {
         doc.style.setProperty('--safe-area-inset-bottom', `${bottom}px`);
         doc.style.setProperty('--safe-area-inset-left', `${left}px`);
         doc.style.setProperty('--safe-area-inset-right', `${right}px`);
-        doc.style.setProperty('--safe-top', `${top}px`);
-        doc.style.setProperty('--safe-bottom', `${bottom}px`);
-        doc.style.setProperty('--safe-left', `${left}px`);
-        doc.style.setProperty('--safe-right', `${right}px`);
         doc.style.setProperty('--ime-inset-bottom', `${ime}px`);
         doc.style.setProperty('--ime-bottom', `${ime}px`);
         doc.style.setProperty('--viewport-keyboard-offset', `${ime > 50 ? ime : 0}px`);
         doc.style.setProperty('--window-inset-bottom', `${Math.max(bottom, ime)}px`);
         doc.classList.toggle('keyboard-open', keyboardOpen);
+    }
+
+    async setImmersiveStatusBar(hidden) {
+        if (!this.isAndroid || !this.isTauri) return;
+        const flag = Boolean(hidden);
+        if (this._lastImmersiveStatusBar === flag) return;
+        this._lastImmersiveStatusBar = flag;
+        try {
+            await this._invokeTauri('android_set_immersive_status_bar', { hidden: flag });
+        } catch (e) {
+            console.warn('[PlatformBridge] setImmersiveStatusBar warning:', e);
+        }
     }
 
     /**
@@ -423,8 +448,17 @@ class PlatformBridge {
         }
     }
 
+    getExplicitAndroidPdfEnginePreference() {
+        const pref = this._readPdfPreference('linden_android_pdf_engine')
+        return (pref === 'mupdf' || pref === 'pdfjs') ? pref : null
+    }
+
+    hasExplicitAndroidPdfEnginePreference() {
+        return this.getExplicitAndroidPdfEnginePreference() !== null
+    }
+
     getAndroidPdfEngine() {
-        return this._readPdfPreference('linden_android_pdf_engine') === 'mupdf' ? 'mupdf' : 'pdfjs'
+        return this._readPdfPreference('linden_android_pdf_engine') === 'pdfjs' ? 'pdfjs' : 'mupdf'
     }
 
     setAndroidPdfEngine(engine) {
@@ -520,8 +554,9 @@ class PlatformBridge {
     }
 
     async stageEpubSnapshot(filePath) {
+        if (!this.isTauri || !filePath) return null
         const descriptor = await this._invokeTauri('fs_stage_epub_snapshot', { filePath })
-        return descriptor ? JSON.parse(descriptor) : null
+        return typeof descriptor === 'string' ? JSON.parse(descriptor) : (descriptor || null)
     }
 
     async validateNativeSnapshot(snapshotPath, expectedSize = 0) {

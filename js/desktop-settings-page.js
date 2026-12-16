@@ -1,13 +1,15 @@
 /* Desktop first-level Settings workspace using non-destructive DOM borrowing (mirrors mobile-settings.js). */
 import { t, isEnglish, onLocaleChange, getLocale } from './i18n.js'
 import { escapeHTML } from './ui-format.js'
+import { getSyncStatusSummary } from './sync-config-contract.js'
 import { ensureAdvancedSettingsLoaded } from './app-modules.js'
 import * as db from './db.js'
 import { platformBridge } from './platformBridge.js'
 import { updater } from './updater.js'
 import { renderAboutColophon } from './about-colophon.js'
 import { getAiAuditLog, clearAiAuditLog } from './reading-ai-assistant.js'
-import { parseEntityKey } from './sync-v3/kernel.js'
+import { queryActiveConflicts } from './sync-v3/conflicts.js'
+import { describeConflictCandidate, renderFailedBookUploadsSection } from './sync-v3/ui.js'
 import {
     isDesktopFeatureEligible,
     borrowDomNode,
@@ -62,12 +64,12 @@ const NAV_GROUPS = [
 const PAGE_SECTIONS = {
     reading: [
         'book-override-section',
+        'reading-presets-section',
         'pdf-paper-settings-section',
         'pdf-crop-settings-section',
         'theme-settings-section',
         'font-settings-section',
         'typography-settings-section',
-        'reading-presets-section',
         'publisher-styles-settings-section',
         'adv-group-typography',
         'adv-group-fonts',
@@ -198,6 +200,18 @@ export class DesktopSettingsPage {
                 if (this._pendingReplacePreset) {
                     this._pendingReplacePreset = null
                     this._renderAiPresetsView()
+                    return
+                }
+                const focusedCancel = document.activeElement
+                    ?.closest?.('.dset-recovery-confirm, .dset-inline-confirm')
+                    ?.querySelector?.('.dset-recovery-cancel, .dset-inline-cancel')
+                if (focusedCancel) {
+                    focusedCancel.click()
+                    return
+                }
+                const activeRecoveryCancel = root.querySelector('.dset-recovery-confirm .dset-recovery-cancel, .dset-inline-confirm .dset-inline-cancel')
+                if (activeRecoveryCancel) {
+                    activeRecoveryCancel.click()
                     return
                 }
                 this._dismiss()
@@ -1020,15 +1034,25 @@ export class DesktopSettingsPage {
         return '--'
     }
 
+    _getSyncDashboardStatus(config) {
+        const configured = Boolean(config.enabled && (config.username || config.folderPath || config.hasOAuthToken || config.clientId))
+        const { state, completeAt } = getSyncStatusSummary(config)
+        const healthy = configured && state === 'synced' && Boolean(completeAt)
+        const labels = { syncing: 'syncCtrl.syncingTitle', partial: 'syncCtrl.statusPartial', error: 'syncCtrl.statusError' }
+        const value = !configured ? this._label('未启用', 'Off')
+            : healthy ? t('syncCtrl.statusHealthy')
+                : Object.hasOwn(labels, state) ? t(labels[state]) : this._label('已启用', 'Enabled')
+        return { configured, healthy, value, completeAt }
+    }
+
     refreshSyncDashboard() {
         const host = document.getElementById('dset-sync-dashboard-host')
         if (!host) return
         const cfg = this.app?.sync?.syncConfig || {}
-        const configured = Boolean(cfg.enabled && (cfg.username || cfg.folderPath || cfg.hasOAuthToken || cfg.clientId))
-        const statusValue = configured ? this._label('已启用', 'Enabled') : this._label('未启用', 'Off')
-        const lastTime = cfg.lastSyncTime
-            ? new Date(cfg.lastSyncTime).toLocaleDateString(getLocale(), { month: '2-digit', day: '2-digit' }) + ' '
-                + new Date(cfg.lastSyncTime).toLocaleTimeString(getLocale(), { hour: '2-digit', minute: '2-digit' })
+        const { configured, healthy, value: statusValue, completeAt } = this._getSyncDashboardStatus(cfg)
+        const lastTime = completeAt
+            ? new Date(completeAt).toLocaleDateString(getLocale(), { month: '2-digit', day: '2-digit' }) + ' '
+                + new Date(completeAt).toLocaleTimeString(getLocale(), { hour: '2-digit', minute: '2-digit' })
             : this._label('尚未同步', 'Never')
         const transOn = document.getElementById('sync-v3-trans')?.checked !== false
         const inkOn = document.getElementById('sync-v3-ink')?.checked !== false
@@ -1036,24 +1060,24 @@ export class DesktopSettingsPage {
             .filter(Boolean).join(' · ') || this._label('仅进度/笔记', 'Core only')
 
         host.replaceChildren(this._renderMetricStrip([
-            { label: this._label('同步状态', 'Sync Status'), value: statusValue, tone: configured ? 'ok' : '' },
+            { label: this._label('同步状态', 'Sync Status'), value: statusValue, tone: healthy ? 'ok' : '' },
             { label: this._label('目标服务', 'Provider'), value: this._resolveSyncProviderLabel(cfg) },
-            { label: this._label('上次同步', 'Last Sync'), value: lastTime },
+            { label: this._label('上次完整同步', 'Last full sync'), value: lastTime },
             { label: this._label('同步通道', 'Lanes'), value: selective }
         ]))
 
         const badge = document.getElementById('dset-page-status-badge')
         if (badge) {
             badge.textContent = configured ? `${this._resolveSyncProviderLabel(cfg)} · ${statusValue}` : this._label('未配置', 'Not configured')
-            badge.classList.toggle('is-ok', configured)
+            badge.classList.toggle('is-ok', healthy)
         }
     }
 
     _renderSyncPage(meta) {
         const cfg = this.app?.sync?.syncConfig || {}
-        const configured = Boolean(cfg.enabled && (cfg.username || cfg.folderPath || cfg.hasOAuthToken || cfg.clientId))
-        const statusText = configured ? `${this._resolveSyncProviderLabel(cfg)} · ${this._label('已启用', 'Enabled')}` : this._label('未配置', 'Not configured')
-        this.mainHost.appendChild(this._buildPageHeader(meta, { statusText, statusOk: configured, hasSubtabs: true }))
+        const { configured, healthy, value } = this._getSyncDashboardStatus(cfg)
+        const statusText = configured ? `${this._resolveSyncProviderLabel(cfg)} · ${value}` : this._label('未配置', 'Not configured')
+        this.mainHost.appendChild(this._buildPageHeader(meta, { statusText, statusOk: healthy, hasSubtabs: true }))
 
         const tabs = [
             { id: 'connection', zh: '连接与状态', en: 'Connection & Status' },
@@ -1099,6 +1123,7 @@ export class DesktopSettingsPage {
                 configSection.appendChild(actionRow)
             }
             body.appendChild(configSection)
+            this._borrow(document.getElementById('sync-library-panel'), body)
             this.app?.sync?.refreshSyncStatusUI?.()
         } else if (this.syncSubTab === 'conflicts') {
             this._renderSyncConflictsView(body)
@@ -1117,14 +1142,13 @@ export class DesktopSettingsPage {
         header.appendChild(listHost)
         body.appendChild(header)
 
-        // Borrow maintenance diagnostics & epoch rotation controls below hairline
+        // Borrow maintenance diagnostics controls below hairline
         const maintSection = document.createElement('div')
         maintSection.className = 'setting-section dset-sync-maint'
-        maintSection.innerHTML = `<h2 class="setting-title">${escapeHTML(this._label('诊断与同步代际', 'Diagnostics & Epoch'))}</h2>`
+        maintSection.innerHTML = `<h2 class="setting-title">${escapeHTML(this._label('诊断与工具', 'Diagnostics & Tools'))}</h2>`
         const row = document.createElement('div')
         row.className = 'dset-inline-actions'
         this._borrow(document.getElementById('sync-v3-diagnostics'), row)
-        this._borrow(document.getElementById('sync-v3-rotate'), row)
         maintSection.appendChild(row)
         body.appendChild(maintSection)
 
@@ -1134,72 +1158,140 @@ export class DesktopSettingsPage {
             return
         }
         try {
-            const projection = await v3Ctrl.repo.projectAll(db.V3_PROJECTION_STORES, db.applyV3ProjectionsInTx)
-            if (!this.isOpen || this.activePage !== 'sync' || this.syncSubTab !== 'conflicts') return
-            const conflicts = (projection.conflicts || []).filter(c => ['highlight', 'chapter_translation', 'pdf_drawing'].includes(c.kind))
-            if (!conflicts.length) {
-                listHost.innerHTML = `<p class="dset-empty-clean">${escapeHTML(t('syncV3.noConflicts'))}</p>`
-                return
-            }
-            const bookTitles = new Map((projection.booksMeta || []).filter(b => b?.id && b?.title).map(b => [b.id, b.title]))
+            const [res, recovery] = await Promise.all([queryActiveConflicts(v3Ctrl.repo), db.getSyncOrphanRecovery()])
+            if (!listHost.isConnected || !this.isOpen || this.activePage !== 'sync' || this.syncSubTab !== 'conflicts') return
+
             listHost.replaceChildren()
-            for (const item of conflicts) {
-                const parsed = parseEntityKey(item.entityKey)
-                const fields = item.kind === 'chapter_translation' ? ['human', 'machine'] : [item.field || 'branch']
-                const token = item.kind === 'highlight'
-                    ? await db.openHighlightEditorToken(parsed.generationId, fields)
-                    : await v3Ctrl.repo.openEditor(item.entityKey, fields)
-                if (!this.isOpen || this.activePage !== 'sync' || this.syncSubTab !== 'conflicts') return
-                const field = fields.find(f => token?.baselineValues?.[f]?.length > 1)
-                if (!token || !field) continue
-                const candidates = token.baselineValues[field] || []
-                if (!candidates.length) continue
-                const bookTitle = (item.bookId && bookTitles.get(item.bookId)) || t('book.untitled')
+            for (const item of res.conflicts) {
+                const context = await v3Ctrl.conflictCandidates(item)
+                if (!listHost.isConnected) return
+                if (!context) continue
+                const title = item.kind === 'settings' ? t('syncV3.kind.settings')
+                    : t(`syncV3.kind.${item.kind}`) + ' · ' + (res.bookTitles.get(item.bookId) || t('book.untitled'))
 
                 const rowEl = document.createElement('article')
                 rowEl.className = 'dset-preset-row dset-conflict-row'
                 rowEl.innerHTML = `
                     <div class="dset-preset-meta">
-                        <div class="dset-conflict-title">${escapeHTML(t(`syncV3.kind.${item.kind}`))} · ${escapeHTML(bookTitle)}</div>
-                        <div class="dset-preset-status-line">${escapeHTML(t('syncV3.conflictCount', { count: candidates.length }))}</div>
+                        <div class="dset-conflict-title">${escapeHTML(title)}</div>
+                        <div class="dset-preset-status-line">${escapeHTML(t('syncV3.conflictCount', { count: context.candidates.length }))}</div>
                     </div>
                     <div class="dset-conflict-body"></div>
                 `
                 const cBody = rowEl.querySelector('.dset-conflict-body')
-                candidates.forEach((cand, idx) => {
+                context.candidates.forEach((cand, idx) => {
                     const card = document.createElement('div')
                     card.className = 'dset-conflict-candidate'
-                    const rawText = typeof cand?.value === 'string'
-                        ? cand.value
-                        : (cand?.value?.translation || cand?.value?.text || JSON.stringify(cand?.value ?? ''))
+                    const detail = describeConflictCandidate(item, context.field, cand)
                     card.innerHTML = `
-                        <div class="dset-conflict-snippet">${escapeHTML(String(rawText).slice(0, 220))}</div>
+                        <div class="dset-conflict-snippet">${escapeHTML(detail.slice(0, 220)).replaceAll('\n', '<br>')}</div>
                         <button type="button" class="btn-secondary-action dset-conflict-pick">${escapeHTML(t('syncV3.useCandidate', { count: idx + 1 }))}</button>
                     `
-                    card.querySelector('button').addEventListener('click', async () => {
-                        const patch = { [field]: ['put', cand.value] }
-                        if (item.kind === 'highlight' && field === 'note') {
-                            await db.commitHighlightEditorToken(token, patch, { recordPatch: { note: cand.value } })
-                        } else {
-                            await v3Ctrl.repo.commitEditor(token, patch, {
-                                extraStores: db.V3_PROJECTION_STORES,
-                                projectionWriter: db.applyV3ProjectionsInTx
-                            })
-                        }
-                        await this.app?.bookshelf?.refreshBookshelf?.()
-                        this.app?.dialogs?.showToast?.(t('syncV3.resolved'), 'success')
-                        this.render()
-                    })
+                    this._bindSyncReviewAction(card.querySelector('button'), () => v3Ctrl.applyConflictCandidate(item, context, cand))
                     cBody.appendChild(card)
                 })
                 listHost.appendChild(rowEl)
             }
+
+            if (recovery.recoverable?.length) {
+                const missingBookIds = [...new Set(recovery.recoverable.map(item => item.bookId).filter(id => id && !res.bookTitles.has(id)))]
+                if (missingBookIds.length && typeof db.getBook === 'function') {
+                    const loadedBooks = await Promise.all(missingBookIds.map(id => db.getBook(id).catch(() => null)))
+                    for (const b of loadedBooks) if (b?.id && b?.title) res.bookTitles.set(b.id, b.title)
+                }
+                if (!listHost.isConnected) return
+                const section = document.createElement('section')
+                section.className = 'setting-section dset-recovery-section'
+                section.innerHTML = `<h2 class="setting-title">${escapeHTML(t('syncV3.recoveryItems', { count: recovery.recoverable.length }))}</h2><p class="setting-desc">${escapeHTML(t('syncV3.recoverySectionDesc'))}</p>`
+                for (const item of recovery.recoverable) {
+                    const details = v3Ctrl.describeRecoveryItem(item, res.bookTitles)
+                    const rowEl = document.createElement('article')
+                    rowEl.className = 'dset-preset-row dset-conflict-row dset-recovery-row'
+                    rowEl.innerHTML = `
+                        <div class="dset-preset-meta">
+                            <div class="dset-conflict-title">${escapeHTML(details.title)}</div>
+                            <div class="dset-preset-status-line">${escapeHTML(details.meta)}</div>
+                        </div>
+                        <div class="dset-recovery-body">
+                            <div class="dset-recovery-card">
+                                ${details.detail ? `<div class="dset-conflict-snippet">${escapeHTML(details.detail).replaceAll('\n', '<br>')}</div>` : ''}
+                                <div class="dset-recovery-actions">
+                                    <button type="button" class="btn-secondary-action dset-recovery-apply">${escapeHTML(t('syncV3.applyRecovery'))}</button>
+                                    <button type="button" class="btn-secondary-action dset-recovery-dismiss">${escapeHTML(t('syncV3.dismissRecovery'))}</button>
+                                </div>
+                            </div>
+                        </div>
+                    `
+                    const cardEl = rowEl.querySelector('.dset-recovery-card')
+                    const actionsEl = rowEl.querySelector('.dset-recovery-actions')
+                    const applyBtn = rowEl.querySelector('.dset-recovery-apply')
+                    const dismissBtn = rowEl.querySelector('.dset-recovery-dismiss')
+                    if (details.isDestructiveBookDelete) {
+                        applyBtn.addEventListener('click', () => {
+                            if (cardEl.querySelector('.dset-recovery-confirm')) return
+                            actionsEl.hidden = true
+                            const confirmWrap = document.createElement('div')
+                            confirmWrap.className = 'dset-recovery-confirm'
+                            confirmWrap.innerHTML = `
+                                <p class="dset-recovery-confirm-note">${escapeHTML(t('syncV3.deleteBookRecoveryWarn'))}</p>
+                                <div class="dset-recovery-actions">
+                                    <button type="button" class="btn-secondary-action btn-danger dset-recovery-confirm-apply">${escapeHTML(t('syncV3.confirmDeleteBookRecovery'))}</button>
+                                    <button type="button" class="btn-secondary-action dset-recovery-cancel">${escapeHTML(t('common.cancel'))}</button>
+                                </div>
+                            `
+                            this._bindSyncReviewAction(confirmWrap.querySelector('.dset-recovery-confirm-apply'), () => v3Ctrl.applyRecoveryItem(item))
+                            confirmWrap.querySelector('.dset-recovery-cancel').addEventListener('click', () => {
+                                confirmWrap.remove()
+                                actionsEl.hidden = false
+                                applyBtn.focus()
+                            })
+                            cardEl.appendChild(confirmWrap)
+                            confirmWrap.querySelector('.dset-recovery-cancel')?.focus()
+                        })
+                    } else {
+                        this._bindSyncReviewAction(applyBtn, () => v3Ctrl.applyRecoveryItem(item))
+                    }
+                    this._bindSyncReviewAction(dismissBtn, () => v3Ctrl.dismissRecoveryItem(item))
+                    section.appendChild(rowEl)
+                }
+                if (recovery.recoverable.some(item => item.backupName)) {
+                    const footer = document.createElement('div')
+                    footer.className = 'dset-recovery-footer'
+                    const backupLink = document.createElement('button')
+                    backupLink.type = 'button'
+                    backupLink.className = 'dset-recovery-backup-link'
+                    backupLink.textContent = t('syncV3.openBackupsTab')
+                    backupLink.addEventListener('click', () => { this.syncSubTab = 'backup'; this.render() })
+                    footer.appendChild(backupLink)
+                    section.appendChild(footer)
+                }
+                body.insertBefore(section, maintSection)
+            }
+            await renderFailedBookUploadsSection(body, maintSection, {
+                repo: v3Ctrl.repo,
+                syncController: this.app?.sync,
+                bindAction: (btn, fn) => this._bindSyncReviewAction(btn, fn)
+            })
             if (listHost.childElementCount === 0) {
                 listHost.innerHTML = `<p class="dset-empty-clean">${escapeHTML(t('syncV3.noConflicts'))}</p>`
             }
         } catch (err) {
             listHost.innerHTML = `<p class="dset-muted-line">${escapeHTML(err?.message || t('syncV3.noConflicts'))}</p>`
         }
+    }
+
+    _bindSyncReviewAction(button, action) {
+        button.addEventListener('click', async () => {
+            button.disabled = true
+            try {
+                await action()
+                if (this.isOpen && this.activePage === 'sync' && this.syncSubTab === 'conflicts') this.render()
+            } catch (error) {
+                this.app?.dialogs?.showToast?.(t('syncCtrl.syncFailedToast', { error: error.message }), 'error')
+            } finally {
+                button.disabled = false
+            }
+        })
     }
 
     async _renderSyncBackupsTab(body) {

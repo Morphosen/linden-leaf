@@ -30,6 +30,7 @@ export class MobileSettings {
         this.stack = []
         this.borrowed = []
         this.presentation = []
+        this.hiddenDesktopNodes = []
     }
 
     get isOpen() { return this.stack.length > 0 }
@@ -77,6 +78,8 @@ export class MobileSettings {
     restoreControls() {
         for (const { node, text } of this.presentation) node.textContent = text
         this.presentation = []
+        for (const { node, prevHidden } of this.hiddenDesktopNodes) node.hidden = prevHidden
+        this.hiddenDesktopNodes = []
         for (const { node, anchor } of this.borrowed) {
             if (anchor.parentNode) anchor.replaceWith(node)
         }
@@ -137,7 +140,44 @@ export class MobileSettings {
             this.presentation.push({ node, text: node.textContent })
             node.textContent = text
         }
+        const hideOnMobile = (node) => {
+            if (!node || node.hidden) return
+            this.hiddenDesktopNodes.push({ node, prevHidden: node.hidden })
+            node.hidden = true
+        }
+        // Apply explicit layout classes so Chrome 85-104 WebViews do not depend on :has()
+        for (const row of this.host.querySelectorAll('.control-row')) {
+            const directText = row.querySelector(':scope > input[type="text"], :scope > input[type="password"], :scope > input[type="url"], :scope > textarea')
+            const directRange = row.querySelector(':scope > input[type="range"]')
+            row.classList.toggle('mobile-row-stacked', Boolean(directText))
+            row.classList.toggle('mobile-row-range', Boolean(directRange))
+        }
+        const ttsPreviewWrap = this.host.querySelector('#btn-tts-preview')?.parentElement
+        if (ttsPreviewWrap) ttsPreviewWrap.classList.add('mobile-tts-preview-wrap')
+        const backupFullRow = this.host.querySelector('#btn-export-full-data-backup')?.parentElement
+        if (backupFullRow) backupFullRow.classList.add('mobile-action-row-wrap')
+        const paletteBtns = this.host.querySelector('#btn-save-custom-palette')?.parentElement
+        if (paletteBtns) paletteBtns.classList.add('mobile-palette-actions')
+
+        // Hide desktop-only controls that have no valid mobile interaction
+        const desktopOnlyIds = [
+            'setting-sidebar-default-width',
+            'setting-fullscreen-autohide',
+            'setting-privacy-blur-unfocus',
+            'setting-focus-dimming',
+            'setting-reader-topbar-autohide',
+            'setting-direct-shelf-landing'
+        ]
+        for (const id of desktopOnlyIds) {
+            hideOnMobile(this.host.querySelector(`#${id}`)?.closest('.control-row'))
+        }
+        if (key === 'backup') {
+            const sidecarBtn = this.host.querySelector('#btn-pick-sidecar-dir')
+            hideOnMobile(sidecarBtn?.parentElement?.parentElement)
+        }
         if (key === 'ai') {
+            hideOnMobile(this.host.querySelector('#ai-external-wrap'))
+            hideOnMobile(this.host.querySelector('#ai-companion-mode-tabs [data-ai-mode="external"]'))
             const desc = this.host.querySelector('#ai-settings-section [data-i18n="settings.aiDesc"]')
             const tip = this.host.querySelector('#ai-api-disabled-hint')
             if (desc) {

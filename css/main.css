@@ -96,6 +96,18 @@ html:lang(zh),
 html[lang^="zh"] {
   --font-serif: "Noto Serif SC", "Source Han Serif SC", "Songti SC", "SimSun", "Lora", ui-serif, Georgia, Cambria, "Times New Roman", Times, serif;
 }
+html.memory-tier-ultra-low,
+html.memory-tier-ultra-low:lang(zh),
+html.memory-tier-ultra-low[lang^="zh"],
+html.memory-tier-ultra-low.is-mobile-viewport {
+  --font-serif: Georgia, "Times New Roman", "Songti SC", "SimSun", serif;
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --mobile-font-ui: -apple-system, BlinkMacSystemFont, Roboto, "Helvetica Neue", Arial, sans-serif;
+  --mobile-font-editorial: Georgia, "Times New Roman", serif;
+  --history-serif: Georgia, "Times New Roman", serif;
+  --history-ui: -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
+}
 
 /* ==========================================================
    Fluid Spring Micro-Interaction Keyframes
@@ -1316,6 +1328,7 @@ button,
 }
 
 .header-search-bar:hover {
+  border-color: var(--line-strong);
   border-color: color-mix(in srgb, var(--line-strong) 45%, var(--line-soft));
 }
 
@@ -1420,6 +1433,7 @@ html[data-anim-intensity="none"] .header-search-bar input::placeholder {
   box-sizing: border-box;
   vertical-align: middle;
   flex-shrink: 0;
+  border: 1px solid var(--line-soft);
   border: 1px solid color-mix(in srgb, var(--line-soft) 75%, transparent);
 }
 
@@ -1963,8 +1977,8 @@ html.satellite-reader-window #reader-view {
    ========================================================== */
 .books-grid-layout {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
-  gap: 2.25rem 1.65rem;
+  grid-template-columns: repeat(auto-fill, minmax(158px, 1fr));
+  gap: 2.25rem 1.875rem;
   contain: content;
   justify-content: start;
   overflow-anchor: none;
@@ -1978,10 +1992,10 @@ html.satellite-reader-window #reader-view {
   display: flex;
   flex-direction: column;
   cursor: pointer;
-  max-width: 170px;
+  max-width: 196px;
   width: 100%;
   content-visibility: auto;
-  contain-intrinsic-size: 170px 285px;
+  contain-intrinsic-size: 185px 305px;
   transition: transform 0.22s cubic-bezier(0.2, 0, 0, 1);
   animation: appleCardFadeIn 0.22s cubic-bezier(0.16, 1, 0.3, 1) backwards;
   animation-delay: min(calc(var(--card-index, 0) * 12ms), 120ms);
@@ -2071,6 +2085,10 @@ html.satellite-reader-window #reader-view {
   overflow: hidden;
   text-overflow: ellipsis;
   line-height: 1;
+}
+
+.leaf-book-meta-row:empty {
+  display: none;
 }
 
 .leaf-meta-progress {
@@ -2195,15 +2213,15 @@ html.satellite-reader-window #reader-view {
 
 .leaf-book-title {
   font-family: var(--font-serif);
-  font-size: 0.85rem;
-  font-weight: 500;
+  font-size: 0.875rem;
+  font-weight: 400;
   color: var(--text-main);
   line-height: 1.5;
-  letter-spacing: -0.012em;
-  margin-top: 0.25rem;
-  min-height: calc(2 * 1.5em);
+  letter-spacing: 0;
+  margin-top: 0.5rem;
+  min-height: 0;
   max-height: none;
-  padding-bottom: 2px;
+  padding-bottom: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   display: -webkit-box;
@@ -2804,6 +2822,7 @@ html[lang="en"] .sidebar-drawer.drawer-shelf-mode .drawer-header::before {
   font-weight: 450;
   line-height: 1.58;
   color: var(--text-main);
+  background: var(--bg-sidebar-hover);
   background: color-mix(in srgb, var(--text-main) 4%, var(--bg-card, transparent));
   border: 1px solid var(--border-subtle);
   border-radius: 7px;
@@ -3299,6 +3318,7 @@ input[type="range"].control-input::-moz-range-thumb,
   color: var(--accent-primary, #da7756);
   padding: 2px 7px;
   border-radius: 10px;
+  border: 1px solid rgba(218, 119, 86, 0.28);
   border: 1px solid color-mix(in srgb, var(--accent-primary, #da7756) 28%, transparent);
   white-space: nowrap;
 }
@@ -3529,22 +3549,30 @@ input[type="range"].control-input::-moz-range-thumb,
   color: #991b1b;
 }
 #selection-popup.active, #highlight-action-popup.active { display: flex; }
+html:not(.is-mobile-viewport) .mobile-only-popup-btn,
+html:not(.is-mobile-viewport) .popup-mobile-label { display: none; }
+html:not(.is-mobile-viewport) .hl-popup-actions-row,
+html:not(.is-mobile-viewport) .hl-popup-styles-row,
+html:not(.is-mobile-viewport) .hl-popup-colors-pill { display: contents; }
 .color-dot {
   width: 22px;
   height: 22px;
+  flex-shrink: 0;
   border-radius: 50%;
   cursor: pointer;
-  border: 2px solid transparent;
+  border: none;
   box-shadow: inset 0 0 0 1px rgba(20, 18, 15, 0.14);
-  transition: transform 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+  transition: transform 0.15s ease, box-shadow 0.15s ease;
 }
 .color-dot:hover {
-  transform: scale(1.18);
-  border-color: rgba(0, 0, 0, 0.25);
+  transform: scale(1.08);
+  box-shadow: inset 0 0 0 1px rgba(20, 18, 15, 0.24);
 }
 .color-dot.active {
-  transform: scale(1.14);
-  box-shadow: 0 0 0 2px var(--paper-raised, #fff), 0 0 0 3.5px var(--accent-primary, #da7756);
+  transform: none;
+  box-shadow:
+    inset 0 0 0 2px var(--paper-raised, #fff),
+    0 0 0 1.5px var(--accent-primary, #da7756);
 }
 .color-yellow { background: var(--hl-ui-amber, #d4a644); }
 .color-green { background: var(--hl-ui-bamboo, #63a67b); }
@@ -3724,6 +3752,7 @@ input[type="range"].control-input::-moz-range-thumb,
   transition: all 0.15s ease;
 }
 .btn-stats-nav-arrow:hover {
+  background: var(--accent-primary-subtle);
   background: color-mix(in srgb, var(--accent-purple) 12%, var(--bg-card));
   border-color: var(--accent-purple);
   color: var(--accent-purple);
@@ -5202,6 +5231,7 @@ input[type="range"].control-input::-moz-range-thumb,
 }
 
 .tour-backdrop-dim {
+  fill: rgba(20, 20, 19, 0.27);
   fill: color-mix(in srgb, var(--text-main) 27%, transparent);
 }
 
@@ -6000,7 +6030,7 @@ input[type="range"].control-input::-moz-range-thumb,
   position: relative;
 }
 
-#bookshelf-view.sidebar-collapsed .modern-shelf-screen {
+html:not(.is-mobile-viewport) #bookshelf-view.sidebar-collapsed .modern-shelf-screen {
   padding-left: 0;
 }
 
@@ -7044,6 +7074,7 @@ input[type="range"].control-input::-moz-range-thumb,
 }
 .cross-search-cmd-btn:hover {
   background: var(--brand-terracotta-subtle) !important;
+  border-color: var(--brand-terracotta-text, #b34d2b);
   border-color: color-mix(in srgb, var(--brand-terracotta-text, #b34d2b) 40%, var(--border-color)) !important;
   box-shadow: none !important;
   transform: none !important;
@@ -7532,20 +7563,20 @@ input[type="range"].control-input::-moz-range-thumb,
 
   /* Modals as Bottom Sheets (except global input/prompt & onboarding dialogs which are centered) */
   .global-modal-backdrop:not(#global-modal-backdrop):not(#welcome-modal-backdrop) {
-    align-items: flex-end !important;
-    padding: 0 !important;
+    align-items: flex-end;
+    padding: 0;
   }
 
   .book-details-modal-card,
   .global-modal-backdrop:not(#global-modal-backdrop):not(#welcome-modal-backdrop) .global-modal-card {
-    width: 100vw !important;
-    max-width: 100vw !important;
-    max-height: 85vh !important;
-    border-radius: 18px 18px 0 0 !important;
-    margin: 0 !important;
-    box-sizing: border-box !important;
-    padding-bottom: max(16px, var(--safe-bottom, env(safe-area-inset-bottom, 0px))) !important;
-    animation: sheetSlideUp 0.25s cubic-bezier(0.16, 1, 0.3, 1) !important;
+    width: 100vw;
+    max-width: 100vw;
+    max-height: 85vh;
+    border-radius: 18px 18px 0 0;
+    margin: 0;
+    box-sizing: border-box;
+    padding-bottom: max(16px, var(--safe-bottom, env(safe-area-inset-bottom, 0px)));
+    animation: sheetSlideUp 0.25s cubic-bezier(0.16, 1, 0.3, 1);
   }
 
   #welcome-modal-backdrop {
@@ -7658,6 +7689,8 @@ input[type="range"].control-input::-moz-range-thumb,
    Import Task Center & Floating Dock (R2 Component)
    ========================================================== */
 .import-dock-badge {
+  color: var(--text-main);
+  font: inherit;
   position: fixed;
   bottom: calc(52px + var(--safe-bottom, 0px));
   left: 20px;
@@ -7709,20 +7742,21 @@ input[type="range"].control-input::-moz-range-thumb,
 
 .import-task-panel {
   position: fixed;
-  bottom: 24px;
+  bottom: calc(24px + var(--safe-bottom, 0px));
   right: 24px;
   z-index: 12000;
   width: 460px;
   max-width: calc(100vw - 32px);
-  max-height: 480px;
+  max-height: min(480px, calc(100dvh - 56px - var(--safe-bottom, 0px)));
   background: var(--bg-sidebar);
   border: 1px solid var(--border-color);
   border-radius: 12px;
-  box-shadow: 0 10px 36px rgba(0, 0, 0, 0.22);
+  box-shadow: 0 6px 24px rgba(30, 22, 12, 0.12);
   display: flex;
   flex-direction: column;
   overflow: hidden;
   font-size: 0.84rem;
+  font-variant-numeric: tabular-nums;
   color: var(--text-main);
   animation: importPanelFadeIn 0.2s cubic-bezier(0.16, 1, 0.3, 1);
 }
@@ -7732,7 +7766,29 @@ input[type="range"].control-input::-moz-range-thumb,
   to { opacity: 1; transform: translateY(0) scale(1); }
 }
 
+html.is-mobile-viewport :is(.import-dock-badge, .import-task-panel) {
+  bottom: calc(var(--safe-bottom, 0px) + var(--mobile-nav-height, 56px) + 12px);
+}
+
+html.is-mobile-viewport .import-task-panel {
+  right: 16px;
+  max-height: min(480px, calc(100dvh - var(--safe-top, 0px) - var(--safe-bottom, 0px) - 100px));
+}
+
+.import-task-panel [hidden] {
+  display: none;
+}
+
+.import-task-error {
+  font-size: 0.81rem;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  color: var(--text-secondary);
+}
+
 .import-panel-header {
+  flex-wrap: wrap;
+  gap: 6px;
   display: flex;
   justify-content: space-between;
   align-items: center;
@@ -7745,7 +7801,7 @@ input[type="range"].control-input::-moz-range-thumb,
   display: flex;
   align-items: center;
   gap: 8px;
-  font-weight: 700;
+  font-weight: 600;
   font-size: 0.88rem;
 }
 
@@ -7754,8 +7810,8 @@ input[type="range"].control-input::-moz-range-thumb,
   font-weight: 600;
   padding: 1px 7px;
   border-radius: 10px;
-  background: var(--accent-primary, var(--accent-purple, #da7756));
-  color: #fff;
+  background: var(--accent-soft);
+  color: var(--accent-text);
 }
 
 .import-panel-actions {
@@ -7780,22 +7836,13 @@ input[type="range"].control-input::-moz-range-thumb,
   color: var(--text-main);
 }
 
-.btn-import-header-action.btn-import-danger {
-  color: #ef4444;
-  border-color: rgba(239, 68, 68, 0.3);
-}
-
-.btn-import-header-action.btn-import-danger:hover {
-  background: rgba(239, 68, 68, 0.08);
-}
-
 .btn-import-icon-action {
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 24px;
-  height: 24px;
-  border-radius: 4px;
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
   border: none;
   background: transparent;
   color: var(--text-muted);
@@ -7820,7 +7867,7 @@ input[type="range"].control-input::-moz-range-thumb,
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 9px 14px;
+  padding: 12px 14px;
   border-bottom: 1px solid var(--border-subtle, rgba(0,0,0,0.06));
   gap: 10px;
   transition: background 0.15s ease;
@@ -7835,7 +7882,11 @@ input[type="range"].control-input::-moz-range-thumb,
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 5px;
+}
+
+.import-task-item:last-child {
+  border-bottom: 0;
 }
 
 .import-task-title {
@@ -7882,8 +7933,8 @@ input[type="range"].control-input::-moz-range-thumb,
 }
 
 .import-task-status-chip.failed {
-  background: rgba(239, 68, 68, 0.12);
-  color: #dc2626;
+  background: var(--accent-soft);
+  color: var(--accent-text);
 }
 
 .import-task-status-chip.cancelled {
@@ -7892,6 +7943,7 @@ input[type="range"].control-input::-moz-range-thumb,
 }
 
 .import-task-btn {
+  color: var(--text-main);
   padding: 3px 8px;
   font-size: 0.72rem;
   border-radius: 4px;
@@ -9628,14 +9680,14 @@ input[type="range"].control-input::-moz-range-thumb,
    AI History Workspace View (First-Class Bookshelf View) & Modal Flex Fix
    ========================================================================== */
 
-#modal-ai-history .global-modal-card {
+html:not(.is-mobile-viewport) #modal-ai-history .global-modal-card {
   max-width: 920px !important;
   width: 94vw !important;
   height: 86vh !important;
   max-height: 88vh !important;
 }
 
-#modal-ai-history .global-modal-body {
+html:not(.is-mobile-viewport) #modal-ai-history .global-modal-body {
   flex-direction: row !important;
   height: calc(86vh - 90px) !important;
   flex: 1 !important;
@@ -10843,6 +10895,7 @@ input[type="range"].control-input::-moz-range-thumb,
 }
 .stats-detail-note-row[role="button"]:hover,
 .stats-detail-note-row[role="button"]:focus-visible {
+  background: rgba(128, 128, 128, 0.05);
   background: color-mix(in srgb, var(--text-main) 2.5%, transparent);
   border-radius: 8px;
 }
@@ -10998,6 +11051,7 @@ input[type="range"].control-input::-moz-range-thumb,
   transition: border-color var(--dur-fast) ease, background-color var(--dur-fast) ease, box-shadow var(--dur-fast) ease;
 }
 .leaf-field:hover {
+  border-color: var(--line-strong);
   border-color: color-mix(in srgb, var(--line-strong) 45%, var(--line-soft));
 }
 .leaf-field:focus-within {
@@ -11084,6 +11138,7 @@ input[type="range"].control-input::-moz-range-thumb,
   display: none !important;
 }
 .leaf-field-clear:hover {
+  background: rgba(128, 128, 128, 0.12);
   background: color-mix(in srgb, var(--text-main) 8%, transparent);
   color: var(--text-main);
 }
@@ -11097,6 +11152,7 @@ input[type="range"].control-input::-moz-range-thumb,
   box-sizing: border-box;
   border: 0;
   border-radius: 4px;
+  background: rgba(128, 128, 128, 0.1);
   background: color-mix(in srgb, var(--text-main) 6%, transparent);
   color: var(--ink-muted);
   font-family: var(--font-ui);
@@ -11497,18 +11553,18 @@ input[type="range"].control-input::-moz-range-thumb,
   width: 18px;
   height: 18px;
   border-radius: 50%;
-  border: 2px solid transparent;
+  border: none;
   padding: 0;
   cursor: pointer;
   box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.14);
   transition: transform 120ms ease, box-shadow 120ms ease;
 }
 .note-composer-color-dot:hover {
-  transform: scale(1.12);
+  transform: scale(1.08);
 }
 .note-composer-color-dot.active {
-  transform: scale(1.14);
-  box-shadow: 0 0 0 2px var(--paper-raised), 0 0 0 3.5px var(--text-main);
+  transform: none;
+  box-shadow: inset 0 0 0 2px var(--paper-raised), 0 0 0 1.5px var(--text-main);
 }
 
 .note-composer-textarea {

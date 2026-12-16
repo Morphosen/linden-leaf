@@ -84,4 +84,10 @@ export function sanitizeAdvancedSettings(incoming = {}) {
     return result
 }
 
+export function resolveDefaultOcrIdlePrefetch() {
+    const profileVal = globalThis.__LINDEN_MEMORY_PROFILE__?.defaultOcrIdlePrefetch
+    if (typeof profileVal === 'boolean') return profileVal
+    return DEFAULT_ADVANCED_SETTINGS.ocrIdlePrefetch
+}
+
 export const STORAGE_KEY_CONFIG = 'linden_advanced_settings_config'

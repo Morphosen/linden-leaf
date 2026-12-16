@@ -120,7 +120,7 @@ function round(seed, hits) {
     }
     const pack = (client, lane, stateMap, extra = {}) => ({
         header: {
-            libraryId: 'test', epoch: 1, lane, streamId: client.stream, pubSeq: ++client.seq,
+            libraryId: 'test', lane, streamId: client.stream, pubSeq: ++client.seq,
             schemaMajor: SCHEMA_MAJOR, schemaMinor: SCHEMA_MINOR, height: extra.height || 0,
             cover: extra.cover || emptyCover, blobs: []
         },

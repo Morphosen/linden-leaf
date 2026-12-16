@@ -7,8 +7,11 @@ import { stripSensitiveConfigFields } from '../sync-config-contract.js'
 import {
     KernelValidationError,
     canonicalEntityKey,
+    canonicalJson,
     fieldValues,
+    indexValidatedFields,
     parseEntityKey,
+    safeJsonParse,
     validateEntityState
 } from './kernel.js'
 
@@ -83,6 +86,29 @@ export const makeTranslationKey = (bookGen, variantKey, paragraphId) =>
     ['chapter_translation', String(bookGen), String(variantKey), String(paragraphId)]
 export const makePdfDrawingKey = (bookGen, versionKey = 'default', pageIndex = 0) =>
     ['pdf_drawing', String(bookGen), String(versionKey || 'default'), String(pageIndex)]
+export const ENTITY_KEY_BUILDERS = Object.freeze({
+    progress: makeProgressKey, book: makeBookKey, tagDef: makeTagDefKey, bookTag: makeBookTagKey,
+    customList: makeCustomListKey, listMember: makeListMemberKey, highlight: makeHighlightKey,
+    bookmark: makeBookmarkKey, portal: makePortalKey, session: makeSessionKey, settings: makeSettingsKey,
+    readingPreset: makeReadingPresetKey, bookSettings: makeBookSettingsKey,
+    translation: makeTranslationKey, pdfDrawing: makePdfDrawingKey
+})
+export const resolvePdfDrawingVersionKey = (versionMeta = {}) =>
+    versionMeta?.documentHash ? ('dh:' + versionMeta.documentHash) : (versionMeta?.blobRevision || 'default')
+
+export const PRESENCE_GOVERNED_KINDS = Object.freeze(new Set([
+    'book', 'tag_def', 'book_tag', 'custom_list', 'list_member',
+    'highlight', 'bookmark', 'portal', 'reading_preset'
+]))
+
+export function isEntityLive(kind, state) {
+    const P = Array.isArray(state?.P) ? state.P : null
+    if (!P || P.length === 0) return false
+    if (PRESENCE_GOVERNED_KINDS.has(kind)) {
+        return P.some(d => d[2] === 'presence' && d[3] === 'true')
+    }
+    return true
+}
 
 function pickDeterministicCandidate(candidates, tieField = null) {
     if (!candidates || candidates.length === 0) return null
@@ -100,14 +126,24 @@ function pickDeterministicCandidate(candidates, tieField = null) {
     return sorted[0]
 }
 
-function resolveSingleField(state, field) {
-    const vals = fieldValues(state, field)
+function resolveSingleField(stateOrIndex, field) {
+    const vals = stateOrIndex instanceof Map
+        ? (stateOrIndex.get(field) || [])
+        : fieldValues(stateOrIndex, field)
     if (vals.length === 0) return { present: false, value: undefined, candidates: [] }
     const winner = pickDeterministicCandidate(vals)
+    const seen = new Set()
+    const distinct = []
+    for (const entry of [winner, ...vals]) {
+        const key = entry.valueCanon ?? canonicalJson(entry.value)
+        if (seen.has(key)) continue
+        seen.add(key)
+        distinct.push(entry)
+    }
     return {
         present: true,
         value: winner.value,
-        candidates: vals
+        candidates: distinct
     }
 }
 
@@ -254,6 +290,96 @@ export function sanitizeSettingsForSync(raw) {
         .map(([key, value]) => [key, sanitizeSettingsForSync(value)]))
 }
 
+function readSettingsFields(fields) {
+    const splitEntries = []
+    const splitConflicts = []
+    for (const field of fields.keys()) {
+        if (field === 'data') continue
+        const resolved = resolveSingleField(fields, field)
+        const cleanValue = sanitizeSettingsForSync(resolved.value)
+        splitEntries.push([field, cleanValue])
+        const distinct = new Map()
+        for (const cand of resolved.candidates) {
+            const val = sanitizeSettingsForSync(cand.value)
+            distinct.set(canonicalJson(val), val)
+        }
+        if (distinct.size > 1) splitConflicts.push({ field, values: [...distinct.values()] })
+    }
+    const split = sanitizeSettingsForSync(Object.fromEntries(splitEntries))
+    return { split, splitConflicts }
+}
+
+export function buildSettingsPatch(prevState, incomingValue, { resolveConflicts = false } = {}) {
+    const clean = sanitizeSettingsForSync(incomingValue)
+    const fields = prevState?.P?.length ? indexValidatedFields(prevState) : new Map()
+    if (!clean || typeof clean !== 'object' || Array.isArray(clean)) return null
+
+    const { split } = readSettingsFields(fields)
+    const patch = {}
+    if (fields.has('data')) patch.data = ['remove']
+    for (const [key, value] of Object.entries(clean)) {
+        const hasFieldConflict = resolveConflicts && resolveSingleField(fields, key).candidates.length > 1
+        if (hasFieldConflict || !Object.hasOwn(split, key) || canonicalJson(split[key]) !== canonicalJson(value)) {
+            patch[key] = ['put', value]
+        }
+    }
+    return Object.keys(patch).length ? patch : null
+}
+
+export function buildRecoveryPatch(kind, current, saved, live) {
+    if (!live) {
+        const fields = [...new Set(current.P.map(dot => dot[2]))]
+        const remove = kind === 'book' ? fields.filter(field => field === 'presence') : fields
+        return remove.length ? Object.fromEntries(remove.map(field => [field, ['remove']])) : null
+    }
+    const fields = indexValidatedFields(saved)
+    if (kind === 'settings') {
+        const { split } = readSettingsFields(fields)
+        return buildSettingsPatch(current, split, { resolveConflicts: true })
+    }
+    const patch = Object.fromEntries([...fields.keys()].map(field => [field, ['put', resolveSingleField(fields, field).value]]))
+    return Object.keys(patch).length ? patch : null
+}
+
+export function sameProgressDocument(left, right) {
+    if (left.documentHash && right.documentHash) return left.documentHash === right.documentHash
+    if (left.blobRevision || right.blobRevision) return left.blobRevision === right.blobRevision
+    return !left.documentHash && !right.documentHash
+}
+
+export function selectMatchingProgress(entries, snapshot = null, mode = null) {
+    if (!Array.isArray(entries) || entries.length === 0) return null
+    const targetMode = mode || snapshot?.mode || null
+    const modeMatches = targetMode
+        ? entries.filter(e => e.mode === targetMode)
+        : entries.filter(e => e.mode === 'read')
+    const docHash = snapshot?.documentHash || null
+    const blobRev = snapshot?.blobRevision || null
+    const pool = (modeMatches.length ? modeMatches : entries).filter(entry => {
+        if (!docHash) return true
+        const entryHash = entry.position?.documentHash ||
+            (typeof entry.contentVersion === 'string' && entry.contentVersion.startsWith('dh:') ? entry.contentVersion.slice(3) : null)
+        return !entryHash || entryHash === docHash
+    })
+
+    if (docHash) {
+        const byHash = pool.find(e => e.contentVersion === `dh:${docHash}` || e.position?.documentHash === docHash)
+        if (byHash) return byHash.position
+    }
+    if (blobRev) {
+        const byRev = pool.find(e => e.contentVersion === blobRev || e.position?.blobRevision === blobRev)
+        if (byRev) return byRev.position
+    }
+    const fallbackDefault = pool.find(e =>
+        e.contentVersion === 'default' &&
+        (!docHash || !e.position?.documentHash || e.position.documentHash === docHash) &&
+        (!blobRev || !e.position?.blobRevision || e.position.blobRevision === blobRev)
+    )
+    if (fallbackDefault) return fallbackDefault.position
+    if (docHash || blobRev) return null
+    return pool[0]?.position || null
+}
+
 export function projectEntityMap(stateMap, options = {}) {
     const entries = stateMap instanceof Map
         ? Array.from(stateMap.entries())
@@ -263,20 +389,27 @@ export function projectEntityMap(stateMap, options = {}) {
     const retiredBooks = new Set()
     const retiredBooksMeta = new Map()
     const progressByBook = new Map()
+    const progressEntriesByBook = new Map()
     const tagDefs = new Map()
     const retiredTags = new Set()
     const bookTagEdges = []
     const customListsMap = new Map()
     const retiredLists = new Set()
     const listMemberEdges = []
+    const retiredHighlights = new Set()
+    const retiredBookmarks = new Set()
+    const retiredPortals = new Set()
     const rawHighlights = []
     const rawBookmarks = []
     const rawPortals = []
+    const rawPdfDrawings = []
     const readingSessions = []
     const settingsEntries = []
     const readingPresets = []
+    const retiredReadingPresets = new Set()
     const bookSettingsOverrides = {}
     const chapterTranslationsMap = new Map()
+    const tombstonedTranslationGroups = new Map()
     const pdfDrawings = []
 
     const conflicts = []
@@ -289,14 +422,14 @@ export function projectEntityMap(stateMap, options = {}) {
     }
 
     for (const [rawKey, state] of entries) {
-        validateEntityState(state)
+        const fields = indexValidatedFields(state)
         const parsed = parseEntityKey(rawKey)
         const kind = parsed.kind
         const genId = parsed.generationId
 
         if (kind === 'book') {
-            const presence = resolveSingleField(state, 'presence')
-            const coreMeta = resolveSingleField(state, 'coreMeta')
+            const presence = resolveSingleField(fields, 'presence')
+            const coreMeta = resolveSingleField(fields, 'coreMeta')
             if (!presence.present || presence.value !== true) {
                 retiredBooks.add(genId)
                 if (coreMeta.value && typeof coreMeta.value === 'object') {
@@ -313,11 +446,12 @@ export function projectEntityMap(stateMap, options = {}) {
                 'archivedAt', 'readingStatus', 'completedAt', 'rating',
                 'cloudBackup', 'coverMeta', 'cropSettings'
             ]
+            const userConflictBookFields = new Set(['customTitle', 'customAuthor', 'rating'])
             for (const f of optFields) {
-                const res = resolveSingleField(state, f)
+                const res = resolveSingleField(fields, f)
                 if (res.present) {
                     book[f] = res.value
-                    if (res.candidates.length > 1) {
+                    if (res.candidates.length > 1 && userConflictBookFields.has(f)) {
                         conflicts.push({
                             id: `conflict:${parsed.key}:${f}`,
                             entityKey: parsed.key,
@@ -329,11 +463,23 @@ export function projectEntityMap(stateMap, options = {}) {
                     }
                 }
             }
-            const asset = resolveSingleField(state, 'asset')
-            if (asset.present) book.syncAsset = asset.value
+            const asset = resolveSingleField(fields, 'asset')
+            if (asset.present) {
+                book.syncAsset = asset.value
+                if (asset.candidates.length > 1) {
+                    conflicts.push({
+                        id: `conflict:${parsed.key}:asset`,
+                        entityKey: parsed.key,
+                        kind: 'book_asset',
+                        bookId: genId,
+                        field: 'asset',
+                        candidates: asset.candidates
+                    })
+                }
+            }
             booksMap.set(genId, book)
         } else if (kind === 'progress') {
-            const pos = resolveSingleField(state, 'position')
+            const pos = resolveSingleField(fields, 'position')
             if (!pos.present || !pos.value || typeof pos.value !== 'object') continue
             if (pos.candidates.length > 1) {
                 progressDivergences.push({
@@ -344,20 +490,29 @@ export function projectEntityMap(stateMap, options = {}) {
                     candidates: pos.candidates
                 })
             }
-            const existing = progressByBook.get(genId)
-            // Keep first deterministic position or highest updatedAt strictly as display hint if multiple versions exist
-            if (!existing || (pos.value.updatedAt || 0) > (existing.updatedAt || 0)) {
-                progressByBook.set(genId, pos.value)
+            const entry = {
+                entityKey: parsed.key,
+                contentVersion: parsed.version || 'default',
+                mode: parsed.subkey || 'read',
+                position: pos.value,
+                updatedAt: Number(pos.value.updatedAt) || 0,
+                fraction: Number(pos.value.fraction) || 0
             }
+            let list = progressEntriesByBook.get(genId)
+            if (!list) {
+                list = []
+                progressEntriesByBook.set(genId, list)
+            }
+            list.push(entry)
         } else if (kind === 'tag_def') {
-            const presence = resolveSingleField(state, 'presence')
+            const presence = resolveSingleField(fields, 'presence')
             if (!presence.present || presence.value !== true) {
                 retiredTags.add(genId)
                 continue
             }
-            const nameRes = resolveSingleField(state, 'name')
-            const colorRes = resolveSingleField(state, 'color')
-            const createdRes = resolveSingleField(state, 'createdAt')
+            const nameRes = resolveSingleField(fields, 'name')
+            const colorRes = resolveSingleField(fields, 'color')
+            const createdRes = resolveSingleField(fields, 'createdAt')
             tagDefs.set(genId, {
                 id: genId,
                 name: nameRes.present ? nameRes.value : genId,
@@ -365,19 +520,19 @@ export function projectEntityMap(stateMap, options = {}) {
                 createdAt: createdRes.present ? createdRes.value : 0
             })
         } else if (kind === 'book_tag') {
-            const presence = resolveSingleField(state, 'presence')
+            const presence = resolveSingleField(fields, 'presence')
             if (presence.present && presence.value === true && parsed.subkey) {
                 bookTagEdges.push({ bookGen: genId, tagGen: parsed.subkey, entityKey: parsed.key })
             }
         } else if (kind === 'custom_list') {
-            const presence = resolveSingleField(state, 'presence')
+            const presence = resolveSingleField(fields, 'presence')
             if (!presence.present || presence.value !== true) {
                 retiredLists.add(genId)
                 continue
             }
-            const nameRes = resolveSingleField(state, 'name')
-            const descRes = resolveSingleField(state, 'description')
-            const createdRes = resolveSingleField(state, 'createdAt')
+            const nameRes = resolveSingleField(fields, 'name')
+            const descRes = resolveSingleField(fields, 'description')
+            const createdRes = resolveSingleField(fields, 'createdAt')
             customListsMap.set(genId, {
                 id: genId,
                 name: nameRes.present ? nameRes.value : '',
@@ -386,9 +541,9 @@ export function projectEntityMap(stateMap, options = {}) {
                 bookIds: []
             })
         } else if (kind === 'list_member') {
-            const presence = resolveSingleField(state, 'presence')
+            const presence = resolveSingleField(fields, 'presence')
             if (presence.present && presence.value === true && parsed.subkey) {
-                const orderRes = resolveSingleField(state, 'order')
+                const orderRes = resolveSingleField(fields, 'order')
                 listMemberEdges.push({
                     listGen: genId,
                     bookGen: parsed.subkey,
@@ -397,13 +552,14 @@ export function projectEntityMap(stateMap, options = {}) {
                 })
             }
         } else if (kind === 'highlight') {
-            const presence = resolveSingleField(state, 'presence')
+            const presence = resolveSingleField(fields, 'presence')
             if (!presence.present || presence.value !== true) {
+                retiredHighlights.add(genId)
                 // Concurrent note edits on a deleted highlight remain recoverable
-                const noteVals = fieldValues(state, 'note')
-                const anchorVals = fieldValues(state, 'anchor')
+                const noteVals = fields.get('note') || []
+                const anchorVals = fields.get('anchor') || []
                 if (noteVals.length > 0 || anchorVals.length > 0) {
-                    const bookRef = resolveSingleField(state, 'bookRef')
+                    const bookRef = resolveSingleField(fields, 'bookRef')
                     orphanRecovery.highlights.push({
                         id: genId,
                         entityKey: parsed.key,
@@ -415,10 +571,10 @@ export function projectEntityMap(stateMap, options = {}) {
                 }
                 continue
             }
-            const bookRef = resolveSingleField(state, 'bookRef')
-            const anchor = resolveSingleField(state, 'anchor')
-            const note = resolveSingleField(state, 'note')
-            const style = resolveSingleField(state, 'style')
+            const bookRef = resolveSingleField(fields, 'bookRef')
+            const anchor = resolveSingleField(fields, 'anchor')
+            const note = resolveSingleField(fields, 'note')
+            const style = resolveSingleField(fields, 'style')
             if (note.candidates.length > 1) {
                 conflicts.push({
                     id: `conflict:${parsed.key}:note`,
@@ -463,10 +619,13 @@ export function projectEntityMap(stateMap, options = {}) {
                 _entityKey: parsed.key
             })
         } else if (kind === 'bookmark') {
-            const presence = resolveSingleField(state, 'presence')
-            if (!presence.present || presence.value !== true) continue
-            const bookRef = resolveSingleField(state, 'bookRef')
-            const anchor = resolveSingleField(state, 'anchor')
+            const presence = resolveSingleField(fields, 'presence')
+            if (!presence.present || presence.value !== true) {
+                retiredBookmarks.add(genId)
+                continue
+            }
+            const bookRef = resolveSingleField(fields, 'bookRef')
+            const anchor = resolveSingleField(fields, 'anchor')
             const refObj = (bookRef.present && typeof bookRef.value === 'object') ? bookRef.value : {}
             const anchorObj = (anchor.present && typeof anchor.value === 'object') ? anchor.value : {}
             rawBookmarks.push({
@@ -479,9 +638,12 @@ export function projectEntityMap(stateMap, options = {}) {
                 _entityKey: parsed.key
             })
         } else if (kind === 'portal') {
-            const presence = resolveSingleField(state, 'presence')
-            if (!presence.present || presence.value !== true) continue
-            const ep = resolveSingleField(state, 'endpoints')
+            const presence = resolveSingleField(fields, 'presence')
+            if (!presence.present || presence.value !== true) {
+                retiredPortals.add(genId)
+                continue
+            }
+            const ep = resolveSingleField(fields, 'endpoints')
             if (!ep.present || typeof ep.value !== 'object') continue
             rawPortals.push({
                 id: genId,
@@ -489,32 +651,49 @@ export function projectEntityMap(stateMap, options = {}) {
                 _entityKey: parsed.key
             })
         } else if (kind === 'reading_session') {
-            const seg = resolveSingleField(state, 'segment')
+            const seg = resolveSingleField(fields, 'segment')
             if (seg.present && seg.value && typeof seg.value === 'object') {
                 readingSessions.push({ id: genId, ...seg.value })
             }
         } else if (kind === 'settings') {
-            const data = resolveSingleField(state, 'data')
-            if (data.present && data.value && typeof data.value === 'object') {
-                settingsEntries.push({ scope: genId, data: sanitizeSettingsForSync(data.value) })
+            const { split, splitConflicts } = readSettingsFields(fields)
+            if (Object.keys(split).length) settingsEntries.push({ scope: genId, data: split })
+            for (const { field, values } of splitConflicts) {
+                conflicts.push({
+                    id: 'conflict:' + parsed.key + ':' + field,
+                    kind,
+                    entityKey: parsed.key,
+                    field,
+                    candidates: values.map(value => ({ value: { [field]: value }, preview: { [field]: value } }))
+                })
             }
         } else if (kind === 'reading_preset') {
-            const presence = resolveSingleField(state, 'presence')
-            if (!presence.present || presence.value !== true) continue
-            const data = resolveSingleField(state, 'data')
+            const presence = resolveSingleField(fields, 'presence')
+            if (!presence.present || presence.value !== true) {
+                retiredReadingPresets.add(genId)
+                continue
+            }
+            const data = resolveSingleField(fields, 'data')
             if (data.present && data.value && typeof data.value === 'object') {
                 readingPresets.push({ id: genId, ...data.value })
             }
         } else if (kind === 'book_settings') {
-            const data = resolveSingleField(state, 'data')
+            const data = resolveSingleField(fields, 'data')
             if (data.present && (data.value === null || typeof data.value === 'object')) {
                 bookSettingsOverrides[genId] = sanitizeSettingsForSync(data.value)
             }
         } else if (kind === 'chapter_translation') {
-            const variantMeta = resolveSingleField(state, 'variantMeta')
-            const human = resolveSingleField(state, 'human')
-            const machine = resolveSingleField(state, 'machine')
-            if (!variantMeta.present && !human.present && !machine.present) continue
+            const variantMeta = resolveSingleField(fields, 'variantMeta')
+            const human = resolveSingleField(fields, 'human')
+            const machine = resolveSingleField(fields, 'machine')
+            if (!variantMeta.present && !human.present && !machine.present) {
+                if (state.V.length > 0) {
+                    const vKey = parsed.version || 'default'
+                    const gKey = `${genId}::${vKey}`
+                    tombstonedTranslationGroups.set(gKey, { id: gKey, bookId: genId, variantKey: vKey })
+                }
+                continue
+            }
             const vm = (variantMeta.present && typeof variantMeta.value === 'object') ? variantMeta.value : {}
             const variantKey = parsed.version || vm.variantKey || 'default'
             const chapterGroupId = `${genId}::${variantKey}`
@@ -531,6 +710,7 @@ export function projectEntityMap(stateMap, options = {}) {
                     promptVersion: vm.promptVersion || 1,
                     modelPolicy: vm.modelPolicy || null,
                     totalParagraphs: vm.totalParagraphs || 0,
+                    updatedAt: Number(vm.updatedAt) || 0,
                     paragraphs: []
                 })
             }
@@ -548,6 +728,8 @@ export function projectEntityMap(stateMap, options = {}) {
                 })
             }
             if (chosen.present && chosen.value) {
+                const pUpdated = typeof chosen.value === 'object' ? (Number(chosen.value.updatedAt) || 0) : 0
+                if (pUpdated > chap.updatedAt) chap.updatedAt = pUpdated
                 chap.paragraphs.push({
                     id: parsed.subkey,
                     sourceOrigin: human.present ? 'human' : 'machine',
@@ -555,7 +737,7 @@ export function projectEntityMap(stateMap, options = {}) {
                 })
             }
         } else if (kind === 'pdf_drawing') {
-            const branchVals = fieldValues(state, 'branch')
+            const branchVals = fields.get('branch') || []
             if (branchVals.length === 0) continue
             const proj = options.pdfInkProjections?.get(parsed.key) || projectPdfDrawingBranches(branchVals)
             if (proj.unresolved) {
@@ -575,25 +757,15 @@ export function projectEntityMap(stateMap, options = {}) {
                     candidates: proj.branches
                 })
             }
-            if (retiredBooks.has(genId) || (!booksMap.has(genId) && options.requireSurvivingParent !== false)) {
-                orphanRecovery.pdfDrawings.push({
-                    id: `${genId}_page_${pageIndex}`,
-                    bookId: genId,
-                    pageIndex,
-                    versionKey,
-                    strokes: proj.strokes,
-                    cleared: proj.cleared
-                })
-            } else {
-                pdfDrawings.push({
-                    id: `${genId}_page_${pageIndex}`,
-                    bookId: genId,
-                    pageIndex,
-                    versionKey,
-                    strokes: proj.strokes,
-                    cleared: proj.cleared
-                })
-            }
+            rawPdfDrawings.push({
+                id: `${genId}_page_${pageIndex}`,
+                orphanId: `${genId}::${versionKey}::${pageIndex}`,
+                bookId: genId,
+                pageIndex,
+                versionKey,
+                strokes: proj.strokes,
+                cleared: proj.cleared
+            })
         }
     }
 
@@ -608,29 +780,47 @@ export function projectEntityMap(stateMap, options = {}) {
         tagsByBook.get(edge.bookGen).add(tagName)
     }
 
+    const listIdsByBook = new Map()
+    const membersByList = new Map()
+    for (const edge of listMemberEdges) {
+        if (retiredLists.has(edge.listGen) || !customListsMap.has(edge.listGen)) continue
+        if (retiredBooks.has(edge.bookGen) || !booksMap.has(edge.bookGen)) continue
+        let bLists = listIdsByBook.get(edge.bookGen)
+        if (!bLists) {
+            bLists = new Set()
+            listIdsByBook.set(edge.bookGen, bLists)
+        }
+        bLists.add(edge.listGen)
+        let lEdges = membersByList.get(edge.listGen)
+        if (!lEdges) {
+            lEdges = []
+            membersByList.set(edge.listGen, lEdges)
+        }
+        lEdges.push(edge)
+    }
+
+    for (const [bookGen, pList] of progressEntriesByBook.entries()) {
+        pList.sort((a, b) =>
+            (b.updatedAt - a.updatedAt) ||
+            (b.fraction - a.fraction) ||
+            (a.entityKey < b.entityKey ? -1 : a.entityKey > b.entityKey ? 1 : 0)
+        )
+        progressByBook.set(bookGen, pList[0].position)
+    }
+
     for (const [bookGen, book] of booksMap.entries()) {
+        if (progressEntriesByBook.has(bookGen)) {
+            book.progressEntries = progressEntriesByBook.get(bookGen)
+        }
         if (progressByBook.has(bookGen)) {
             book.progress = progressByBook.get(bookGen)
         }
         const tagSet = tagsByBook.get(bookGen)
         book.tags = tagSet ? Array.from(tagSet).sort() : (Array.isArray(book.tags) ? book.tags : [])
-        const listIds = []
-        for (const edge of listMemberEdges) {
-            if (edge.bookGen === bookGen && customListsMap.has(edge.listGen) && !retiredLists.has(edge.listGen)) {
-                listIds.push(edge.listGen)
-            }
-        }
-        book.customListIds = Array.from(new Set(listIds)).sort()
+        const bLists = listIdsByBook.get(bookGen)
+        book.customListIds = bLists ? Array.from(bLists).sort() : []
     }
 
-    // Populate customLists bookIds sorted by edge order -> bookGen
-    const membersByList = new Map()
-    for (const edge of listMemberEdges) {
-        if (retiredLists.has(edge.listGen) || !customListsMap.has(edge.listGen)) continue
-        if (retiredBooks.has(edge.bookGen) || !booksMap.has(edge.bookGen)) continue
-        if (!membersByList.has(edge.listGen)) membersByList.set(edge.listGen, [])
-        membersByList.get(edge.listGen).push(edge)
-    }
     for (const [listGen, listObj] of customListsMap.entries()) {
         const edges = (membersByList.get(listGen) || []).sort((a, b) =>
             (a.order - b.order) || (a.bookGen < b.bookGen ? -1 : a.bookGen > b.bookGen ? 1 : 0)
@@ -680,6 +870,14 @@ export function projectEntityMap(stateMap, options = {}) {
         }
     }
 
+    for (const d of rawPdfDrawings) {
+        if (retiredBooks.has(d.bookId) || (!booksMap.has(d.bookId) && options.requireSurvivingParent !== false)) {
+            orphanRecovery.pdfDrawings.push(d)
+        } else {
+            pdfDrawings.push(d)
+        }
+    }
+
     // Finalize chapter translation derived completion status
     const chapterTranslations = []
     for (const ct of chapterTranslationsMap.values()) {
@@ -689,10 +887,19 @@ export function projectEntityMap(stateMap, options = {}) {
         chapterTranslations.push(ct)
     }
 
+    const retiredTranslations = [...tombstonedTranslationGroups.values()]
+        .filter(t => !chapterTranslationsMap.has(t.id))
+
     return {
         booksMeta: Array.from(booksMap.values()),
         retiredBookIds: Array.from(retiredBooks),
         retiredBooksMeta: Array.from(retiredBooksMeta.values()),
+        retiredHighlightIds: Array.from(retiredHighlights),
+        retiredBookmarkIds: Array.from(retiredBookmarks),
+        retiredPortalIds: Array.from(retiredPortals),
+        retiredListIds: Array.from(retiredLists),
+        retiredTagIds: Array.from(retiredTags),
+        retiredTranslations,
         tagDefs: Array.from(tagDefs.values()),
         customLists: Array.from(customListsMap.values()),
         highlights,
@@ -700,7 +907,9 @@ export function projectEntityMap(stateMap, options = {}) {
         portals,
         readingSessions,
         settings: settingsEntries.find(e => e.scope === 'global')?.data || {},
+        settingsEntries,
         readingPresets,
+        retiredReadingPresetIds: Array.from(retiredReadingPresets),
         bookSettingsOverrides,
         chapterTranslations,
         pdfDrawings,
@@ -711,3 +920,13 @@ export function projectEntityMap(stateMap, options = {}) {
     }
 }
 import { inkEventKey, inkStroke, isInkBranch, iterateInkBranch, mergeInkOrders } from './ink.js'
+
+export function extractPrecondition(source = null) {
+    if (!source || typeof source !== 'object') return null
+    const pre = {}
+    if (source.expectedStateRev !== undefined) pre.expectedStateRev = source.expectedStateRev
+    if (source.expectedDocumentHash !== undefined) pre.expectedDocumentHash = source.expectedDocumentHash
+    if (source.expectedBlobRevision !== undefined) pre.expectedBlobRevision = source.expectedBlobRevision
+    if (source.expectedBinding !== undefined) pre.expectedBinding = source.expectedBinding
+    return Object.keys(pre).length ? pre : null
+}

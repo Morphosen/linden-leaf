@@ -89,6 +89,7 @@
   <link rel="stylesheet" href="./css/reader-companion.css"/>
   <link rel="stylesheet" href="./css/opds-browser.css"/>
   <link rel="stylesheet" href="./css/sync-v3.css"/>
+  <script src="./js/boot-mobile-css.js"></script>
   <link rel="icon" type="image/png" href="./assets/icon.png"/>
   <link rel="manifest" href="./manifest.webmanifest"/>
   <meta name="theme-color" content="#f4efe7"/>
@@ -887,12 +888,6 @@
           </div>
         </div>
       </header>
-      <div id="reader-topbar-discover-tip" class="reader-topbar-discover-tip desktop-only" role="status" hidden>
-        <span data-i18n="toolbar.discoverTipText">顶栏太挤？右键顶栏或点此处自由收纳按钮</span>
-        <button type="button" id="btn-topbar-discover-customize" class="reader-topbar-tip-link" data-i18n="toolbar.discoverTipCustomize">去自定义</button>
-        <button type="button" id="btn-topbar-discover-dismiss" class="reader-topbar-tip-close" title="知道了" data-i18n-title="toolbar.discoverTipClose" aria-label="知道了" data-i18n-aria-label="toolbar.discoverTipClose">×</button>
-      </div>
-
       <!-- Chapter Bilingual Reading Control Bar -->
       <div id="chapter-translation-bar" class="chapter-translation-bar" role="region" aria-label="章节翻译控制" data-i18n-aria-label="chapterTrans.bannerAria" style="display: none;">
         <div class="trans-bar-left">
@@ -1448,14 +1443,6 @@
                 <input type="checkbox" id="setting-privacy-blur-unfocus" />
                 <span class="toggle-slider"></span>
               </label>
-            </div>
-            <div class="control-row settings-row-pair">
-              <span class="control-label" data-i18n="settings.pdfOpenModeLabel">外部 PDF 直开模式</span>
-              <select id="setting-pdf-open-mode" class="setting-select">
-                <option value="direct" selected data-i18n="settings.pdfOpenModeDirect">零拷贝直开（秒开 · 推荐）</option>
-                <option value="ephemeral" data-i18n="settings.pdfOpenModeEphemeral">纯净临时阅览（不写书架）</option>
-                <option value="snapshot" data-i18n="settings.pdfOpenModeSnapshot">导入私有安全副本</option>
-              </select>
             </div>
             <div class="control-row settings-row-pair">
               <span class="control-label" data-i18n="settings.textDirection">文字排版方向</span>
@@ -2460,7 +2447,7 @@
         <svg class="icon icon-sm" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
       </button>
       <button id="popup-dict" type="button" class="btn-tool" style="width: 28px; height: 28px; color: var(--accent-green); font-size: 13px;" title="查词典（本地英汉释义）" data-i18n-title="readerToolbar.lookupDict"><svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20M6.5 3H20v19H6.5A2.5 2.5 0 0 1 4 19.5v-14A2.5 2.5 0 0 1 6.5 3Z"/></svg></button>
-      <button id="popup-ai" type="button" class="btn-tool" style="width: 28px; height: 28px; color: var(--accent-purple); font-size: 13px;" title="AI 翻译与智能问答" data-i18n-title="readerToolbar.aiAsk" aria-label="AI 翻译与智能问答" data-i18n-aria-label="readerToolbar.aiAsk"><svg class="icon" viewBox="0 0 24 24"><path d="m12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5Z"/></svg></button>
+      <button id="popup-ai" type="button" class="btn-tool" style="width: 28px; height: 28px; color: var(--accent-purple); font-size: 13px;" title="AI 翻译与智能问答" data-i18n-title="readerToolbar.aiAsk" aria-label="AI 翻译与智能问答" data-i18n-aria-label="readerToolbar.aiAsk"><svg class="icon icon-sm" viewBox="0 0 24 24"><path d="m12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5Z"/></svg></button>
       <button id="popup-search" type="button" class="btn-tool" style="width: 28px; height: 28px; color: var(--accent-blue);" title="网页搜索 / 百科查词" data-i18n-title="readerToolbar.webSearch">
         <svg class="icon icon-sm" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
       </button>
@@ -2980,6 +2967,10 @@
         </details>
 
 
+        <section id="sync-library-panel" aria-live="polite">
+          <button id="sync-v3-choose-library" type="button" class="btn-secondary-action" data-i18n="syncV3.chooseRemoteLibraryTitle">选择要绑定的云端书库</button>
+          <div id="sync-library-options"></div>
+        </section>
         <details class="sync-v3-options">
           <summary data-i18n="syncV3.options">同步选项</summary>
           <div class="sync-v3-options-body">
@@ -3012,12 +3003,6 @@
                 <div class="sync-v3-action-row">
                   <button type="button" class="btn-secondary-action" id="sync-v3-conflicts" data-i18n="syncV3.conflicts">查看同步冲突</button>
                   <button type="button" class="btn-secondary-action" id="sync-v3-diagnostics" data-i18n="syncV3.diagnostics">导出同步诊断</button>
-                </div>
-              </div>
-              <div class="sync-v3-action-group sync-v3-action-group--danger">
-                <span class="sync-v3-group-label" data-i18n="syncV3.groupEpoch">高风险操作</span>
-                <div class="sync-v3-action-row">
-                  <button type="button" class="btn-secondary-action sync-v3-danger-btn" id="sync-v3-rotate" data-i18n="syncV3.rotate">开启新的同步代际</button>
                 </div>
               </div>
             </div>
@@ -3469,17 +3454,17 @@
   </div>
 
   <!-- Import Task Center (Float Panel & Dock Pill) -->
-  <div id="import-dock-badge" class="import-dock-badge" style="display: none;">
-    <div class="import-dock-content">
-      <div class="import-dock-spinner" id="import-dock-spinner"></div>
+  <button type="button" id="import-dock-badge" class="import-dock-badge" style="display: none;">
+    <span class="import-dock-content">
+      <span class="import-dock-spinner" id="import-dock-spinner"></span>
       <svg class="import-dock-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
         <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
         <polyline points="7 10 12 15 17 10"/>
         <line x1="12" y1="15" x2="12" y2="3"/>
       </svg>
-      <span id="import-dock-text" data-i18n="modal.importMiniZero">导入任务 (0)</span>
-    </div>
-  </div>
+      <span id="import-dock-text" aria-live="polite"></span>
+    </span>
+  </button>
 
   <div id="import-task-panel" class="import-task-panel" style="display: none;">
     <div class="import-panel-header">
@@ -3493,8 +3478,8 @@
         <span id="import-panel-summary-badge" class="import-panel-badge" data-i18n="modal.importCenterZero">0 项</span>
       </div>
       <div class="import-panel-actions">
-        <button id="btn-import-retry-failed" class="btn-import-header-action" title="重试全部失败任务" data-i18n-title="modal.importRetryAllTitle" style="display: none;" data-i18n="modal.importRetryAllBtn">重试失败项</button>
-        <button id="btn-import-cancel-all" class="btn-import-header-action btn-import-danger" title="取消所有未完成任务" data-i18n-title="modal.importCancelAllTitle" data-i18n="modal.importCancelAllBtn">全部取消</button>
+        <button id="btn-import-retry-failed" class="btn-import-header-action" title="重试全部失败任务" data-i18n-title="modal.importRetryAllTitle" hidden data-i18n="modal.importRetryAllBtn">重试失败项</button>
+        <button id="btn-import-cancel-all" class="btn-import-header-action" title="取消所有未完成任务" data-i18n-title="modal.importCancelAllTitle" data-i18n="modal.importCancelAllBtn">全部取消</button>
         <button id="btn-import-minimize" class="btn-import-icon-action" title="最小化面板" data-i18n-title="modal.importMinimizeTitle">
           <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><line x1="5" y1="12" x2="19" y2="12"/></svg>
         </button>

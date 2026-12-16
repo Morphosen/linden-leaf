@@ -17,8 +17,9 @@
 | 原生文件摘要 | `src-tauri/src/content_hash.rs` | 文件扫描与 PDF 暂存共用流式摘要；C/Rust/JS 不各造一套内容身份。 |
 | 书籍传输字段 | `js/book-metadata.js` | 同步和备份共用元数据投影。新增字段时同时检查合并、应用、导出往返。 |
 | 会话区间与绘图主键 | `js/reading-data.js` | 纯数据算法，不依赖界面和数据库。 |
-| 多端数据合并 | `js/sync-model.js` | 纯输入/输出；不读库、不发请求、不创建 UI。`syncEngine.js` 保留旧导出以兼容调用者。 |
-| 同步生命周期 | `js/syncEngine.js` | 读库、调用模型、写入、传输；账号与存储后端通过已有提供者接口选择。 |
+| 多端数据合并 | `js/sync-model.js`、`js/sync-v3/` | CRDT 内核（`kernel.js`）、`LL4` 编解码（`codec.js`）、纯投影（`projector.js`）与只读冲突查询（`conflicts.js`）。 |
+| 跨库导入 | `js/sync-v3/library-import.js`、`js/sync-v3/repository.js` | 临时库只拉取。源版本仍有效才能在活动库事务中安装并切换。用 `scripts/test-sync-invariants.mjs` 检查缺包、取消和多窗口竞态。 |
+| 同步绑定与生命周期 | `js/sync-v3/binding.js`、`js/syncEngine.js`、`js/sync-v3/engine.js`、`src-tauri/src/commands/sync_webdav.rs` | 单库显式书库绑定、不可变同步会话、`ll4` 多通道同步、有界直连检查点，以及 Rust/JS 多页 WebDAV PROPFIND 分页与截断保护。 |
 | 快开本地 PDF | `js/book-source.js` | 准备原生描述符、查找同内容记录、保存书目与回收未提交快照。调用者管理窗口和阅读器 UI。 |
 | 一般导入 | `js/import-queue.js` | 菜单、拖放、外部文件统一入队；解析可并发，判等与提交串行。大 PDF 保持原生路径描述符，不整本传进 JS。 |
 | 本地持久化 | `js/db.js` | IndexedDB 事务、版本迁移、原生快照绑定。下载书籍文件与书目身份在同一事务中更新。 |
@@ -44,7 +45,7 @@
 | `bookshelf-controller.js` | 分类/筛选/书单/多选状态、书架 DOM、虚拟列表与观察器 |
 | `stats-view-controller.js` | 周月年切换、统计 DOM、周期详情和热力图交互 |
 | `import-folder-controller.js` | 导入中心 DOM、队列反馈、文件夹关联和重扫调度 |
-| `sync-controller.js` | 同步配置、首次同步门槛、传输状态、OAuth 和云盘选书；底层规则仍在同步模型/引擎 |
+| `sync-controller.js` | 同步配置、首次同步门槛、远端书库选择、高频阅读进度源头合并（防抖/最大等待/退出即刷）、传输状态与 OAuth；底层协议规则在 `js/sync-v3/` |
 | `update-controller.js` | 升级弹窗、焦点恢复和检查更新反馈 |
 | `pdf-drawing-controller.js` | 画笔状态、页面笔迹缓存、绘图覆盖层和写入队列 |
 | `pdf-tools-controller.js` | 缩放、OCR（按驱动原点对齐 CropBox/MediaBox）、裁边、参考页、副视口、手动目录与批注导出（覆盖 highlight/underline/strikeout/note/ink 及擦除后子线段） |
@@ -71,6 +72,7 @@ App 保留既有模块确实使用的公共方法转发及少量状态访问器�
 
 ## 必须保持的几项约定
 
+- 前端视觉与交互规范见 [UI_DESIGN_SYSTEM.md](UI_DESIGN_SYSTEM.md)：桌面全页设置采用暖纸批注开放画布与页内内联操作，严禁新增全屏背景模糊、严禁在全页设置内再弹额外模态窗或弹窗套弹窗、严禁新增 CSS `!important`。
 - `stableKey` 表示作品线索，`documentHash` 表示内容，`blobRevision` 表示本地文件修订；三者不互相替代。
 - 内容身份的 `same / different / unknown` 三态由共享模型决定。跨算法的旧标识需要验证原文件，不能直接当作相同或不同。
 - 旧书记录 ID、阅读进度和批注绑定应保留。不可变原生快照、标准 IndexedDB 事务、现有恢复日志和凭据存储继续使用。
@@ -83,7 +85,7 @@ App 保留既有模块确实使用的公共方法转发及少量状态访问器�
 在仓库根目录执行，先做与修改相关的检查；变更数据契约或公共生命周期时再跑全量回归。
 
 ```powershell
-# 一键运行全部 24 项前端语法、结构、契约、双语、安全、OCR 版面与回归验证套件
+# 一键运行全部 25 项前端语法、结构、契约、双语、安全、OCR 版面与同步回归验证套件
 npm run verify
 
 # 或按需单独执行各单项脚本
@@ -102,6 +104,7 @@ node --test scripts/test-audit-hardening.mjs
 node --test scripts/test-ux-polish-modules.mjs
 node --test scripts/test-roadmap-upgrades.mjs
 node --test scripts/test-ppocr-engine.mjs
+node --test scripts/test-sync-invariants.mjs
 
 # Rust 单元测试（未启用 MuPDF / 启用原生 MuPDF 两组配置）
 . .\scripts\env.ps1
