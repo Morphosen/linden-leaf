@@ -1095,7 +1095,6 @@ export const EN = {
     'tour.next': 'Next',
     'tour.finish': 'Enter Library',
 
-    // Batch 4B-1
     'mobileSettings.group.appearance.title': 'Appearance & Layout',
     'mobileSettings.group.appearance.note': 'Themes, fonts & spacing',
     'mobileSettings.group.tts.title': 'Read Aloud',
@@ -2167,9 +2166,10 @@ export const EN = {
     'syncV3.trans': "Sync chapter translations",
     'syncV3.ink': "Sync PDF drawings",
     'syncV3.cleanup': "Automatically clean up superseded packs",
+    'syncV3.cleanupLimited': 'The cloud provider did not supply file versions for safe cleanup. Some older files will be kept. Notes and reading progress can still sync.',
     'syncV3.actor': "Writer identity",
-    'syncV3.normal': "Normal · keep this installation’s identity",
-    'syncV3.strict': "Strict · use a fresh identity each launch",
+    'syncV3.normal': "Normal · reuse identity",
+    'syncV3.strict': "Strict · new ID each launch",
     'syncV3.identityHelp': "Normal mode reuses the installation identity. Use Strict if you restore disk images.",
     'syncV3.export': "Export backup",
     'syncV3.localBackups': "Local backups",

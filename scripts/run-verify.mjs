@@ -31,6 +31,7 @@ const steps = [
   { name: 'EP-SCK+ Sync v3 Core', args: ['--test', 'scripts/test-sync-v3-core.mjs'] },
   { name: 'EP-SCK+ Sync v3 Audit & Hardening', args: ['--test', 'scripts/test-sync-v3-audit-fixes.mjs'] },
   { name: 'Sync Architecture Invariants', args: ['--test', 'scripts/test-sync-invariants.mjs'] },
+  { name: 'LL4 Maintenance Budget', args: ['--test', 'scripts/test-sync-maintenance.mjs'] },
   { name: 'EP-SCK+ PDF Ink Fusion', args: ['--test', 'scripts/test-sync-v3-ink-fusion.mjs'] },
   { name: 'EP-SCK+ Deterministic Chaos', args: ['scripts/test-sync-v3-chaos.mjs'] },
   { name: 'Phase 2 Features', args: ['--test', 'scripts/test-phase2-features.mjs'] },

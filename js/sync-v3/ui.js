@@ -1,7 +1,7 @@
 import * as db from '../db.js'
 import { platformBridge } from '../platformBridge.js'
 import { getLocale, t } from '../i18n.js'
-import { applySyncSettingsMirror, executeSyncLifecycle, getV3SyncEngine } from '../syncEngine.js'
+import { applySyncSettingsMirror, executeSyncLifecycle, getV3SyncEngine, syncEndpointIdentity } from '../syncEngine.js'
 import { acquireSyncLock } from './locks.js'
 import { fieldValues, parseEntityKey } from './kernel.js'
 import { buildSettingsPatch } from './domain.js'
@@ -372,7 +372,10 @@ export class SyncV3Controls {
             }))
         }
         const cleanup = checkbox('cleanup')
-        if (cleanup) events.on(cleanup, 'change', () => run(() => this.repo.setSyncOptions({ autoCleanup: cleanup.checked })))
+        if (cleanup) events.on(cleanup, 'change', () => {
+            this.showMaintenance()
+            run(() => this.repo.setSyncOptions({ autoCleanup: cleanup.checked }))
+        })
         const actor = /** @type {HTMLSelectElement} */ (find('actor'))
         if (actor) events.on(actor, 'change', () => run(() => this.repo.setActorMode(actor.value)))
         const actions = {
@@ -425,8 +428,53 @@ export class SyncV3Controls {
         host.append(note, cancel)
     }
 
+    recordMaintenance(result, endpoint) {
+        this.maintenanceEndpoint = endpoint
+        this.lastMaintenance = {
+            bindingRevision: result.bindingRevision,
+            compacted: result.compacted || 0,
+            removed: result.removed || 0,
+            attempts: result.cleanupAttempts || 0,
+            rejected: result.cleanupRejected || 0,
+            cleanupLimited: Boolean(result.cleanupLimited),
+            deferred: Boolean(result.maintenanceDeferred),
+            errors: result.maintenanceErrors || []
+        }
+        this.showMaintenance()
+    }
+
+    showMaintenance(hideOnly = false) {
+        if (typeof document === 'undefined') return
+        const cleanup = /** @type {HTMLInputElement} */ (document.getElementById('sync-v3-cleanup'))
+        const row = cleanup?.closest?.('label')
+        if (!row) return
+        const saved = this.controller.syncConfig || {}
+        const savedPreset = saved.serverType || (
+            saved.providerType === 'local_folder' || saved.providerType === 'onedrive' || saved.providerType === 'google_drive'
+                ? saved.providerType
+                : 'jianguoyun'
+        )
+        const preview = this.previewProvider || document.querySelector?.('.btn-sync-preset.active')?.dataset?.preset || null
+        const visible = cleanup.checked && !cleanup.disabled && this.lastMaintenance?.cleanupLimited &&
+            (!preview || preview === savedPreset) &&
+            this.maintenanceEndpoint === syncEndpointIdentity(saved)
+        const previous = document.getElementById('sync-v3-maintenance-note')
+        if (!visible) {
+            previous?.remove()
+            return
+        }
+        if (hideOnly) return
+        const note = previous || document.createElement('p')
+        note.id = 'sync-v3-maintenance-note'
+        note.className = 'sync-v3-field-help setting-desc'
+        note.dataset.i18n = 'syncV3.cleanupLimited'
+        note.textContent = t('syncV3.cleanupLimited')
+        if (!previous) row.after(note)
+    }
+
     async refresh(providerType) {
         const seq = (this._refreshSeq = (this._refreshSeq || 0) + 1)
+        if (providerType) this.previewProvider = providerType
         const find = id => document.getElementById('sync-v3-' + id)
         const checkbox = id => /** @type {HTMLInputElement} */ (find(id))
         const cleanup = checkbox('cleanup')
@@ -435,7 +483,11 @@ export class SyncV3Controls {
             if (cleanup.disabled) cleanup.checked = false
         }
         if (find('list')) find('list').hidden = !platformBridge.isTauri
-        if (typeof indexedDB === 'undefined') return
+        if (typeof indexedDB === 'undefined') {
+            this.showMaintenance()
+            return
+        }
+        this.showMaintenance(true)
         const core = await this.repo.ensureMeta()
         if (seq !== this._refreshSeq) return
         this.showInterruptedBinding(core)
@@ -449,6 +501,8 @@ export class SyncV3Controls {
         }
         const actor = /** @type {HTMLSelectElement} */ (find('actor'))
         if (actor) actor.value = core.actorMode || 'normal'
+        if (this.lastMaintenance?.bindingRevision !== (core.bindingRevision || 1)) this.lastMaintenance = null
+        this.showMaintenance()
         this.controller.app.appearance?.desktopSettingsPage?.refreshSyncDashboard?.()
     }
 
@@ -513,6 +567,7 @@ export class SyncV3Controls {
         const summary = {
             libraryId, libraryUid, endpointGeneration, bindingRevision: bindingRevision || 1,
             quarantinedStreams, appliedObjects: objects,
+            maintenance: this.lastMaintenance?.bindingRevision === (bindingRevision || 1) ? this.lastMaintenance : null,
             count: { entities: entities.length, dirty: dirty.length, pending: pending.length, blocks: blocks.length }
         }
         download('linden-sync-diagnostics.json', JSON.stringify(summary, null, 2), 'application/json')

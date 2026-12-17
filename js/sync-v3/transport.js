@@ -63,24 +63,37 @@ export function retryAfterMs(value, now) {
     return /^\d+$/.test(value) ? Number(value) * 1000 : Math.max(0, Date.parse(value) - now) || 0
 }
 
+const DAV_CAPACITY = 32
+const REFILL_MS = 12000
+const FOREGROUND_RESERVE = 8
+const monotonicNow = () => globalThis.performance?.now?.() ?? Date.now()
+
 export class WebDavBudget {
-    constructor(now) {
+    constructor(now = monotonicNow, wallNow = Date.now) {
         this.now = now
+        this.wallNow = wallNow
         this.updatedAt = now()
-        this.tokens = 32
+        this.tokens = DAV_CAPACITY
         this.until = 0
         this.failures = 0
     }
 
-    async run(operation, cost = 1) {
+    available(reserve = 0) {
         const time = this.now()
-        this.tokens = Math.min(32, this.tokens + (time - this.updatedAt) / 12000)
+        const elapsed = time - this.updatedAt
+        // A reset of the elapsed-time clock must neither mint tokens nor cancel Retry-After.
+        if (elapsed < 0) this.until = time + Math.max(0, this.until - this.updatedAt)
+        this.tokens = Math.min(DAV_CAPACITY, this.tokens + Math.max(0, elapsed) / REFILL_MS)
         this.updatedAt = time
-        if (this.until > time || this.tokens < cost) {
-            const budgetErr = new ObjectStoreError('WebDAV request budget exhausted', 429,
-                String(Math.ceil(Math.max(this.until - time, 12000 * (cost - this.tokens)) / 1000)))
-            budgetErr.isLocalBudget = true
-            throw budgetErr
+        return this.until > time ? 0 : Math.max(0, Math.floor(this.tokens) - reserve)
+    }
+
+    async run(operation, cost = 1, reserve = 0) {
+        if (this.available(reserve) < cost) {
+            const wait = Math.max(this.until - this.updatedAt, REFILL_MS * (cost + reserve - this.tokens))
+            const error = new ObjectStoreError('WebDAV request budget exhausted', 429, String(Math.ceil(wait / 1000)))
+            error.isLocalBudget = true
+            throw error
         }
         this.tokens -= cost
         try {
@@ -90,7 +103,8 @@ export class WebDavBudget {
         } catch (error) {
             if (error.status === 429 || error.status === 503) {
                 this.failures++
-                this.until = time + Math.max(retryAfterMs(error.retryAfter, time), 5000 * 2 ** Math.min(7, this.failures))
+                const delay = Math.max(retryAfterMs(error.retryAfter, this.wallNow()), 5000 * 2 ** Math.min(7, this.failures))
+                this.until = Math.max(this.until, this.now() + delay)
             }
             throw error
         }
@@ -193,6 +207,10 @@ class ScopedStore {
         return ['ll4', libId, 'library.json'].join('/')
     }
 
+    canRemove(lane, ref) {
+        return this.deletePolicy === VERIFIED_DELETE && lane !== 'assets' && Boolean(ref.id)
+    }
+
     async reserve() { return null }
 }
 
@@ -204,14 +222,33 @@ class FolderStore extends ScopedStore {
         this.local = type === 'local_folder'
         if (this.local) this.deletePolicy = NO_AUTO_DELETE
         this.budget = options.budget
-        this.createdDirectories = new Set()
+        this.createdDirectories = options.createdDirectories || new Set()
+        this.reservedTokens = options.reservedTokens || 0
+    }
+
+    // Separate view, shared bucket. Even nested GETs, MKCOLs and continuation pages
+    // must respect the same floor, without changing concurrent foreground requests.
+    forMaintenance() {
+        if (this.local || this.reservedTokens) return this
+        return new FolderStore('webdav', this.config, this.bridge, {
+            libraryId: this.libraryId, signal: this.signal, fetchFn: this.fetch,
+            budget: this.budget, createdDirectories: this.createdDirectories, reservedTokens: FOREGROUND_RESERVE
+        })
+    }
+
+    maintenanceCapacity() {
+        return this.local ? 0 : this.budget.available(FOREGROUND_RESERVE)
+    }
+
+    canRemove(lane, ref) {
+        return super.canRemove(lane, ref) && isStrongQuotedEtag(ref.etag)
     }
 
     native(operation, cost = 1) {
         const call = async () => {
             try { return await operation() } catch (error) { throw nativeError(error) }
         }
-        return this.local ? call() : this.budget.run(call, cost)
+        return this.local ? call() : this.budget.run(call, cost, this.reservedTokens)
     }
 
     localPath(relative) {
@@ -244,7 +281,7 @@ class FolderStore extends ScopedStore {
             const response = await this.fetch(url, { ...init, method, headers, signal, redirect: 'error' })
             if (!response.ok && !accept.includes(response.status)) throw await classifyHttpResponseError('WebDAV ' + method, response)
             return response
-        })
+        }, 1, this.reservedTokens)
     }
 
     request(method, path, options = /** @type {StoreRequestOptions} */ ({})) {
@@ -455,10 +492,10 @@ class FolderStore extends ScopedStore {
         if (this.local || lane === 'assets') throw new ObjectStoreError('This sync namespace is append-only')
         const path = this.path(lane, ref.name)
         if (ref.id !== path) throw new ObjectStoreError('Refusing deletion with a different WebDAV identity')
+        if (!this.canRemove(lane, ref)) return false
         if (this.bridge.isTauri) {
             return await this.native(() => this.bridge.webdavDeletePath(this.config, path, ref.etag))
         }
-        if (!isStrongQuotedEtag(ref.etag)) return false
         const response = await this.request('DELETE', path, { signal, accept: [404, 410, 412], headers: { 'If-Match': ref.etag.trim() } })
         return response.status !== 412
     }
@@ -913,7 +950,7 @@ class OneDriveStore extends OAuthStore {
 const budgets = new Map()
 
 export function createObjectStore(type, config, provider, bridge, {
-    libraryId = undefined, fetchFn = globalThis.fetch?.bind(globalThis), signal = undefined, now = Date.now
+    libraryId = undefined, fetchFn = globalThis.fetch?.bind(globalThis), signal = undefined, now = monotonicNow
 } = {}) {
     const options = { libraryId, fetchFn, signal }
     if (type === 'google_drive') return new DriveStore(provider, options)

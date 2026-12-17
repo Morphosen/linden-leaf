@@ -51,12 +51,65 @@ export function isCovered(ref, witness, quarantined) {
         coverContainsObject(witness.cover, ref, quarantined)
 }
 
+const PACK_CACHE_SIZE = 12
+const SWEEP_LIMIT = 8
+// Native WebDAV charges five units for a PUT. Keep room for a conflict read and confirmation.
+const CHECKPOINT_COST = 5 + 1 + 1
+const maintenanceCursors = new WeakMap()
+
+function cursorFor(store) {
+    const key = store?.budget ?? store
+    if (!key || typeof key !== 'object') return { lane: 0, after: new Map() }
+    if (!maintenanceCursors.has(key)) {
+        maintenanceCursors.set(key, { lane: 0, after: new Map() })
+    }
+    return maintenanceCursors.get(key)
+}
+
+// Narrow the search by digest only. isCovered still decides the full slot, schema
+// and ink semantics, including interval covers from previously applied packs.
+function coverageLookup(rows, quarantine) {
+    const exact = new Map()
+    const intervals = []
+    for (const row of rows) {
+        if (!row.height || row.canCompact === false) continue
+        if (row.cover?.mode !== 'exact') {
+            intervals.push(row)
+            continue
+        }
+        for (const [, , , digest] of row.cover.exact) {
+            if (!exact.has(digest)) exact.set(digest, [])
+            exact.get(digest).push(row)
+        }
+    }
+    return ref => {
+        const candidates = exact.get(ref.sha256) || []
+        return (intervals.length ? candidates.concat(intervals) : candidates)
+            .filter(row => isCovered(ref, row, quarantine))
+    }
+}
+
+function maintenanceCapacity(store) {
+    return store.maintenanceCapacity?.() ?? Infinity
+}
+
+function hasRoom(store, context, cost) {
+    if (maintenanceCapacity(store) >= cost) return true
+    context.counts.maintenanceDeferred = true
+    return false
+}
+
+function canRemove(store, lane, ref) {
+    return Boolean(ref.id) && (store.canRemove?.(lane, ref) ?? true)
+}
+
 export class SyncV3Engine {
     constructor({ repo, store, projectionStores = [], projectionWriter = null, nativeCodec = null,
         initialize = null, now = Date.now, mobile = false, lock = acquireSyncLock, inkPromotionPolicy,
         endpointGeneration = null, bindingRevision = null, abortSignal = null }) {
         this.repo = repo
         this.store = store
+        this.maintenanceStore = store?.forMaintenance?.() ?? store
         this.endpointGeneration = endpointGeneration
         this.bindingRevision = bindingRevision
         this.abortSignal = abortSignal
@@ -139,27 +192,7 @@ export class SyncV3Engine {
                 await this.publishLane(lane, scan, context, cold ? null : bookGen)
                 await this.assertScope(context)
             }
-            if (cold) {
-                for (const [lane, scan] of scans) {
-                    await this.assertScope(context)
-                    try {
-                        const checkpoints = context.maintenance.get(lane) || []
-                        let stillPending = 0
-                        for (const pending of checkpoints) {
-                            const pubOut = await this.publishPending(pending, scan, context)
-                            if (!pubOut) stillPending++
-                        }
-                        if (stillPending === 0) await this.compactLane(lane, scan, context)
-                        await this.assertScope(context)
-                        await this.sweepDominatedObjects(lane, scan, context)
-                    } catch (error) {
-                        await this.assertScope(context)
-                        if (error.code === 'SYNC_SCOPE_CHANGED' || error.name === 'AbortError') throw error
-                        context.counts.maintenanceErrors ??= []
-                        context.counts.maintenanceErrors.push({ lane, code: error.code || error.name })
-                    }
-                }
-            }
+            if (cold) await this.maintain(scans, context)
             if (cold) await this.repo.setSyncOptions({ lastColdSyncAt: this.now() }, core)
             const laneWork = await this.repo.countRemainingWork(lanes, core)
             const projection = (context.touchedEntityKeys.size > 0 || context.retiredBookIds.size > 0)
@@ -177,6 +210,7 @@ export class SyncV3Engine {
                 success: true,
                 status: complete ? 'complete' : 'partial',
                 complete,
+                bindingRevision: core.bindingRevision || 1,
                 partialReasons: completion.reasons,
                 activeQuarantinedStreams,
                 quarantinedStreams: [...context.quarantine],
@@ -195,8 +229,46 @@ export class SyncV3Engine {
         return result.acquired ? result.value : { success: false, busy: true }
     }
 
+    async maintain(scans, context) {
+        const store = this.maintenanceStore
+        const cursor = cursorFor(this.store)
+        const order = [...scans.keys()]
+        // Rotate the first lane across sessions sharing this endpoint. A busy
+        // main lane must not monopolize a small budget or the global sweep cap.
+        const first = cursor.lane % Math.max(1, order.length)
+        cursor.lane = first + 1
+        context = { ...context, store }
+        for (const lane of order.slice(first).concat(order.slice(0, first))) {
+            const scan = scans.get(lane)
+            await this.assertScope(context)
+            try {
+                let stillPending = false
+                for (const pending of context.maintenance.get(lane) || []) {
+                    if (!hasRoom(store, context, CHECKPOINT_COST + 1)) {
+                        stillPending = true
+                        break
+                    }
+                    if (!await this.publishPending(pending, scan, context)) stillPending = true
+                }
+                if (!stillPending) await this.compactLane(lane, scan, context)
+                await this.assertScope(context)
+                await this.sweepDominatedObjects(lane, scan, context)
+            } catch (error) {
+                await this.assertScope(context)
+                if (error.code === 'SYNC_SCOPE_CHANGED' || error.name === 'AbortError') throw error
+                if (error.isLocalBudget) {
+                    context.counts.maintenanceDeferred = true
+                    break
+                }
+                context.counts.maintenanceErrors ??= []
+                context.counts.maintenanceErrors.push({ lane, code: error.code || error.name, status: error.status })
+                if (error.status === 429 || error.status === 503) break
+            }
+        }
+    }
+
     async list(lane, context, fresh = false) {
-        const raw = await this.store.list(lane, { signal: context.signal, fresh })
+        const raw = await (context.store ?? this.store).list(lane, { signal: context.signal, fresh })
         return raw.flatMap(ref => {
             const parsed = parsePackObjectName(ref.name)
             return parsed?.libraryId === context.core.libraryId && parsed.lane === lane ? [{ ...ref, ...parsed }] : []
@@ -224,11 +296,11 @@ export class SyncV3Engine {
         try {
             let pack = fresh ? null : this.cache.get(ref.name)
             if (!pack) {
-                const bytes = await this.store.get(ref.lane, ref, { signal: context.signal })
+                const bytes = await (context.store ?? this.store).get(ref.lane, ref, { signal: context.signal })
                 if (!bytes) return null
                 pack = await this.verifyPack(bytes, ref)
                 this.cache.set(ref.name, pack)
-                if (this.cache.size > 12) this.cache.delete(this.cache.keys().next().value)
+                if (this.cache.size > PACK_CACHE_SIZE) this.cache.delete(this.cache.keys().next().value)
             }
             return { ...pack, ref, physicalId: ref.id }
         } catch (error) {
@@ -247,7 +319,7 @@ export class SyncV3Engine {
             const required = collectAssetReferences(pack.stateMap, pack.ink).filter(blob => blob.kind !== 'book')
             if (required.length) {
                 const { missing, downloadedDigests = [] } = await fetchAssetReferences(
-                    this.repo, this.store, context.core, required, context.signal
+                    this.repo, context.store ?? this.store, context.core, required, context.signal
                 )
                 pendingAssets = missing
                 for (const d of downloadedDigests) batchDownloadedDigests.push(d)
@@ -309,7 +381,7 @@ export class SyncV3Engine {
             const alreadyDurable = [...missingAssets.keys()].filter(d => knownBlocks.has(d))
             const remoteNeed = [...missingAssets.values()].filter(a => !knownBlocks.has(a.digest))
             const { downloaded, downloadedDigests = [], downloadedBlocks = [] } = remoteNeed.length
-                ? await fetchAssetReferences(this.repo, this.store, context.core, remoteNeed, context.signal, { persist: !hasAtomicAssetCommit })
+                ? await fetchAssetReferences(this.repo, context.store ?? this.store, context.core, remoteNeed, context.signal, { persist: !hasAtomicAssetCommit })
                 : { downloaded: 0, downloadedDigests: [], downloadedBlocks: [] }
             const resolvedDigests = [...new Set([...alreadyDurable, ...downloadedDigests])]
             if (resolvedDigests.length > 0 && this.projectionWriter) {
@@ -408,6 +480,7 @@ export class SyncV3Engine {
     }
 
     async freezePack(lane, plan, context, { purpose = 'data', streamId = this.repo.streamId, byteBudget = Infinity, replacesId = null } = {}) {
+        const store = context.store ?? this.store
         await this.assertScope(context)
         const meta = await this.repo.ensureMeta()
         const pubSeq = (meta.pubSeqByLane?.[lane] || 0) + 1
@@ -415,14 +488,14 @@ export class SyncV3Engine {
         const packed = await encodePack({ ...context.core, lane, streamId, pubSeq, ...plan, blobs: refs }, { nativeCodec: this.nativeCodec })
         if (packed.bytes.byteLength > byteBudget) return null
         if (refs.length) {
-            await uploadAssetReferences(this.repo, this.store, context.core, refs, {
+            await uploadAssetReferences(this.repo, store, context.core, refs, {
                 ...context,
                 beforePut: () => this.assertScope(context)
             })
         }
         await this.assertScope(context)
-        const remotePhysicalId = typeof this.store.reserve === 'function'
-            ? await this.store.reserve(lane, packed.fileName, context)
+        const remotePhysicalId = typeof store.reserve === 'function'
+            ? await store.reserve(lane, packed.fileName, context)
             : null
         return await this.repo.persistFrozenPending({
             ...context.core, lane, streamId, pubSeq, purpose, height: packed.header.height, cover: packed.header.cover,
@@ -444,6 +517,7 @@ export class SyncV3Engine {
     }
 
     async publishPending(pending, scan, context) {
+        const store = context.store ?? this.store
         const ref = { name: pending.objectName, id: pending.remotePhysicalId, lane: pending.lane, sha256: pending.sha256 }
         const hasDurableReceipt = (scan?.applied || []).some(row =>
             row && row.sha256 === pending.sha256 && row.lane === pending.lane &&
@@ -455,7 +529,7 @@ export class SyncV3Engine {
             context.counts.published++
             return { sha256: pending.sha256, header: pending, ref, physicalId: pending.remotePhysicalId }
         }
-        let confirmed = pending.attemptedAt == null ? null : await this.store.get(pending.lane, ref, { signal: context.signal })
+        let confirmed = pending.attemptedAt == null ? null : await store.get(pending.lane, ref, { signal: context.signal })
         let physical = ref
         if (!confirmed && pending.attemptedAt != null) {
             const frozen = await this.verifyPack(pending.bytes, ref)
@@ -490,11 +564,15 @@ export class SyncV3Engine {
                 status: pending.purpose === 'checkpoint' ? 'CHECKPOINT' : 'PUBLISHING',
                 attemptedAt: pending.attemptedAt ?? this.now(), retryCount: (pending.retryCount || 0) + 1
             })
-            physical = await this.store.put(pending.lane, ref.name, pending.bytes, { id: ref.id, signal: context.signal })
+            physical = await store.put(pending.lane, ref.name, pending.bytes, { id: ref.id, signal: context.signal })
             if (physical.id && physical.id !== ref.id) await this.repo.updatePending(pending.id, { remotePhysicalId: physical.id, expectedBinding: context.core })
-            confirmed = await this.store.get(pending.lane, physical, { signal: context.signal })
+            confirmed = await store.get(pending.lane, physical, { signal: context.signal })
         }
-        if (!confirmed) { context.counts.deferred++; return null }
+        if (!confirmed) {
+            if (pending.purpose === 'checkpoint') context.counts.maintenanceDeferred = true
+            else context.counts.deferred++
+            return null
+        }
         const verified = { ...await this.verifyPack(confirmed, ref), physicalId: physical.id, ref: physical }
         context.lastAckResult = null
         if (!await this.applyPack(verified, context, undefined, scan?.applied || [], {
@@ -552,14 +630,27 @@ export class SyncV3Engine {
 
     async compactLane(lane, scan, context) {
         if (this.store.deletePolicy === NO_AUTO_DELETE) return
+        const store = this.maintenanceStore
+        if (!context.store) context = { ...context, store }
         const hot = lane === 'hot'
-        const roots = scan.refs.filter(ref => !scan.applied.some(w => isCovered(ref, w, context.quarantine)))
         const threshold = hot ? (this.mobile ? 24 : 12) : compactionThreshold(this.repo.streamId, this.mobile)
+        if (scan.refs.length < threshold) return
+        const covering = coverageLookup(scan.applied, context.quarantine)
+        const roots = scan.refs.filter(ref => !covering(ref).length)
         if (roots.length < threshold) return
+        // Creating more checkpoints cannot shrink an append-only WebDAV listing.
+        if (store.maintenanceCapacity && !roots.some(ref => canRemove(store, lane, ref))) {
+            context.counts.cleanupLimited = true
+            return
+        }
+        if (!hasRoom(store, context, 1 + 2 + CHECKPOINT_COST)) return
         const fresh = await this.list(lane, context, true)
         const live = new Set(fresh.map(r => r.id + '\0' + r.name))
+        if (!hasRoom(store, context, 2 + CHECKPOINT_COST)) return
+        const available = maintenanceCapacity(store) - CHECKPOINT_COST
+        const maxDirectInputs = Number.isFinite(available) ? Math.min(PACK_CACHE_SIZE, available) : 64
         const selected = chooseCompactionBatch(roots.filter(ref => live.has(ref.id + '\0' + ref.name)),
-            threshold, { hot, now: this.now(), applied: scan.applied })
+            threshold, { hot, now: this.now(), applied: scan.applied, maxDirectInputs })
         if (!selected) return
         const packs = []
         for (const ref of selected.batch) {
@@ -568,6 +659,7 @@ export class SyncV3Engine {
         }
         if (packs.length < 2) return
         let plan = checkpointPlan(packs, context.quarantine, { crossBook: hot })
+        let inlineEvents = null
         let byteBudget = selected.maxCompressedBytes
         if (!plan && lane === 'ink') {
             if (packs.length === 64) packs.splice(48)
@@ -578,12 +670,19 @@ export class SyncV3Engine {
                 for (const map of [pack.ink?.G, pack.ink?.I]) for (const key of map?.keys() || []) needed.delete(key)
             }
             for (const pack of packs) removeProvided(pack)
+            // Already applied strokes usually exist locally. Only missing keys need
+            // donor packs, and local data never expands the exact coverage list.
+            if (needed.size && this.repo.getCheckpointInkEvents) {
+                inlineEvents = await this.repo.getCheckpointInkEvents(needed, context.core)
+                for (const key of inlineEvents.keys()) needed.delete(key)
+            }
             const selectedNames = new Set(packs.map(pack => pack.fileName))
             const donors = roots.filter(ref => live.has(ref.id + '\0' + ref.name) && !selectedNames.has(ref.name))
                 .sort((a, b) => b.height - a.height || b.size - a.size).slice(0, 64)
             for (const ref of donors) {
                 if (!needed.size || packs.length >= 64) break
                 if (ref.height > 0 && ref.size > 64 * 1024 && this.now() - (ref.modifiedAt || this.now()) < 30 * 60 * 1000) continue
+                if (!this.cache.has(ref.name) && !hasRoom(store, context, CHECKPOINT_COST + 1)) return
                 const pack = await this.readPack(ref, context)
                 if (!pack?.canCompact) continue
                 const before = needed.size
@@ -592,9 +691,9 @@ export class SyncV3Engine {
                 packs.push(pack)
                 byteBudget += Math.floor(pack.compressedByteLength * 0.9)
             }
-            if (!needed.size) plan = checkpointPlan(packs, context.quarantine, { maxDirectInputs: 64 })
+            if (!needed.size) plan = checkpointPlan(packs, context.quarantine, { inlineEvents })
         }
-        if (!plan) return
+        if (!plan || !hasRoom(store, context, CHECKPOINT_COST)) return
         const totalEstRaw = packs.reduce((sum, p) => sum + (Number(p?.rawByteLength) || (Number(p?.compressedByteLength || p?.bytes?.byteLength || p?.ref?.size || 0) * 2) || ((p?.stateMap?.size || 1) * 256)), 0)
         const maxCompCap = Math.min(byteBudget, DEFAULT_PACK_LIMITS.maxCompressedBytes)
         const tryFreezeAdaptive = async (candPacks) => {
@@ -602,6 +701,7 @@ export class SyncV3Engine {
             for (let step = 0; step < 4 && subset.length >= 2; step++) {
                 const adaptive = planAdaptiveCheckpoint(subset, context.quarantine, {
                     crossBook: hot,
+                    inlineEvents,
                     maxUncompressedBytes: DEFAULT_PACK_LIMITS.maxUncompressedBytes,
                     maxCompressedBytes: maxCompCap,
                     minPacks: 2
@@ -622,7 +722,8 @@ export class SyncV3Engine {
                     }
                     return
                 } catch (err) {
-                    if (err.code !== 'LIMIT_EXCEEDED' || adaptive.packs.length <= 2) return
+                    if (err.code !== 'LIMIT_EXCEEDED') throw err
+                    if (adaptive.packs.length <= 2) return
                     subset = adaptive.packs.slice(0, Math.max(2, Math.floor(adaptive.packs.length / 2)))
                 }
             }
@@ -644,11 +745,23 @@ export class SyncV3Engine {
 
     async sweepDominatedObjects(lane, scan, context) {
         if (context.core.autoCleanup === false || this.store.deletePolicy !== VERIFIED_DELETE ||
-            !LANE_ORDER.includes(lane) || context.counts.removed >= 8) return
+            !LANE_ORDER.includes(lane) || context.counts.removed >= SWEEP_LIMIT ||
+            context.counts.cleanupAttempts >= SWEEP_LIMIT) return
+        const store = this.maintenanceStore
+        if (!context.store) context = { ...context, store }
         const grace = deletionGrace(scan.refs.length)
         const aged = scan.applied.filter(row => row.canCompact && row.appliedAt != null &&
             this.now() - row.appliedAt >= grace && row.physicalId)
-        if (!aged.length || !scan.refs.some(ref => aged.some(w => isCovered(ref, w, context.quarantine)))) return
+        if (!aged.length) return
+        const covering = coverageLookup(aged, context.quarantine)
+        const eligible = scan.refs.some(ref => {
+            if (!covering(ref).length) return false
+            if (canRemove(store, lane, ref)) return true
+            context.counts.cleanupLimited = true
+            return false
+        })
+        // Refresh listing + one witness, one candidate and one conditional delete.
+        if (!eligible || !hasRoom(store, context, 4)) return
 
         const listing = await this.list(lane, context, true)
         const detected = findSlotConflicts(listing, scan.applied)
@@ -659,41 +772,51 @@ export class SyncV3Engine {
         }
         if (detected.size) await this.repo.setSyncOptions({ quarantinedStreams: [...detected] }, context.core)
         const liveById = new Map(listing.filter(ref => ref.id).map(ref => [ref.id, ref]))
-        const liveDependentsByWitness = new Map()
-        for (const w of scan.applied) {
-            const current = w?.physicalId ? liveById.get(w.physicalId) : null
-            if (!current || current.sha256 !== w.sha256 || w.canCompact === false) continue
-            const deps = new Set()
-            for (const other of listing) {
-                if (other.id && other.id !== w.physicalId && isCovered(other, w, context.quarantine)) {
-                    deps.add(other.id)
-                }
+        // Keep undeletable inputs in the graph. Until the last direct input is
+        // actually gone, its checkpoint is still required, even on a mixed server.
+        const liveWitnesses = scan.applied.filter(w => w.physicalId && liveById.get(w.physicalId)?.sha256 === w.sha256)
+        const liveCovering = coverageLookup(liveWitnesses, context.quarantine)
+        const dependents = new Map()
+        const parents = new Map()
+        for (const ref of liveById.values()) {
+            const witnesses = liveCovering(ref).filter(w => w.physicalId !== ref.id)
+            parents.set(ref.id, witnesses)
+            for (const w of witnesses) {
+                if (!dependents.has(w.physicalId)) dependents.set(w.physicalId, new Set())
+                dependents.get(w.physicalId).add(ref.id)
             }
-            if (deps.size) liveDependentsByWitness.set(w.physicalId, deps)
         }
         const verifiedWitnesses = new Map()
-        const sweepOrder = [...listing].sort((a, b) =>
+        const sweepOrder = [...liveById.values()].sort((a, b) =>
             ((a.height || 0) - (b.height || 0)) || String(a.name || '').localeCompare(String(b.name || ''))
         )
-
-        for (const candidate of sweepOrder) {
-            if (context.counts.removed >= 8) return
-            if (!candidate.id || !liveById.has(candidate.id)) continue
-            if ((liveDependentsByWitness.get(candidate.id)?.size || 0) > 0) continue
-            const durable = aged.find(w => {
+        const after = cursorFor(this.store).after
+        const start = sweepOrder.findIndex(ref => ref.id === after.get(lane)) + 1
+        for (const candidate of sweepOrder.slice(start).concat(sweepOrder.slice(0, start))) {
+            if (context.counts.removed >= SWEEP_LIMIT || context.counts.cleanupAttempts >= SWEEP_LIMIT) return
+            if (dependents.get(candidate.id)?.size) continue
+            const durable = parents.get(candidate.id).find(w => {
                 const current = liveById.get(w.physicalId)
-                return w.physicalId !== candidate.id && current?.sha256 === w.sha256 &&
-                    this.now() - Math.max(current.modifiedAt || 0, w.appliedAt) >= grace &&
-                    isCovered(candidate, w, context.quarantine)
+                return current && w.canCompact && w.appliedAt != null &&
+                    this.now() - Math.max(current.modifiedAt || 0, w.appliedAt) >= grace
             })
             if (!durable) continue
+            if (!canRemove(store, lane, candidate)) {
+                context.counts.cleanupLimited = true
+                continue
+            }
+            const cost = verifiedWitnesses.has(durable.physicalId) ? 2 : 3
+            if (!hasRoom(store, context, cost)) return
+            context.counts.cleanupAttempts = (context.counts.cleanupAttempts || 0) + 1
+            after.set(lane, candidate.id)
             let witness = verifiedWitnesses.get(durable.physicalId)
             if (witness === undefined) {
                 witness = await this.readPack(liveById.get(durable.physicalId), context, { fresh: true })
                 verifiedWitnesses.set(durable.physicalId, witness)
             }
+            if (!witness) continue
             const input = await this.readPack(candidate, context, { fresh: true })
-            if (!witness || !input || !isDeletionWitness(witness, input, context.quarantine)) continue
+            if (!input || !isDeletionWitness(witness, input, context.quarantine)) continue
             if ((input.header.height || 0) > 0) {
                 const candMeta = { ...input.header, sha256: input.sha256, canCompact: input.canCompact, inkStandalone: input.ink?.standalone }
                 let hasLiveDirectInput = false
@@ -708,10 +831,12 @@ export class SyncV3Engine {
             await this.assertScope(context)
             if ((await this.repo.ensureMeta()).autoCleanup === false) return
             // Only the exact physical object read and proven above is eligible.
-            if (await this.store.remove(lane, candidate, { signal: context.signal })) {
+            if (await store.remove(lane, candidate, { signal: context.signal })) {
                 context.counts.removed++
                 liveById.delete(candidate.id)
-                for (const deps of liveDependentsByWitness.values()) deps.delete(candidate.id)
+                for (const parent of parents.get(candidate.id)) dependents.get(parent.physicalId).delete(candidate.id)
+            } else {
+                context.counts.cleanupRejected = (context.counts.cleanupRejected || 0) + 1
             }
         }
     }

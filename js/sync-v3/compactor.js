@@ -16,7 +16,7 @@ function supported(pack) {
     return pack.canCompact !== false && h.schemaMajor === SCHEMA_MAJOR && supportsPackMinor(h.lane, h.schemaMinor)
 }
 
-function compactInk(packs, stateMap) {
+function compactInk(packs, stateMap, inlineEvents = null) {
     const G = new Map()
     const payloads = new Map()
     try {
@@ -24,6 +24,8 @@ function compactInk(packs, stateMap) {
             unionInkEvents(G, pack.ink?.G)
             unionInkEvents(payloads, pack.ink?.I)
         }
+        // Local payloads can fill referenced inline strokes, never prove a promotion.
+        if (inlineEvents) unionInkEvents(payloads, inlineEvents)
         unionInkEvents(payloads, G)
         const I = assembleInkClosure(stateMap, G, payloads)
         return I && { G, I }
@@ -44,7 +46,7 @@ export function compactionThreshold(streamId, mobile = false) {
     return mobile ? 64 + hash % 33 : 16 + hash % 17
 }
 
-export function checkpointPlan(packs, _quarantinedStreams = new Set(), { crossBook = false, maxDirectInputs = 64 } = {}) {
+export function checkpointPlan(packs, _quarantinedStreams = new Set(), { crossBook = false, maxDirectInputs = 64, inlineEvents = null } = {}) {
     const [first] = packs
     if (!first || (Number.isFinite(maxDirectInputs) && packs.length > maxDirectInputs) ||
         packs.some(p => !supported(p) || !sameDomain(header(first), header(p)) || !p.sha256)) return null
@@ -54,7 +56,7 @@ export function checkpointPlan(packs, _quarantinedStreams = new Set(), { crossBo
     const merged = joinPackMaps(packs.map(p => p.stateMap), { quarantineOnEquivocation: true })
     if (merged.equivocations.length > 0) return null
     const ink = packs.some(p => header(p).lane === 'ink' && header(p).schemaMinor === INK_SCHEMA_MINOR)
-        ? compactInk(packs, merged.stateMap) : undefined
+        ? compactInk(packs, merged.stateMap, inlineEvents) : undefined
     if (ink === null) return null
     const exactMap = new Map()
     const blobs = new Map()
@@ -135,6 +137,7 @@ export function chooseCompactionBatch(refs, threshold, { hot = false, now = Date
 export function planAdaptiveCheckpoint(packs, quarantinedStreams = new Set(), {
     crossBook = false,
     exactPackNames = null,
+    inlineEvents = null,
     maxUncompressedBytes = 16 * 1024 * 1024,
     maxCompressedBytes = 8 * 1024 * 1024,
     minPacks = 2
@@ -171,7 +174,7 @@ export function planAdaptiveCheckpoint(packs, quarantinedStreams = new Set(), {
         compSum += c
     }
     if (chosen.length < minPacks) return null
-    const plan = checkpointPlan(chosen, quarantinedStreams, { crossBook, exactPackNames })
+    const plan = checkpointPlan(chosen, quarantinedStreams, { crossBook, exactPackNames, inlineEvents })
     if (!plan) return null
     return { plan, packs: chosen, skippedCount: packs.length - chosen.length }
 }

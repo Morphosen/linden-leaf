@@ -686,6 +686,7 @@ export class SyncController {
         if (endpointIdentity && currentEndpoint && endpointIdentity !== currentEndpoint) return {}
         if (runSeq != null && runSeq < (this._lastAppliedOutcomeSeq || 0)) return {}
         if (runSeq != null) this._lastAppliedOutcomeSeq = runSeq
+        if (result?.cold) this.syncV3Controls?.recordMaintenance?.(result, currentEndpoint)
         const partialFallback = result?.activeQuarantinedStreams?.length
             ? t('syncV3.slotConflictNotice')
             : t('syncV3.pendingSync')

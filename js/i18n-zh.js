@@ -1095,7 +1095,6 @@ export const ZH_CN = {
     'tour.next': '下一步',
     'tour.finish': '进入书桌',
 
-    // Batch 4B-1
     'mobileSettings.group.appearance.title': '外观与排版',
     'mobileSettings.group.appearance.note': '主题、字体与阅读间距',
     'mobileSettings.group.tts.title': '听书',
@@ -2167,6 +2166,7 @@ export const ZH_CN = {
     'syncV3.trans': "同步章节译文",
     'syncV3.ink': "同步 PDF 笔迹",
     'syncV3.cleanup': "自动清理已被覆盖的旧同步包",
+    'syncV3.cleanupLimited': '云盘未提供清理所需的文件版本信息。部分历史文件将保留，不影响笔记和进度同步。',
     'syncV3.actor': "写入身份",
     'syncV3.normal': "普通模式 · 复用此安装的身份",
     'syncV3.strict': "严格模式 · 每次启动换新身份",

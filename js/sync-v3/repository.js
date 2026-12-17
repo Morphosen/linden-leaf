@@ -670,6 +670,14 @@ export class SyncRepository {
         })
     }
 
+    async getCheckpointInkEvents(keys, expected) {
+        const db = await this._openDb()
+        return runIdbTx(db, ['sync_meta', 'sync_events'], 'readonly', async tx => {
+            const core = await idbReq(tx.objectStore('sync_meta').get('core_meta'))
+            assertScopeMatches(core, expected, 'Library changed while resolving ink')
+            return readInkEvents(tx.objectStore('sync_events'), keys)
+        })
+    }
     async getInkPublicationInputs(stateMap, expected) {
         const db = await this._openDb()
         return await runIdbTx(db, ['sync_meta', 'sync_events', 'sync_event_promotions'], 'readonly', async tx => {

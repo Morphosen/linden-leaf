@@ -2402,6 +2402,8 @@ html.satellite-reader-window #reader-view {
    ========================================================================== */
 /* Reader View & Engine Integration (Stable Overlay Architecture) */
 #reader-view {
+  --reader-bar-bottom: 48px;
+  --reader-bar-visible-bottom: calc(var(--reader-bar-bottom) + var(--safe-bottom, 0px));
   position: fixed;
   inset: 0;
   width: 100vw;
@@ -2563,8 +2565,8 @@ foliate-view {
   bottom: 0;
   left: 0;
   right: 0;
-  height: calc(48px + var(--safe-bottom, 0px));
-  min-height: calc(48px + var(--safe-bottom, 0px));
+  height: calc(var(--reader-bar-bottom) + var(--safe-bottom, 0px));
+  min-height: calc(var(--reader-bar-bottom) + var(--safe-bottom, 0px));
   background: var(--bg-glass);
   backdrop-filter: blur(16px);
   border-top: 1px solid var(--border-color);
